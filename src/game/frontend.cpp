@@ -2,6 +2,7 @@
 // stack; the Ghidra C in private\decomp\pc\thotd.c mixes those up, so the arguments here follow tools/x86dis.py).
 // UNVERIFIED (teaser): compared by eye with a PC harness capture of the main menu only.
 #include "game/frontend.h"
+#include "game/hud_mods.h"
 #include "game/pad_prompts.h"
 #include "game/pcmode_scores.h"
 
@@ -113,6 +114,7 @@ void Frontend::freeTree()
     pool_.clear();
     rPreviewRow_.clear();   // (fix28: the comparison pictures' widgets were this tree's)
     root_ = nullptr;
+    packMark_ = nullptr;
     cw_ = kWidth;   // remakemenu: the PC's 640 x 480 (remakeBegin widens a Remake screen after this)
     sc_ = 1;
     rebuild_ = nullptr;
@@ -227,6 +229,8 @@ void Frontend::hoverWalk(Widget* w)
                 w->flags |= 0x40000;
             if (!w->help.empty())
                 help_ = w->help;   // ours: the innermost widget with a help line under the pointer
+            if (w->extra >= 0)
+                hoverExtra_ = w->extra;   // (makerpolish: the settings row under it)
             if (w->child) {
                 push(*w);
                 hoverWalk(w->child);
@@ -341,9 +345,16 @@ void Frontend::drawText(Widget& w)
     int tw, th;
     measureRaw(s, w.flags, tw, th);
     const render::TtfText* tf = lang::fontFor(s);
-    if (!tf && w.fitFont && w.fitW > 0 && tw > w.fitW)   // (polish: the PC font too wide: data/fonts' font, fitted)
-        if ((tf = lang::anyFont()) != nullptr)
+    float smaller = 1.0f;
+    if (!tf && w.fitFont && w.fitW > 0 && tw > w.fitW) {   // (polish: the PC font too wide: data/fonts' font, fitted)
+        static const bool fitLog = std::getenv("HOTD_FITFONT_LOG") != nullptr;   // launchqa (testing): each such text
+        if (fitLog)
+            std::printf("FITFONT \"%s\": %d px in the menu font, the box %d\n", s.c_str(), tw, w.fitW);
+        if (!(w.flags & 0x800000) && !w.tint && float(w.fitW) >= w.fitLeast * float(tw))
+            smaller = float(w.fitW) / float(tw), tw = w.fitW;   // (the row font itself, smaller: a list's rows stay in one font)
+        else if ((tf = lang::anyFont()) != nullptr)
             tw = int(std::ceil(tf->width(s, classicEm(w.flags, th, tf))));
+    }
     float shrink = 1.0f;   // leftovers: a translation wider than its cell (fitW): smaller
     if (tf && w.ttfScale < 1.0f) {   // (sweep2: rows closer than the font's height)
         shrink = w.ttfScale;
@@ -372,9 +383,12 @@ void Frontend::drawText(Widget& w)
         for (int j = by0; j < by1; ++j)
             before.insert(before.end(), &(*canvas_)[(size_t(j) * kWidth + size_t(bx0)) * 4],
                           &(*canvas_)[(size_t(j) * kWidth + size_t(bx1)) * 4]);
-    if (tf)   // lang: the language's font
+    if (tf) {   // lang: the language's font
         ttfDraw(s, w.flags, x, y, th, false, tf, shrink);
-    else
+    } else if (smaller < 1.0f) {   // (on the same baseline as the rows beside it)
+        const float cap = float(th) * smaller;
+        cScaledText(s, x, y + int(std::lround((float(th) - cap) * 0.8f)), cap, (w.flags & kTextYellow) ? 0xFFD800 : 0xFFFFFF);
+    } else
     for (const char ch : s) {
         const int g = ch == ' ' ? 0 : glyph(uint8_t(ch), w.flags);
         if (!g) {
@@ -428,6 +442,15 @@ void Frontend::drawImage(Widget& w)
         y += (hh - ih) / 2;
     else if (w.flags & 0x10)
         y += hh - ih;
+    // a HUD mod's picture for the 1998 title menu's logo (id p0d3): drawn over the mansion without the logo (0xD1)
+    if (id == 0xD3) {
+        hudmods::sync();
+        if (const hudmods::Element* el = hudmods::registry().find(hudmods::kPc, "p0d3"); el && el->image) {
+            blit(0xD1, x, y);
+            creatorPicture(el->image->rgba, el->image->w, el->image->h, float(x), float(y), float(iw), float(ih), 1.0f);
+            return;
+        }
+    }
     // the original's draw scale (flags 0x100000: 1, else 2) goes to the render driver; not understood yet
     blit(id, x, y);
 }
@@ -560,26 +583,23 @@ void Frontend::drawHelp()
         if (langCheck && lines.size() > 2)
             langOverflow(help, 0, cw_ * 2, cw_, nullptr);
     } else if (tw > cw_ - 16) {
-        // the space nearest the middle (uxpolish: not one before a number or "/", which read as cut off)
-        size_t cut = std::string::npos;
-        auto cost = [&](size_t i) {
-            const char nx = i + 1 < help.size() ? help[i + 1] : ' ';
-            const bool bad = (nx >= '0' && nx <= '9') || nx == '/' || (i > 0 && help[i - 1] == '/');
-            return std::abs(int(i) - int(help.size() / 2)) + (bad ? 1000 : 0);
-        };
-        for (size_t i = 0; i < help.size(); ++i)
-            if (help[i] == ' ' && (cut == std::string::npos || cost(i) < cost(cut)))
-                cut = i;
-        if (cut != std::string::npos)
-            lines = {help.substr(0, cut), help.substr(cut + 1)};
+        // user 2026-12-17: wrapped inside the width into even lines (up to 3), each centred; the controls line's room above
+        lines = lang::wrapBalanced(help, float(cw_ - 16), [&](const std::string& s) {
+            int w, h;
+            measureRaw(s, f, w, h);
+            return float(w - 4 * int(std::count(s.begin(), s.end(), ' ')));
+        });
     }
     // (uxpolish: one line higher than before when the controls line hintFor() sits under it)
     const bool hint = !hintFor().empty();
     int y = lines.size() > 1 ? (hint ? 0x1B8 : 0x1C4) : (hint ? 0x1C2 : 0x1CA);
+    if (lines.size() > 2)
+        y -= 14 * int(lines.size() - 2);
     // polish (the sweep: the classic Gallery's key lines at 430 / 441 were drawn over by a two-line help, German and
     // Russian worst): on that page under them, the lines 2 closer
     const bool galleryKeys = screen_ == 17 && style != kStyleRemake;
     if (galleryKeys) y = 453;
+    if (screen_ == 16) y = 4;   // PC Mode's select: "Exit" is at the bottom, so the line goes above the title
     for (const std::string& s : lines) {
         drawSmallRaw(s, y, false);
         y += th + (galleryKeys ? 2 : 4);
@@ -592,7 +612,7 @@ void Frontend::drawSmall(const std::string& s, int y, bool dim)
     drawSmallRaw(langOn() ? lang::tr(s) : s, y, dim);
 }
 
-void Frontend::drawSmallRaw(const std::string& sIn, int y, bool dim)
+void Frontend::drawSmallRaw(const std::string& sIn, int y, bool dim, int left, int dimPct)
 {
     const uint32_t f = 0x800000;
     int tw, th;
@@ -600,12 +620,12 @@ void Frontend::drawSmallRaw(const std::string& sIn, int y, bool dim)
     if (const render::TtfText* tf = lang::fontFor(sIn)) {   // lang: the language's font
         if (langCheck && tw > cw_ - 4)
             langOverflow(sIn, 0, tw, cw_, nullptr);
-        ttfDraw(sIn, f, std::max(2, (cw_ - tw) / 2), y, th, dim, tf);
+        ttfDraw(sIn, f, left >= 0 ? left : std::max(2, (cw_ - tw) / 2), y, th, dim, tf);
         return;
     }
     const std::string& s = lang::plain(sIn) ? sIn : pcBytes(sIn);
     tw -= 4 * int(std::count(s.begin(), s.end(), ' '));   // (measure's spaces are 8 wide, ours 4)
-    int x = std::max(2, (cw_ - tw) / 2);
+    int x = left >= 0 ? left : std::max(2, (cw_ - tw) / 2);
     for (const char ch : s) {
         const int g = ch == ' ' ? 0 : glyph(uint8_t(ch), f);
         if (!g) {
@@ -623,13 +643,37 @@ void Frontend::drawSmallRaw(const std::string& sIn, int y, bool dim)
                         continue;
                     uint8_t* d = &(*canvas_)[(size_t(dy) * cw_ + size_t(dx)) * 4];
                     for (int c = 0; c < 3; ++c)
-                        d[c] = dim ? uint8_t(p[c] * 2 / 5) : p[c];   // (menu3: dimmer, was 3 / 5)
+                        d[c] = dim ? uint8_t(p[c] * dimPct / 100) : p[c];   // (menu3: dimmer, was 3 / 5)
                 }
         } else if (x + gw <= cw_)
             blit(g, x, y);
         x += gw + 1;
     }
 }
+
+
+// modpage3 (user 2026-12-17: "the description is still too small"): a block of body text on a settings page, as the
+// Classic style draws it: the row font's mixed-case serif (sentence case) drawn smaller (capitals 15 pixels high of the font box), dimmer,
+// indented beside a thin bar, a line to a row slot.
+// w.text: the line; w.user: 1 + (the block goes on in the next slot) + 2 * (it goes on from the slot before)
+void Frontend::drawNote(Widget& w)
+{
+    int x, y, ww, hh;
+    absRect(w, x, y, ww, hh);
+    const bool goesOn = (w.user - 1) & 1, fromBefore = (w.user - 1) & 2;
+    const int slot = 0x1A;
+    const int barTop = fromBefore ? y : y + 3, barBot = goesOn ? y + slot : y + slot - 3;
+    for (int py = std::max(barTop, 0); py < std::min(barBot, int(kHeight)); ++py)
+        for (int px = x + 2; px < x + 4 && px < cw_; ++px) {
+            uint8_t* d = &(*canvas_)[(size_t(py) * cw_ + size_t(px)) * 4];
+            d[0] = 0x8A, d[1] = 0x2A, d[2] = 0x22, d[3] = 255;
+        }
+    std::string t = w.text;   // (the mod's own words: not translated)
+    if (t.size() > 3)
+        t = util::utf8Fit(t, "...", [&](const std::string& q) { return cScaledWidth(q, 15.0f) <= ww - 16; });
+    cScaledText(t, x + 12, y + (hh - 23) / 2, 15.0f, 0x918A84);   // (dimmer than a row)
+}
+
 
 // ---- lang: the language's texts on the Classic screens ----
 // the font's em (pixels) for the PC font of flags (its capitals th high); the small fonts at least 12 pixels (Hangul /
@@ -778,7 +822,10 @@ std::string Frontend::hintFor() const
     case 17: case 19: return "";   // the Gallery / Cut-scenes: their own keys line at the bottom
     case 20: return "Up/Down Pick    Enter/A Play    Esc/B Back";
     case 21: return "Enter/A Choose    Esc/B No";
-    case 100: return "Enter/A Change    Right-click List    Esc/B Back";   // (optui: a row's dropdown)
+    case 100:
+        if (creator || packPage) return "Enter/A Choose    Esc/B Back";
+        if (modsSplit()) return "Enter/A Change    Esc/B Back";   // (the Mods page: no dropdown rows; Enter / A switches the mod)
+        return "Enter/A Change    Right-click List    Esc/B Back";   // (optui: a row's dropdown)
     default: return "Enter/A Choose    Esc/B Back";
     }
 }
@@ -932,11 +979,28 @@ std::vector<Frontend::MainItem> Frontend::mainMenuItems()
                              }});
         items.push_back({-1, "Back", "Back to the main menu (Escape)", group(kGroupTop)});
     } else if (grp == kGroupSurvival) {   // menu141: Survival's arenas, one picked plays it (the players asked first)
+        // survmenu (user 2026-12-17: Survival > Chapter > map name, in order; a Custom tab for the players' own arenas)
         heading("Survival");
+        static const char* const kChapterNames[5] = {"Custom", "Chapter 1", "Chapter 2", "Chapter 3", "Chapter 4"};
+        for (int c = 1; c <= 5; ++c) {
+            const int ch = c % 5;   // (1-4, then 0 = Custom)
+            const bool any = !survivalArenasOfChapter(ch).empty() || ch == 0;
+            items.push_back({-1, kChapterNames[ch], "Endless rounds, points to spend between them, cut creatures; own high scores",
+                             any && startSurvival ? std::function<void()>([this, ch]() {
+                                 survivalChapter_ = ch;
+                                 mainGroup_ = kGroupSurvivalChapter;
+                                 screenMainMenu();
+                             }) : nullptr});
+        }
+        items.push_back({-1, "Back", "Back to More Modes (Escape)", group(kGroupMore)});
+    } else if (grp == kGroupSurvivalChapter) {   // survmenu: one chapter's arenas (or the Custom tab's), one picked plays it
         const std::vector<SurvivalArena>& arenas = survivalArenas();
-        for (size_t i = 0; i < arenas.size() && i < 8; ++i) {
-            const std::string name = arenas[i].name;
-            items.push_back({-1, name, "Endless rounds, points to spend between them, cut creatures; own high scores",
+        const std::vector<int> mine = survivalArenasOfChapter(survivalChapter_);
+        heading(survivalChapter_ ? "Chapter " + std::to_string(survivalChapter_) : std::string("Custom"));
+        for (size_t n = 0; n < mine.size() && n < 7; ++n) {
+            const size_t i = size_t(mine[n]);
+            const std::string name = arenas[i].name, shown = arenas[i].shortName;
+            items.push_back({-1, shown, "Endless rounds, points to spend between them, cut creatures; own high scores",
                              startSurvival ? std::function<void()>([this, i, name]() {
                                  if (onSurvivalArenaPick)
                                      onSurvivalArenaPick(int(i));
@@ -947,7 +1011,9 @@ std::vector<Frontend::MainItem> Frontend::mainMenuItems()
                                             [this]() { screenMainMenu(); });
                              }) : nullptr});
         }
-        items.push_back({-1, "Back", "Back to More Modes (Escape)", group(kGroupMore)});
+        if (mine.empty())   // (the Custom tab with no arena mod on)
+            items.push_back({-1, "No custom arenas - see docs/modding.md", "No custom arenas - see docs/modding.md", nullptr});
+        items.push_back({-1, "Back", "", group(kGroupSurvival)});
 #if HOTD_HORDE
     } else if (grp == kGroupHorde) {   // menu141: Horde's sizes, one picked plays it (the players asked first)
         heading("Horde");
@@ -979,6 +1045,9 @@ std::vector<Frontend::MainItem> Frontend::mainMenuItems()
         heading("Extras");
         items.push_back({-1, "Gallery", openGallery ? "The characters and creatures in 3D" : "Gallery: needs the arcade files",
                          openGallery ? std::function<void()>([this]() { const auto f = openGallery; f(); }) : nullptr});
+        // charmaker (the user's own idea, 2026-12-17; in Extras, the user 12-18): characters from the game's bodies and parts
+        items.push_back({-1, "Character Creator", "Experimental: your own character from the game's bodies and parts",
+                         openCharMaker ? std::function<void()>([this]() { const auto f = openCharMaker; f(); }) : nullptr});
         items.push_back({-1, "Jukebox", openJukebox ? "The music, sound effects and voices" : "Jukebox: no sound files or sound device",
                          openJukebox ? std::function<void()>([this]() { const auto f = openJukebox; f(); }) : nullptr});
         // (menu141: High Scores left the top for Extras)
@@ -1020,6 +1089,7 @@ std::string Frontend::mainMenuHead()
 void Frontend::screenMainMenu()
 {
     charSel = false;   // charsel: the Character Select left (screen 16 is PC Mode's again)
+    pcPick_ = -1;      // v150fix (B4): PC Mode's grid picker left too
     if (style == kStyleRemake) {   // remakemenu: the same items, the Remake style's layout
         remakeMainMenu();
         return;
@@ -1531,7 +1601,7 @@ void Frontend::drawHole(Widget& w)
 
 // ours: the Gallery's category column (screens 17 and 19), the shown category yellow; Model / Background / Exit are
 // the gallery page's own (screenGallery adds them under it)
-void Frontend::galleryColumn(Widget* root, const std::vector<std::string>& categories, int selected)
+void Frontend::galleryColumn(Widget* root, const std::vector<std::string>& categories, int selected, const GalleryText* g)
 {
     static const char* const kHelp[] = {
         "The two agents and their second looks. Key: 1",
@@ -1540,8 +1610,15 @@ void Frontend::galleryColumn(Widget* root, const std::vector<std::string>& categ
         "The four chapter bosses. Key: 4",
         "The golden frog, the items hidden in props, and props worth a look. Key: 5",
         "Creatures and models in the arcade data that the game never uses. Key: 6",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
     };
     const int n = int(categories.size());
+    // gallery3: the categories' own numbers (the HOTD2 section lists only its four)
+    const std::vector<int>* ids = g && !g->categoryIds.empty() ? &g->categoryIds : nullptr;
+    auto idOf = [&](int c) { return ids && c < int(ids->size()) ? (*ids)[size_t(c)] : c; };
     for (int c = 0; c <= n; ++c) {
         const bool scenes = c == n;
         const std::string label = scenes ? "Cut-scenes" : categories[size_t(c)];
@@ -1560,8 +1637,9 @@ void Frontend::galleryColumn(Widget* root, const std::vector<std::string>& categ
             else
                 w->flags |= 0x80000;   // (grey: no Cut-scenes page)
         } else {
-            w->help = c < int(sizeof kHelp / sizeof kHelp[0]) ? kHelp[c] : "";
-            setHandlers(w, [this, c](Widget&) {
+            w->help = idOf(c) < int(sizeof kHelp / sizeof kHelp[0]) ? kHelp[idOf(c)] : "";
+            const int cat = idOf(c);
+            setHandlers(w, [this, cat](Widget&) {
                 walking_ = false;
                 if (screen_ == 19) {   // from the Cut-scenes page: the Gallery at that category
                     if (openGallery) {
@@ -1571,11 +1649,33 @@ void Frontend::galleryColumn(Widget* root, const std::vector<std::string>& categ
                 }
                 if (onGallery) {
                     const auto f = onGallery;
-                    f(100 + c);
+                    f(100 + cat);
                 }
                 screenGallery();
             }, &Frontend::hitText);
         }
+    }
+    if (g && g->sections) {   // gallery3: the section switch (HOTD1 / HOTD2) under the column
+        Widget* w = widgetNew();
+        addChild(root, w);
+        texts_.push_back(g->section == 0 ? "HOTD2 >" : "< HOTD1");
+        setText(w, texts_.back(), 0x20000);
+        setRect(w, 10, 22, 146, 24);   // (above the categories, left of the page title: the rows below keep their places)
+        w->fitW = 146;
+        if (lang::rtl()) w->ttfScale = 0.85f;
+        w->help = "Switch between HOTD1 and the HOTD2 section (from the mods). Key: Y";
+        setHandlers(w, [this](Widget&) {
+            walking_ = false;
+            if (screen_ == 19 && openGallery) {
+                const auto og = openGallery;
+                og();
+            }
+            if (onGallery) {
+                const auto f = onGallery;
+                f(18);
+            }
+            screenGallery();
+        }, &Frontend::hitText);
     }
 }
 
@@ -1691,7 +1791,10 @@ void Frontend::screenGallery()
     std::vector<std::string> cats = g.categories;
     if (cats.empty())
         cats = {"Players", "Humans", "Creatures", "Bosses", "Items", "Cut Content"};
-    galleryColumn(root, cats, g.category);
+    int selRow = g.category;   // gallery3: the shown category's row (the HOTD2 section lists its own four)
+    for (size_t k = 0; k < g.categoryIds.size(); ++k)
+        if (g.categoryIds[k] == g.category) selRow = int(k);
+    galleryColumn(root, cats, selRow, &g);
     const int y1 = 50 + int(cats.size() + 1) * 25 + 14;
     Widget* src = text("Model: " + g.source, 10, y1, 146, 24, g.otherSource ? 0x20000 : 0xA0000);
     src->help = g.otherSource ? "Switch between the arcade and the PC models. Key: S" : "Only one model source is there";
@@ -1736,8 +1839,16 @@ void Frontend::screenGallery()
     } else {
         text(g.name, r[0], r[1] - 13, 260, 12, 0x800000);   // (no info panel: the name small at the top left)
     }
-    if (!g.motion.empty())
-        text("Motion " + g.motion, r[0], 386, r[2], 12, 0x800020);
+    if (!g.motion.empty()) {   // (fe2: with the Animations line at the right, the motion line in the room left of it)
+        Widget* mo = text("Motion " + g.motion, r[0], 386, g.animationsRow ? r[2] - 170 : r[2], 12, 0x800020);
+        if (g.animationsRow)
+            mo->fitW = r[2] - 176, mo->fitFont = true;
+    }
+    if (g.animationsRow) {   // galanim: a HOTD2 rig with clips of its own: its own or HOTD1's (key 8)
+        Widget* an = text("Animations: " + g.animations, r[0] + r[2] - 160, 386, 160, 12, 0x800004);
+        an->help = GalleryText::kAnimationsHelp;
+        setHandlers(an, act(19), &Frontend::hitText);
+    }
     struct Button { std::string label, help; int action; };
     const Button row[4] = {
         {"< Prev", "The one before in this category. Keys: Q, Page Up, pad: LB", 0},
@@ -1750,9 +1861,10 @@ void Frontend::screenGallery()
         w->help = row[c].help;
         setHandlers(w, act(row[c].action), &Frontend::hitText);
     }
-    text(g.pad ? "LB/RB: entry  L3: category  sticks: turn, pan  LT/RT: zoom  X: motion  Start: hide UI"
+    Widget* keys1 = text(g.pad ? "LB/RB: entry  L3: category  sticks: turn, pan  LT/RT: zoom  X: motion  Start: hide UI"
                : "Q/E: entry  Tab: category  drag: turn  right drag: pan  wheel: zoom  Space: motion  T: hide UI",
          0, 430, 0, 12, 0x800020);   // (polish: 4 higher, and the next one: the help line under them, not over them)
+    keys1->fitW = kWidth - 40, keys1->fitFont = true;   // (a long translation kept inside the page's faded edges)
     // gallery blood / gallery dismemberment: the Gallery's own blood settings and the body parts' damage (keys), their
     // state over the window's top left
     if (!g.pad)
@@ -1842,7 +1954,7 @@ void Frontend::screenScenes()
         std::vector<std::string> cats = g.categories;
         if (cats.empty())
             cats = {"Players", "Humans", "Creatures", "Bosses", "Items", "Cut Content"};
-        galleryColumn(root, cats, int(cats.size()));
+        galleryColumn(root, cats, int(cats.size()), &g);
     }
     const int half = (int(s.rows.size()) + 1) / 2;
     // polish (the sweep: "2-21 The Hangedman's defeat" ran off the screen's right edge, the PC font cannot be made
@@ -1881,6 +1993,8 @@ void Frontend::screenScenes()
         {"Play", "Watch it. The game runs ahead to it first, the next time at once. Key: F5", 2, true},
     };
     for (int c = 0; c < 3; ++c) {
+        if (s.mods && c != 2)
+            continue;   // (fe2: a mod's scene: Play only)
         Widget* w = text(rows[c].label, x0 + c * pw / 3, y1 + 18, pw / 3, 24, rows[c].on ? 0x20020 : 0xA0020);
         w->fitW = pw / 3 - 6;
         if (lang::rtl())
@@ -1888,6 +2002,19 @@ void Frontend::screenScenes()
         w->help = rows[c].help;
         if (rows[c].on)
             setHandlers(w, act(rows[c].action), &Frontend::hitText);
+    }
+    if (s.mods) {   // fe2: the HOTD2 section's scenes: the list, Play, Exit
+        if (!s.status.empty())
+            text(s.status, x0, y1 + 50, pw, 12, 0x800020);
+        text("Any key, click or button while it plays: back here", 0, y1 + 66, 0, 12, 0x800020);
+        text("Q / E: scene  F5: play  Tab: category", 0, 434, 0, 12, 0x800020);
+        Widget* back = text("Exit", 10, 400, 146, 24, 0x20000);
+        back->help = "Back to the main menu (Escape)";
+        back->tag = 1;   // Escape
+        setHandlers(back, act(3), &Frontend::hitText);
+        if (lang::rtl())
+            mirrorPage(root);
+        return;
     }
     // Clean View (for recording clips): no HUD, crosshairs, cursor or viewer text while watching
     Widget* cw = text(std::string("Clean View: ") + (s.clean ? "On" : "Off"), x0, y1 + 44, pw / 3, 24, 0x20020);
@@ -1938,8 +2065,12 @@ void Frontend::screenScenes()
     if (!s.status.empty())
         text(s.status, x0, y2 + 66 + (nCast > 0 ? 0 : 6), pw, 12, 0x800020);
     // (cutfix: slow motion on M, Free Cam on F, a pad's stick click)
-    text("Space pause, R replay, M slow, F free cam, C clean, T subs, A actors, Esc back", 0,
-         y2 + 80 + (nCast > 0 ? 0 : 6), 0, 12, 0x800020);
+    const std::string keys = "Space pause, R replay, M slow, F free cam, C clean, T subs, A actors, Esc back";
+    Widget* kw = text(keys, 0, y2 + 80 + (nCast > 0 ? 0 : 6), 0, 12, 0x800020);
+    int keysW = 0, keysH = 0;
+    measureRaw(langOn() ? lang::tr(keys) : keys, 0x800020, keysW, keysH);
+    if (keysW > kWidth - 2 * 160)   // a long line, centred, would run under "Exit" (10..156): beside it instead
+        kw->x = 160, kw->w = kWidth - 164, kw->fitW = kWidth - 164, kw->fitFont = true;
     text("Q / E: scene  P: players  M: models  1-4: actors  C: clean  T: subs  F5: play  Tab: category", 0, 434, 0, 12, 0x800020);
     Widget* back = text("Exit", 10, 400, 146, 24, 0x20000);
     back->help = "Back to the main menu (Escape)";
@@ -2041,7 +2172,7 @@ void Frontend::screenChapters()
     addChild(root, title);
     setText(title, "Chapter Select", 0x10020);
     setRect(title, 0, 0x20, 0, 0);
-    static const char* const kBoss[4] = {"The Chariot", "The Hanged Man", "The Hermit", "The Magician"};
+    static const char* const kBoss[4] = {"The Chariot", "The Hangedman", "The Hermit", "The Magician"};
     const int colW = 148, x0 = (cw_ - 4 * colW) / 2;
     for (int c = 0; c < 4; ++c) {
         const bool on = chapterEnabled[c] && onChapter;
@@ -2235,7 +2366,7 @@ void Frontend::screenBossMode()
         // uxpolish: the PC's pictures have no names: the help line says who it is and what the run is
         static const char* const kHelp[5] = {
             "The Chariot (Chapter 1's boss): beat it as fast as you can, the best times go in its table",
-            "The Hanged Man (Chapter 2's boss): beat it as fast as you can, the best times go in its table",
+            "The Hangedman (Chapter 2's boss): beat it as fast as you can, the best times go in its table",
             "The Hermit (Chapter 3's boss): beat it as fast as you can, the best times go in its table",
             "The Magician (Chapter 4's boss): beat it as fast as you can, the best times go in its table",
             "All Bosses: the four bosses one after the other on one clock"};
@@ -2866,6 +2997,18 @@ void Frontend::screenExtras()
 {
     if (rowsFilter)   // (fxux: the in-game Settings)
         rowsFilter(extras, extrasTitle);
+    if (creator) {   // creator: the Character Creator's page (frontend_creator.cpp)
+        screenCreator();
+        return;
+    }
+    if (packPage) {   // a mod pack's options page (frontend_pack.cpp)
+        screenPack();
+        return;
+    }
+    if (modsSplit()) {   // modsui: the Mods page: a list and a panel (frontend_mods.cpp)
+        modsPage();
+        return;
+    }
     if (style == kStyleRemake) {   // remakemenu: the same rows on the Remake style's page
         remakeSettings(extrasTitle, &extras, extrasTab >= 0 ? extrasTab + 1 : -1, [this]() {
             if (extrasExit) {   // a copy: it may clear itself
@@ -2891,6 +3034,22 @@ void Frontend::screenExtras()
     // a category's page: the strip of the categories under the title
     if (extrasTab >= 0)
         tabStrip(root, 0x3A, extrasTab);
+    if (setSplit(extrasTitle, extrasTab >= 0 ? extrasTab + 1 : -1)) {   // setsplit: a list and a panel (frontend_settings.cpp)
+        if (cdRow_ >= 0 && cdKey_ != extrasTitle)
+            cdRow_ = -1;
+        if (cdRow_ >= 0)
+            cdKey_ = extrasTitle;
+        cRows_.clear();
+        classicSetSplit(root);
+        artRows_ = &extras;   // (the dropdowns' icons)
+        artSig_.clear();
+        for (const Extra& x : extras)
+            if (x.art)
+                artSig_ += x.value ? x.value() + "|" : std::string("|");
+        if (cdRow_ >= 0)
+            classicDropdown();
+        return;
+    }
     Widget* panel = widgetNew();
     addChild(root, panel);
     setRect(panel, 0x60, 0x5C, 0x1C0, 0);
@@ -2922,6 +3081,15 @@ void Frontend::screenExtras()
         addChild(panel, l);
         setRect(l, 0, y, 0, th);
         cRows_.push_back({panel->x, panel->y + y, panel->w, th, i});
+        l->extra = i;   // (makerpolish: hoveredExtra)
+        if (e.note) {   // modpage2: body text (a mod's description): drawn small and muted beside a bar, not a row (no cursor, no click)
+            setText(l, e.name, 0x20002);
+            l->draw = &Frontend::drawNote;
+            l->raw = true;
+            l->user = e.note;
+            l->help = e.help;
+            continue;
+        }
         std::string v = e.value ? e.value() : std::string();
         // uxpolish: a row that does nothing now is grey with the reason as its help line; an experimental one has the
         // small tag after its label and "Experimental:" before its help line
@@ -2944,11 +3112,16 @@ void Frontend::screenExtras()
         const bool vRaw = e.raw || langOn();
         if (langOn() && !e.raw)
             v = lang::tr(v);
+        int fitV = 0;
         if (!v.empty() && labelW > 0) {
             auto valueW = [this](const std::string& s) { int w2 = 0, h2 = 0; measureRaw(s, 0x20000, w2, h2); return w2; };
             // (misc17: a whole letter at a time, and it ends: before, when not even "..." fitted beside a long label
             // (Hebrew, Japanese), "..." / "....." / "...." went round for ever and the menu froze)
-            if (v.size() > 1)
+            // a value a little too wide ("Pad  Up/Down letter ... Left delete"): drawn smaller (to 3/4), cut past that
+            const int room = panel->w - labelW - 16;
+            if (room > 0 && valueW(v) > room && room * 4 >= valueW(v) * 3)
+                fitV = room;
+            else if (v.size() > 1)
                 v = util::utf8Fit(v, "...", [&](const std::string& t) { return labelW + 16 + valueW(t) <= panel->w; });
         }
         if (exp && labelW > 0)
@@ -2993,6 +3166,7 @@ void Frontend::screenExtras()
         setText(val, v, !on ? 0xA0004 : 0x20004);
         val->raw = vRaw;
         val->rtlRow = true;
+        if (fitV) val->fitW = fitV, val->fitFont = true;
     }
     const int exitY = per * step + 6;   // panel-relative: 0x5C + 0x13E = 0x19A
     if (pages > 1) {   // the PC's arrows (0xD8 / 0xD9, yellow while hovered) turn the pages; "n/m" between them
@@ -3053,20 +3227,83 @@ void Frontend::screenExtras()
         if (bottom - top >= 70)
             rangeWidgets(root, panel->x - 16, top, panel->w + 32, bottom - top);
     }
-    if (!cd)
+    if (cd)
+        classicDropdown();
+}
+
+// songtabs: the choices (their places in e.choices) of a list's tab; a list without tabs: all
+std::vector<int> Frontend::listShown(const Extra& e, int tab) const
+{
+    std::vector<int> out;
+    for (int k = 0; k < int(e.choices.size()); ++k) {
+        const int t = e.choiceTabs.empty() || !e.choiceTab ? -1 : e.choiceTab(k);
+        if (t < 0 || t == tab)
+            out.push_back(k);
+    }
+    return out;
+}
+
+void Frontend::listTabTo(int tab)
+{
+    if (tab == listTab_)
         return;
-    // optui: the dropdown (a right-click on a row with a list; the click still steps): the values in a dark box under
-    // the row (above it without room), the current one yellow, a long list scrolled (the wheel, its "more" lines);
-    // a click outside closes it
+    listTab_ = tab;
+    if (onCue) onCue(28);
+    walking_ = false;
+    if (ddOpen()) {
+        ddScroll_ = 0, ddFocus_ = true;
+        if (rebuild_) {
+            const auto f = rebuild_;
+            f();
+        }
+    } else if (cdOpen()) {
+        cdScroll_ = 0;
+        screenExtras();
+    }
+}
+
+void Frontend::listTabStep(int dir)
+{
+    const Extra* e = ddOpen() && ddRows_ && ddRow_ < int(ddRows_->size()) ? &(*ddRows_)[size_t(ddRow_)]
+                     : cdOpen() && cdRow_ < int(extras.size())            ? &extras[size_t(cdRow_)]
+                                                                          : nullptr;
+    if (!e || e->choiceTabs.empty())
+        return;
+    const int n = int(e->choiceTabs.size());
+    listTabTo((listTab_ + dir + n) % n);
+}
+
+// optui: the dropdown (a right-click on a row with a list; the click still steps): the values in a dark box under
+// the row (above it without room), the current one yellow, a long list scrolled (the wheel, its "more" lines);
+// a click outside closes it. The row: cRows_' (setsplit: the list's rows too)
+void Frontend::classicDropdown()
+{
+    if (cdRow_ < 0 || cdRow_ >= int(extras.size()))
+        return;
+    int tw, th;
+    measure("A", 0x20000, tw, th);
     const Extra& e = extras[size_t(cdRow_)];
     const RowRect* rr = nullptr;
     for (const RowRect& q : cRows_)
-        if (q.i == cdRow_) rr = &q;
+        if (q.i == cdRow_ && !rr)
+            rr = &q;
     if (!rr)
         return;
     const std::vector<std::string> ch = e.choices;
-    const int nItems = int(ch.size()), curIdx = e.choiceNow ? e.choiceNow() : -1;
+    const int curIdx = e.choiceNow ? e.choiceNow() : -1;
     const std::string curV = e.value ? e.value() : std::string();
+    int curK = -1;
+    for (int k = 0; k < int(ch.size()); ++k)
+        if (curIdx >= 0 ? k == curIdx : ch[size_t(k)] == curV)
+            curK = k;
+    // songtabs: the tab's choices; the box as high as the longest tab needs (it stays put from tab to tab)
+    const int nTabs = int(e.choiceTabs.size());
+    if (nTabs && cdScroll_ < 0)
+        listTab_ = curK >= 0 && e.choiceTab ? std::max(0, e.choiceTab(curK)) : 0;
+    const std::vector<int> shown = listShown(e, listTab_);
+    int nItems = int(shown.size()), nMost = nItems;
+    for (int t = 0; t < nTabs; ++t)
+        nMost = std::max(nMost, int(listShown(e, t).size()));
     const bool icons = bool(e.art);
     const int ih = icons ? 30 : th + 4, m = 4, moreH = 12;
     int widest = 0;
@@ -3074,23 +3311,23 @@ void Frontend::screenExtras()
         widest = std::max(widest, rowTextWidth(c));
     const int lw0 = widest + 24 + (icons ? 36 : 0);
     const int below = kHeight - 4 - (rr->y + rr->h + 2), above = rr->y - 2 - 4;
-    int vis = std::min(nItems, icons ? 8 : 12);
-    auto heightOf = [&](int v) { return v * ih + 2 * m + (v < nItems ? 2 * moreH : 0); };
+    const int tabH = nTabs ? th + 8 : 0;
+    int vis = std::min(nMost, icons ? 8 : 12);
+    auto heightOf = [&](int v) { return v * ih + 2 * m + (v < nMost ? 2 * moreH : 0) + tabH; };
     while (vis > 3 && heightOf(vis) > std::max(below, above))
         --vis;
+    const bool longest = vis < nMost;
+    const int lh = heightOf(vis), sbW = longest ? 12 : 0;   // (menufb: the scroll bar's room)
+    vis = std::min(vis, nItems);
     const bool scroll = vis < nItems;
-    const int lh = heightOf(vis), sbW = scroll ? 12 : 0;   // (menufb: the scroll bar's room)
     const int lw = std::min(kWidth - 8, lw0 + sbW);
     const int lx = std::max(4, rr->x + rr->w - lw);
     int ly = rr->y + rr->h + 2;
     if (ly + lh > kHeight - 4)
         ly = std::max(4, rr->y - lh - 2);
-    int curK = -1;
-    for (int k = 0; k < nItems; ++k)
-        if (curIdx >= 0 ? k == curIdx : ch[size_t(k)] == curV)
-            curK = k;
+    const int curAt = int(std::find(shown.begin(), shown.end(), curK) - shown.begin());
     if (cdScroll_ < 0)
-        cdScroll_ = curK >= 0 ? curK - vis / 2 : 0;
+        cdScroll_ = curK >= 0 && curAt < nItems ? curAt - vis / 2 : 0;
     cdScroll_ = std::clamp(cdScroll_, 0, nItems - vis);
     // (appended at the root's end: drawn over everything, tried first by nothing before them; the catcher last)
     auto append = [this](Widget* w) {
@@ -3103,14 +3340,33 @@ void Frontend::screenExtras()
     append(box);
     setRect(box, lx, ly, lw, lh);
     box->draw = &Frontend::drawCBox;
+    for (int t = 0, x = lx + 10; t < nTabs; ++t) {   // songtabs: the tabs along the top, the open one yellow
+        Widget* tb = widgetNew();
+        append(tb);
+        texts_.push_back(e.choiceTabs[size_t(t)]);
+        const int w = rowTextWidth(texts_.back());
+        setRect(tb, x, ly + m, w, th);
+        setText(tb, texts_.back(), 0x20002);
+        tb->help = e.help;
+        if (t == listTab_)
+            tb->draw = &Frontend::drawTextLit;
+        setHandlers(tb, [this, t](Widget&) { listTabTo(t); }, &Frontend::hitRect);
+        x += w + 24;
+    }
+    const int top = ly + m + tabH;
     for (int v = 0; v < vis; ++v) {
-        const int k = cdScroll_ + v;
+        const int k = shown[size_t(cdScroll_ + v)];
         Widget* it = widgetNew();
         append(it);
-        setRect(it, lx + 10 + (icons ? 36 : 0), ly + m + (scroll ? moreH : 0) + v * ih, lw - 14 - sbW - (icons ? 36 : 0), ih);
-        texts_.push_back(ch[size_t(k)]);
+        const int room = lw - 14 - sbW - (icons ? 36 : 0);
+        setRect(it, lx + 10 + (icons ? 36 : 0), top + (longest ? moreH : 0) + v * ih, room, ih);
+        texts_.push_back(rowTextWidth(ch[size_t(k)]) <= room   // (songpick: a long file name: cut on a whole letter)
+                             ? ch[size_t(k)]
+                             : util::utf8Fit(ch[size_t(k)], "...", [&](const std::string& q) { return rowTextWidth(q) <= room; }));
+        if (texts_.back() != ch[size_t(k)])
+            lang::keep(texts_.back());
         setText(it, texts_.back(), 0x20002);
-        it->help = e.help;
+        it->help = e.choiceHelp ? e.choiceHelp(k) : e.help;
         if (k == curK)
             it->draw = &Frontend::drawTextLit;
         else if (e.choiceOff && e.choiceOff(k))
@@ -3134,7 +3390,7 @@ void Frontend::screenExtras()
             continue;
         Widget* mo = widgetNew();
         append(mo);
-        setRect(mo, lx, d ? ly + lh - m - moreH : ly + m, lw - sbW, moreH);
+        setRect(mo, lx, d ? ly + lh - m - moreH : top, lw - sbW, moreH);
         setText(mo, d ? "more below" : "more above", 0x800020);
         mo->help = e.help;
         setHandlers(mo, [this, d, vis](Widget&) {
@@ -3144,7 +3400,7 @@ void Frontend::screenExtras()
         }, &Frontend::hitRect);
     }
     if (scroll)   // menufb: the list's scroll bar at its right
-        scrollBar(root_, lx + lw - sbW, ly + m + moreH, 6, vis * ih, cdScroll_, vis, nItems, [this](int first) {
+        scrollBar(root_, lx + lw - sbW, top + moreH, 6, vis * ih, cdScroll_, vis, nItems, [this](int first) {
             cdScroll_ = first;
             screenExtras();
         }, true);
@@ -3605,14 +3861,18 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
     // nothing else, a mouse move also moves the hand
     const bool mainShown = sc_ > 1 && screen_ == 1;
     const bool reset = fadeReset_ || !mainShown;
-    if (reset || anyIn)
-        lastInputMs_ = nowMs, fadeReset_ = false;
     const uint32_t dt = std::min<uint32_t>(nowMs - fadeLastMs_, 100);
+    // idle: the time the menu was really shown, a thirtieth of a second a frame at most (a first start's loading on a
+    // busy PC counted as idle: the menu faded by itself and the first key only woke it)
+    if (reset || anyIn)
+        idleMs_ = 0, fadeReset_ = false;
+    else
+        idleMs_ = std::min<uint32_t>(idleMs_ + std::min<uint32_t>(dt, 34), 1u << 30);
     fadeLastMs_ = nowMs;
     const bool waking = anyIn && fadeLin_ > 0.5f;
     if (reset)
         fadeLin_ = 0.0f;
-    else if (nowMs - lastInputMs_ >= 5000)
+    else if (idleMs_ >= 5000)
         fadeLin_ = std::min(1.0f, fadeLin_ + float(dt) / 600.0f);
     else
         fadeLin_ = std::max(0.0f, fadeLin_ - float(dt) / 450.0f);
@@ -3623,12 +3883,14 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
         wake.pad = inRaw.pad, wake.keyboard = inRaw.keyboard;
         const bool held[4] = {inRaw.up, inRaw.down, inRaw.left, inRaw.right};
         for (int k = 0; k < 4; ++k)
-            navHeld_[k] = held[k], navNext_[k] = nowMs + 380;
+            nav_[k].holdQuietly(held[k]);
     }
     (void)none;
     FrontendInput in = waking ? wake : inRaw;   // (menufb: a copy: the scroll bars and the range use the press up)
     blink_ = (frameCount_ & 8) != 0;
     nowMs_ = nowMs;
+    if (packMark_ && pv_.playerRainbow)   // (the pack page's marks in the rainbow: their part drawn again at each step)
+        if (std::string now = packMarkValue(); now != packMark_->value) packMark_->value = std::move(now), ++treeGen_;
     // padglyphs: Button Prompts: one family always (its usual pad), the keyboard always, or Auto (the device used last)
     const int forced = padForced_ ? 0 : promptChoiceStyle(promptChoice);
     if (vrStyle > 0 && !padForced_) {   // vrprompts: a VR run: the VR controller's buttons always (main.cpp sets it)
@@ -3661,7 +3923,11 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
         screenScenes();
         return;
     }
-    if (sc_ == 1 && screen_ == 100) {   // optui: the Classic settings pages: a right-click opens a row's list, the wheel
+    if (sc_ == 1 && creatorShown()) {
+        if (in.wheel) creatorWheel(in.wheel);
+    } else if (sc_ == 1 && packShown()) {
+        if (in.wheel) packListScroll_ = std::max(0, packListScroll_ - in.wheel), screenPack();
+    } else if (sc_ == 1 && screen_ == 100) {   // optui: the Classic settings pages: a right-click opens a row's list, the wheel
         if (in.mouseMoved)              // scrolls it (or turns the pages)
             px_ = std::clamp(in.mouseX, 0, cw_ - 3), py_ = std::clamp(in.mouseY, 0, kHeight - 3);
         if (in.alt && !cdOpen())
@@ -3679,7 +3945,13 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
             cdClose();
             return;
         }
-        if (in.wheel) {
+        if (in.wheel && modsSplit()) {   // modsui: the wheel scrolls the column under the hand
+            (px_ >= rSplitX_ ? modsPaneScroll_ : modsListScroll_) -= in.wheel;
+            classicMods();
+        } else if (in.wheel && !cdOpen() && setSplit(extrasTitle, extrasTab >= 0 ? extrasTab + 1 : -1)) {   // setsplit: the list
+            cSetScroll_ -= in.wheel;
+            screenExtras();
+        } else if (in.wheel) {
             if (cdOpen())
                 cdScroll_ -= in.wheel;
             else if (int(extras.size()) > kExtrasPerPage) {
@@ -3708,6 +3980,14 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
             remakeCue();
         pickPlayers(in.digit ? in.digit : pickN_ + (in.tabNext ? 1 : -1), true);   // (the page has no tabs: the rest as usual)
     }
+    if (cdOpen() && (in.tabPrev || in.tabNext)) {   // songtabs: the open list's tabs
+        listTabStep(in.tabNext ? 1 : -1);
+        return;
+    }
+    if (screen_ == 16 && (charSel || csPickMode()) && sc_ == 1 && (in.tabPrev || in.tabNext))   // charsel5: Classic Character Select: Q / E, LB / RB the tabs
+        csTabStep(in.tabNext ? 1 : -1);
+    if (screen_ == 16 && (charSel || csPickMode()) && in.wheel)   // charsel5: the wheel: the grid's rows
+        csScrollBy(-in.wheel);
     if (screen_ == 15)   // the name entry's keys (0x425188)
         for (const int k : in.nameKeys) {
             nameKey(k);
@@ -3717,10 +3997,17 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
     if (sc_ > 1) {   // remakemenu: a Remake screen's keys (the focus, not the hand); the mouse as before
         FrontendInput r = in;
         remakeNav(r, nowMs);
+        modsFollowFocus();   // (modsui: the Mods page's selection follows the keys' / pad's focus)
+        r.up = r.down = r.left = r.right = false;
+        pointerFrame(r, nowMs);
+    } else if (creatorShown() || packShown()) {   // creator: the arrows step the Classic hand
+        FrontendInput r = in;
+        creatorClassicKeys(r, nowMs);
         r.up = r.down = r.left = r.right = false;
         pointerFrame(r, nowMs);
     } else
         pointerFrame(in, nowMs);
+    setFollow();   // (setsplit: a settings page's panel follows the focus / the pointer)
     // 0x427938: the hover walk (end of 0x420A60)
     if (sc_ > 1 && root_) {   // remakemenu: the last frame's marks off (a frame not drawn would keep them: the focus moved)
         std::function<void(Widget*)> clear = [&](Widget* w) {
@@ -3734,10 +4021,13 @@ void Frontend::update(const FrontendInput& inRaw, uint32_t nowMs)
     walking_ = true;
     stackReset();
     help_.clear();
+    hoverExtra_ = -1;
     if (root_)
         hoverWalk(root_);
     walking_ = false;
     clickFrames(nowMs);
+    creatorFollowHover();
+    csFollowHover();   // charsel5: Character Select: the hand on another cell focuses it (frontend_charsel.cpp)
 }
 
 void Frontend::render(std::vector<uint8_t>& canvas)
@@ -3794,6 +4084,7 @@ void Frontend::frame(std::vector<uint8_t>& canvas)
     walking_ = true;
     stackReset();
     help_.clear();
+    hoverExtra_ = -1;
     if (root_)
         hoverWalk(root_);
     walking_ = false;
@@ -3918,13 +4209,20 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
             return previewRender(key, dir, cfg, h, rgba, w, ht);
         };
     }
-    // mods (docs/modding.md): the Mods page with the mods in data\mods (and the built-in Ragdoll)
+    // mods (docs/modding.md): the Mods page with the mods in the game folder's mods\ and data\mods (and the built-in Ragdoll);
+    // modsui: HOTD_FE_MODS=<folder>: a mods folder of its own first (laid out as the game folder's mods\), HOTD_FE_MODSEL=<id>:
+    // the mod whose panel is shown (none: the first)
+    setModGameVersion(HOTD_VERSION);
     static const std::vector<ModPack> mods = [] {
-        std::vector<std::string> dirs;
-        for (const std::string& d : lang::dataDirs()) dirs.push_back(d + "/data/mods");
+        std::vector<ModRoot> dirs;
+        if (const char* md = std::getenv("HOTD_FE_MODS")) dirs.push_back({md, true});
+        for (const std::string& d : lang::dataDirs()) dirs.push_back({d + "/mods", true});
+        for (const std::string& d : lang::dataDirs()) dirs.push_back({d + "/data/mods", false});
         return findMods(dirs);
     }();
-    hooks.modsRows = []() { return menuModRows(cfg, mods, nullptr, nullptr); };
+    if (const char* ms = std::getenv("HOTD_FE_MODSEL")) fe.modsSel = ms;
+    if (const char* ss = std::getenv("HOTD_FE_SEL")) fe.setSelName = ss;   // (setsplit: the settings row on the panel)
+    hooks.modsRows = [&fe]() { return menuModRows(cfg, mods, nullptr, nullptr, []() {}, []() {}, &fe.modsSel); };   // (modkit / modsfolder: with the folder and log buttons)
     if (menuQuest) {   // questui (HOTD_QUEST_MENUS=1): the Quest's pages, the VR rows as a headset run has them (vr.ini's defaults)
         hooks.vrDualDefault = []() { return false; };
         hooks.vrLaserDefault = []() { return true; };
@@ -3986,14 +4284,26 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
     // blood2: HOTD_FE_BLOOD=N (0 red .. 4 yellow) or RRGGBB (a custom colour, 6 hex digits): the menu's blood colour
     if (const char* bl = std::getenv("HOTD_FE_BLOOD")) {
         if (std::strlen(bl) == 6)
-            fe.bloodRgb = int(std::strtoul(bl, nullptr, 16) & 0xFFFFFF), cfg.blood = 5, cfg.bloodRgb = fe.bloodRgb;   // (menufb: the rows too)
+            fe.bloodRgb = int(std::strtoul(bl, nullptr, 16) & 0xFFFFFF), cfg.blood = 5, cfg.bloodRgb = fe.bloodRgb, cfg.menuColor = 5, cfg.menuColorRgb = fe.bloodRgb;   // (menufb: the rows too)
         else
-            fe.options.blood = std::clamp(std::atoi(bl), 0, 4);
+            fe.options.blood = fe.menuColor = std::clamp(std::atoi(bl), 0, 4);
     }
     // options (GitHub #30 / #36 ...): HOTD_FE_INI=<launcher.ini>: the pages' settings from that file (else the defaults)
     if (const char* ini = std::getenv("HOTD_FE_INI")) {
         cfg.load(ini);
         fe.options.lives = cfg.lives;
+    }
+    // songpick (testing): HOTD_FE_MUSIC=<a Custom Soundtracks folder>[|<a HOTD2 music mod's folder>]: the Audio page's song rows with it
+    if (const char* mm = std::getenv("HOTD_FE_MUSIC")) {
+        const std::string all = mm, dir = all.substr(0, all.find('|')), mod = all.size() > dir.size() ? all.substr(dir.size() + 1) : std::string();
+        const auto song = std::make_shared<SongHooks>();
+        song->songSources = [dir, mod]() {
+            SongSources s{dir, {}};
+            if (!mod.empty()) s.hotd2Mods.push_back({mod, "HOTD2"});
+            return s;
+        };
+        song->openSongFolder = []() {};
+        hooks.song = song;
     }
     // HOTD_FE_MS=<ms>: the screens' clock (the hall's drift)
     const uint32_t shotMs = std::getenv("HOTD_FE_MS") ? uint32_t(std::atoi(std::getenv("HOTD_FE_MS"))) : 0u;
@@ -4100,10 +4410,11 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
         fe.extrasExit = []() {};
         fe.screenExtras();
     } else if (screen == 118) {   // mods: the Ragdoll mod's Settings page
+        const char* shotMod = std::getenv("HOTD_FE_MOD");   // (modkit: another mod's page, by its id)
         for (const ModPack& p : mods)
-            if (p.type == "ragdoll") {
-                fe.extras = menuModSettingRows(cfg, p, nullptr);
-                fe.extrasTitle = p.name;
+            if (shotMod ? p.id == shotMod : p.type == "ragdoll") {
+                fe.extras = menuModSettingRows(cfg, p, nullptr, &mods);
+                fe.extrasTitle = p.name.size() > 24 ? util::utf8Head(p.name, 21) + "..." : p.name;
             }
         fe.extrasTab = -1;
         fe.screenExtras();
@@ -4214,6 +4525,18 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
             for (int i = 0; i < 10; ++i) r.push_back({std::string(1, char('A' + i + t)) + "AA", "-", 50000 - i * 3000 - t * 100});
             return r;
         };
+        if (const char* f = std::getenv("HOTD_FE_SURVSCORES")) {   // (testing: a Survival table file's tables)
+            static SurvivalScores t;
+            t.load(f);
+            fe.rankingTables = survivalScoreTableNames();
+            fe.rankingTables.insert(fe.rankingTables.begin(), "Arcade Mode");   // (table 0: the arcade's, as in the game)
+            fe.rankingTableRows = [](int page) {
+                std::vector<Frontend::RankRow> r;
+                for (const SurvivalScores::Row& row : survivalScoreTable(t, page - 1))
+                    r.push_back({row.name, "Round " + std::to_string(row.wave), row.score});
+                return r;
+            };
+        }
         fe.rankingTable = pg;
         fe.screenRanking();
     } else if (screen == 109) {   // (THOTD.EXE screen 9) PC Mode's high scores: the PC's defaults (pcmode_scores.h)
@@ -4248,11 +4571,14 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
         for (int p = 0; p < 4; ++p)
             if (ready & (1 << p)) fe.pcReady[p] = fe.pcChars[p] != 0;
         fe.screenPcMode();
+        if (std::getenv("HOTD_FE_CHARSEL"))   // v150fix: the story game's Character Select (charSel) for that many players
+            fe.charSelectOpen(players);
     } else {
         // menu2: HOTD_FE_PAGE 1 More Modes, 2 Extras (menu141: 3 The Typing of the Dead 0, 4 Story Mode, 5 Survival,
         // 6 Horde: Frontend::kGroup*)
         if (pg >= 1 && pg < Frontend::kGroups) {
             fe.mainMenuGroup(pg);
+            if (const char* sc = std::getenv("HOTD_FE_SURV_CHAPTER")) fe.survivalChapterPage(std::atoi(sc));   // (survmenu: 0-4, the chapter page of group 7)
             if (pg == Frontend::kGroupTotd && !fe.startTotdPractice) fe.startTotdPractice = [](bool) {};
         }
 #if HOTD_HORDE
@@ -4353,6 +4679,25 @@ int frontendShot(const std::string& pcInstall, const std::string& png, int cx, i
     }
     if (const char* dd = std::getenv("HOTD_FE_DD"))
         fe.openList(std::atoi(dd));
+    if (const char* ks = std::getenv("HOTD_FE_KEYS")) {   // songtabs (testing): keys pressed then, one a letter: L R U D, Q / E (the tabs), ! Enter, . nothing (a click's frames)
+        uint32_t ms = shotMs;
+        for (const char* k = ks; *k; ++k)
+            for (int up = 0; up < 2; ++up) {   // (pressed, let go)
+                FrontendInput in;
+                in.keyboard = true;
+                if (!up) in.left = *k == 'L', in.right = *k == 'R', in.up = *k == 'U', in.down = *k == 'D', in.tabPrev = *k == 'Q', in.tabNext = *k == 'E', in.press = *k == '!';
+                fe.update(in, ms += 40);
+                fe.render(c);
+            }
+        std::printf("front end: keys %s: list %d, focus %s\n", ks, int(fe.dropdownOpen()), fe.focusText().c_str());
+    }
+    if (const char* pd = std::getenv("HOTD_FE_PORTRAITS")) {   // v150fix: the extras' portraits from a pmportraits_<set> folder (as the game keeps them)
+        const bool ok = pmPortraitsLoad(fe, pd);
+        std::printf("front end: portraits from %s: %s\n", pd, ok ? "loaded" : "not loaded");
+        fe.pcPortraitsChanged();   // (the page was built before them: again)
+    }
+    if (const char* pp = std::getenv("HOTD_FE_PCPICK"))   // v150fix (B4): PC Mode's grid picker for seat pp (screen 116)
+        fe.pcPickOpen(std::atoi(pp));
     if (const char* bench = std::getenv("HOTD_FE_BENCH")) {   // remakemenu: n frames' time (still, then the focus moving)
         const int n = std::max(1, std::atoi(bench));
         // (blood2: passes 2 / 3 with the GPU's layers: the CPU's part of a frame, the uploads and draws not counted)

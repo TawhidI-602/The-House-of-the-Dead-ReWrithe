@@ -536,6 +536,12 @@ template <class P> void Game<P>::bat_st5_shot(uint32_t obj)
     const uint32_t r = rand();
     const uint32_t wakes = (r & 1) + 1;
     kill_score_shooter(obj, 0x50);
+    if (survivalScoring) {   // (survival2, Survival's bat rounds: its own points, as the slugs'; add_score is off there)
+        uint32_t seats = coop4_on() ? coop4_hit_seats(obj) : 0;
+        if (seats == 0)
+            seats = (of<uint32_t>(obj, 0x58) >> 1) & 3;
+        survival_hits(obj, seats, coop4_shooter(obj, prop_shooter(obj)), 0);
+    }
     of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) & 0xFFFFFEFEu;
     mem.at<uint8_t>(G::attack_slots + uint32_t(int32_t(of<int8_t>(obj, 0x2E7))) * 20) = 0;
     if (of<uint8_t>(obj, 0x2E8) != 0xFF) {

@@ -228,7 +228,11 @@ PrintWindow every 40-50 ticks (no focus change; scratch script in the session's 
   Direct3D driver with 16-bit textures and bilinear on: LINEAR on every 3D polygon's texture (the sky too), no mip
   levels, the transparent texels cut at half the filtered cover (the dark fringe of the black key texels stays, as a
   colour-keyed filtered texture has it), the HUD / 2D point-sampled as before. `--pc-renderer software|d3d`,
-  launcher.ini `pcrenderer=`. Not done: DITHERENABLE (a 16-bit target's pattern; our target is 8 bits per channel),
+  launcher.ini `pcrenderer=`. (Since then the PC pages go through `STAGEn.TBL` / `.PAL` at load, the software
+  driver's palette, pc_loader.cpp; **#103 (2026-12-17):** with Direct3D the stage's 3D pages skip it again
+  (`PcConfig::direct`, from the next load): the 16-bit colours of the reporter's real Direct3D capture, the
+  Hangedman's wings greenish and the night sky pure blue; the 2D sprites and the grey look's BROWN pages still use
+  their palettes there.) Not done: DITHERENABLE (a 16-bit target's pattern; our target is 8 bits per channel),
   the 8-bit palettised texture path (either renderer), the software driver's painter's sort and its 0x400 / 0x800
   polygon flags (not read).
 - **PC untextured polygons:** colour = the mesh's own colour table at header + 8 (an offset in BODY 0: the table lies

@@ -322,6 +322,7 @@ public:
     bool calibrated = false;   // a calibration finished (main saves cfg.gunCal); main clears it
 
     uint64_t deviceOf(int p) const;   // the input test
+    std::string deviceKeyOf(int p) const;   // seat p's device's lasting name (describe); "" none yet / not known (#115)
 
     // ipolish (Controls > Light Guns): each seat's own device (LaunchConfig::gunDev: its lasting raw-input name, the
     // device path; empty: the first gun / mouse used, as before). A pinned device goes to its seat whatever came

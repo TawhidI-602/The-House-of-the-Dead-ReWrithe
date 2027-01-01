@@ -101,6 +101,23 @@ only on walkable ground the original creatures use, never in walls". `src/game/h
 - They appear on the stop's first frame (no fade): the arcade's own creatures also step in in view; a real player
   should judge it.
 
+## The mix (2027-01-01)
+
+The user: "give horde mode more variety of creatures (not just the same creature spawning over in one section) since we have
+all 7 cut creatures now". Each copy and standing creature now asks `HordeMix` (`horde_mix.h`): of the kinds that place can send,
+one of those that came longest ago; one of 200 hit points or more (Debu, MrG) at a time. A plain walker's place (start sub-state
+0-2) can send any of the chapter's walkers and the six walking cut creatures; the other set-ups only what has their motions.
+Pioneers are mixed too. Lubin leaps in at most once an event (`sendLubin`), from a walker's place to a point of its way; the
+event's room box is open while he lives (`lubinRoom`: else his body is thrown to the world's middle). This replaces "one copy
+in 6" below. High, the same bot, before -> after:
+
+| Chapter | Kinds at a stop | Same as the one before | Longest run | Cut creatures | Chapter's end (frame) |
+|---|---|---|---|---|---|
+| 1 | 2.9 -> 7.8 | 52 % -> 9 % | 12 -> 3 | 8 % -> 40 % | 25,052 -> 26,572 |
+| 2 | 3.2 -> 8.2 | 57 % -> 13 % | 14 -> 2 | 3 % -> 39 % | 22,048 -> 22,524 |
+| 3 | 2.6 -> 10.4 | 52 % -> 17 % | 6 -> 2 | 2 % -> 27 % | 35,112 -> 35,000 |
+| 4 | 2.5 -> 8.0 | 83 % -> 30 % | 12 -> 2 | 3 % -> 26 % | 17,750 -> 18,094 |
+
 ## Cut creatures among the copies (hordepub, 2026-11-09)
 
 The user: "Horde has none of the cut creatures (Syndy, Baba, Debu, MrG ...): add them to Horde's copies too, where the
@@ -437,3 +454,21 @@ Chapter Select, PC Mode and co-op: many more enemies per wave / scene than the o
   ROM, docs/cut_content.md): give them motions / behaviour borrowed from similar used kinds so they can appear in hordes.
 - Scoring / its own top 10 (like Sonic Mode's), balance for 1-4 players, performance on low-end PCs.
 Ordered with Typing of the Dead 0 after the release work.
+
+## Smooth motion (horde2, 2026-12-17)
+
+The user: "I expect smooth motion and reasonable camera movements, a creature spawning out of nowhere that spazzes your camera
+is no good." Measured with `HOTD_HORDE_SMOOTH=1` (`horde_probe.inc`, works in the plain game too: the Arcade reference; prints
+`HSM total ...` every 3000 frames, `HSMPOP` / `HSMSEG` / `HSMTURN` lines):
+- **Turns at corners:** a copy's heading turns at most 0x600 a frame toward its lane's trail (`kTrailTurn`).
+- **Camera:** the original camera turns toward whoever holds an attack position (`game_cam_attackers_midpoint`); copies hold them
+  as the originals do and the camera answers them exactly alike (user 2026-12-17: "that is how the game worked"). The fix for
+  camera spasms is where copies enter (see Entrances below), not the camera.
+- **Pops:** a copy appears at full color on the frame it is set going, exactly as in v1.4.1 (user 2026-12-17: "just do how the zombies looked when they spawned in the previous versions"). The 36-frame dissolve-in (and the game fade level, which darkens the arcade color table) was removed; no fade code remains in Horde. What keeps a copy from popping in view is where it enters (below).
+- **Where copies enter (horde3, 2026-12-17):** the camera swings to whoever takes an attack position, copies too, as in the
+  original. A copy from a place near the camera (within `kNoCopyNear`, 150) and more than `kSwingBear` (34 degrees) off its
+  look direction claimed a position on its first frame and the still camera swung 13-26 degrees in 10 frames toward it (measured:
+  the swing grows with the bearing: 30-34 degrees -> 12-15, 40-45 -> 17-26). Such a copy is now sent from another place of its
+  event that is in view, else dropped to the reserve (`swung=` on the `HORDE:` line); the table's stand-ins (`standAtStop`)
+  beside the view are skipped. `HOTD_HORDE_SMOOTH=1` prints `HSMBIG` (each big camera turn and the copies holding a position),
+  `HSMSLOT` (each attack position taken: where the copy came from, the camera over the next 30 frames) and `HSMBIGTOTAL`.

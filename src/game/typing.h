@@ -8,8 +8,8 @@
 // it. The letters' shots hit (flinch, blood, part damage, points) but cannot kill: the enemy's hit points are held up
 // for that one frame and put back after it; the last letter's shot is the killing shot (hit points 1 first). Wrong
 // letters are misses (accuracy), they never drop the lock. Hostages / researchers get no prompt and no shot is ever
-// fired where one covers the aim point. Bosses: a long sentence per attack, each finished sentence = boss_shots real
-// shots at the weak point; a sentence not finished in its window is replaced (the window missed).
+// fired where one covers the aim point. Bosses: a long sentence per attack, each finished sentence = one real shot at
+// the weak spot; a sentence not finished in its window is replaced (the window missed).
 //
 // Determinism: everything here runs between ticks from the game's own state and the keys queued for the tick, so a
 // headless run with the scripted typist (Typist, --totd-test) plays the same frames every time; with the mode off
@@ -85,6 +85,12 @@ struct TypingConfig {
     // screen strike_seen seconds in a row (it leapt in from outside: its strike plays, no damage)
     float offscreenHold = 3.0f;
     float strikeSeen[5] = {0.8f, 0.7f, 0.6f, 0.5f, 0.4f};
+    // totdsync (the user's recording: a zombie's hit landed with one letter left): a creature whose word is being typed
+    // (a letter within typing_hold seconds, the word not done) does not begin its attack yet; 0: off
+    float typingHold = 0.0f;
+    // totd2 (user 2026-12-17): a creature covered by a wall, a pillar or another creature (by the shot test's own ray) gets no
+    // word on the screen (1); 0: measured only (HOTD_TOTD_TIMING-style counts), -1: not even measured
+    int hideOccluded = 1;
     // totd6: the graces queue (one word after another, as a typist types them): a creature's grace starts no sooner
     // than the latest one running ends, plus this (seconds; < 0: no queue, totd5's graces all from the same moment)
     float attackQueue[5] = {0.5f, 0.45f, 0.4f, 0.3f, 0.2f};
@@ -118,7 +124,7 @@ struct TypingConfig {
     // totd2 (user 2026-11-03: "the grabbed researchers can't be saved"): a creature that reached the researcher it
     // chases waits rescue_wait + attack_per_letter x its prompt's letters (from the prompt shown) before its bite
     float rescueWait[5] = {6.0f, 5.0f, 4.0f, 3.0f, 2.5f};
-    int bossShots = 3, bossShotGap = 6, bossDamageX = 3;
+    int bossHitGap = 6, bossDamageX = 3;
     // totd8: a boss strike let go after a missed window: its hits land for up to this long (or until one did)
     float bossStrikeSeconds = 6.0f;
     // totd8: a free strike (in the rest after a sentence, at the boss's own pace, boss_strike_gap seconds apart at most)
@@ -286,6 +292,8 @@ public:
     uint32_t textServed = 0, textLoops = 0;
     // a new game: difficulty 0..4 (the game's setting: very easy .. very hard), the prompts' seed (fixed: the runs repeat)
     void start(int difficulty, uint64_t seed = 0x70D0);
+    // user 2026-12-17 (Word Randomizer): a seed no earlier game used (the OS entropy, else the clock); the default seed is fixed
+    static uint64_t freshSeed();
     int difficulty() const { return difficulty_; }
     // totdrec (Practice Your Misses): after start(), the words you missed most (prompts as shown) and the letters
     // (lower case) you missed most; both empty: off. The next words of the creatures draw on them (practice_share)
@@ -296,6 +304,16 @@ public:
     bool caseSensitive() const { return difficulty_ >= cfg_.caseFromDifficulty; }
     // totdpacks: the game's mutators (set before start(); main.cpp applies one life / double speed / the table)
     TypingMutators mutators;
+    // user 2026-12-17: Options > Type Spaces: false (default, as in the Typing of the Dead games) a space in a prompt is passed over by
+    // itself and a pressed space bar is ignored (no key, no miss); true: the space bar is typed
+    bool typeSpaces = false;
+    // the keys a prompt (its text from `from` on) takes: its letters less the spaces skipped by themselves
+    size_t keyCount(const std::string& s, size_t from = 0) const;
+    // a pressed key that is no key of the game: the space bar with Type Spaces off
+    bool ignoredKey(uint32_t key) const { return key == ' ' && !typeSpaces; }
+    int wordSize = 0;   // #128: Options > Word Size: 0 Normal, 1 Large, 2 Extra Large (the HUD's words one / two steps bigger)
+    // #128 (reworked 2026-12-17: the world is never slowed): Options > Word Speed: the time a word gives, as a share of Normal's (1, 1.25, 1.5): how long a creature waits idle before it attacks, how long a boss sentence runs
+    float wordTime = 1.0f;
     // the keys that drop the lock (typing.ini drop_lock_keys; No Backspace: none)
     int dropKeys() const { return mutators.noBackspace ? 0 : cfg_.dropLockKeys; }
 
@@ -344,12 +362,14 @@ public:
         float window = -1;       // a boss sentence: the time left (0..1), else -1
         float attack = -1;       // an enemy at you: the time left before it may attack (1..0), -1 none (not yet close)
         bool danger = false;     // totd4: at you / may strike now (a thrown thing; a boss sentence running out): yellow
+        int attacking = 0;       // totd2 (user 2026-12-17): its attack animation is under way: 1 / 2 = the box flashes yellow / red (every 8 ticks), 0 not
         int hitAge = 1000;       // totd4: ticks since its last correct letter (the box's hit flash)
         int lockAge = 1000;      // totd5: ticks since it was locked (the lock-on burst)
         float z = 0;             // totd5: its depth (a far one's box sits above it, not over it)
         // totd6 (Smooth Motion): x / y are the aim point before the tick (the blended picture's alpha 0); dx / dy its
         // step over the tick (after()), so the HUD draws it at x + alpha dx with the picture's own blend
         float dx = 0, dy = 0;
+        bool skipSpaces = false; // user 2026-12-17: Type Spaces off: a space is passed over (the HUD does not mark it as typed)
         bool quick = false;      // totd7: a quick target: one key by screen side (text "g" / "h"), a key-cap box
         int group = 1;           // totd7: the creatures (props) its word takes down (a group: x / y its middle)
         float top = 0, bottom = 0;   // totd8: its body's top (the head) and bottom, arcade screen units (equal: not known)
@@ -391,6 +411,7 @@ public:
     std::map<std::string, std::pair<uint32_t, uint32_t>> given;   // list -> prompts, letters
     // the attack hold (port::gAttackHold) for this tick: true = the creature's attack waits
     bool holds(uint32_t obj);
+    bool coverAt(Runtime& rt, uint32_t obj, float x, float y);   // totd2: a shot there would hit the stage / another creature first
     // the boss hit hold (port::gHitHold): in a boss fight a hit on player 1 lands only after a missed window
     // totd2: outside a boss fight, a hit through player_hit lands only while a creature whose timer ran out is there
     // (some attacks never ask gAttackHold: the agile ones, the vomit, the taran): nothing hits before its timer
@@ -425,9 +446,11 @@ private:
         float x = 0, y = 0, threat = 0;
         int finishing = 0;       // the killing shot's tries left (0: not finishing)
         int finishShots = 0;     // killing shots fired
-        int bossShotsLeft = 0;
-        uint64_t nextBossShot = 0;   // the boss attack's next round (boss_shot_gap apart)
-        uint64_t bossPendingUntil = 0;   // a boss attack without damage yet: more rounds until this frame
+        bool bossShot = false;       // a boss sentence typed: its one shot is due
+        uint64_t nextItemShot = 0;   // an item's / a prop's next shot
+        uint64_t nextBossHit = 0;    // .. did no damage: the hit given (bossHit) from this frame on, boss_hit_gap apart
+        uint64_t bossPendingUntil = 0;   // .. until this frame
+        int bossFired = 0;           // the shots fired since its last sentence
         bool missedThis = false; // a miss during this prompt (the combo)
         bool holding = false;    // the letters' shots began: the hit points held up (kHeldHp) until the prompt is done
         int16_t realHp = 0;      // the hit points before the hold (put back when the prompt is let go)
@@ -464,6 +487,12 @@ private:
         uint32_t leader = 0;        // in a group: the target whose word it shares (0: none, its own)
         bool pickup = false;        // a pickup collected by the layer (pickup_delay)
         uint64_t offSince = 0;      // not shootable since (its word goes after kNoShootFrames)
+        uint64_t timingBegan = 0;   // developer (HOTD_TOTD_TIMING): the serial + 1 whose attack start was logged
+        uint64_t graceEnd = 0;   // the end of its first grace (readyAt moves on after a hit): no hit before it (totd2)
+        int occFrames = 0, visFrames = 0;   // totd2: ticks in a row covered / uncovered (Runtime::probeShot), debounced into occluded
+        bool occluded = false;              // totd2: covered by the stage or another creature: its word is off the screen
+        bool occGiveUp = false;             // totd2: covered over 5 s: its word stays up (nothing can stall the fight)
+        uint64_t coverBlocked = 0;          // totd2: the last frame a shot at it was held back (covered all over)
         uint64_t hiddenUntil = 0;   // a box gone off the screen (its latch over) stays gone until this frame (no blink back)
     };
     const bool noLatch_ = std::getenv("HOTD_TOTD_NOLATCH") != nullptr;   // (testing: round 6's boxes, the flicker comparison)
@@ -484,6 +513,8 @@ private:
     uint32_t lockWas_ = 0;
     uint64_t bossRestUntil_ = 0;       // totd5: the boss acts (no sentence) until this frame after a sentence typed
     void noteHit(const char* via) const;
+    void timingLog(const char* ev, Runtime& rt, const Target& t) const;
+    const bool timing_ = std::getenv("HOTD_TOTD_TIMING") != nullptr;   // developer: per-creature word / attack timing lines
     mutable std::string tickHitVia_;   // the routine whose hit got through this tick
     mutable uint32_t tickHitObj_ = 0;  // totdrec: its object (the current task when the hit got through)
     void strike(Runtime& rt, Target& t);   // totd5: the landed shot's hit given directly (no shot)
@@ -615,8 +646,15 @@ public:
     // its box had not been up strike_seen yet
     uint32_t offscreenHeld = 0;
     mutable uint32_t heldFresh = 0;
+    mutable uint32_t heldEarly = 0;   // totd2: hits held that came before their word's time was up (a creature already mid-swing when its word came)
+    uint32_t wordsDone = 0, wordsDoneOccluded = 0, occTicks = 0;   // totd2: creature words typed to the end, of those while covered; target-ticks covered
+    uint32_t shotsBlocked = 0;   // totd2: shots not fired because the creature was covered
+    uint32_t shotsFired = 0, shotsOnTarget = 0, shotsOnOther = 0;   // totd2: shots at a creature's word and where the game's own shot test put them (the rest: the stage / nothing)
+    uint32_t shotObj_ = 0, shotHits_ = 0;
+    const bool noOcc_ = std::getenv("HOTD_TOTD_NOOCC") != nullptr;   // (testing: covered words stay up, the comparison)
     // totd8: boss strikes let go (a window missed) and landed; frames a strike was held; asks not held (no boss seen 2 s)
     uint32_t bossStrikes = 0, bossStrikesLanded = 0, bossHeldFrames = 0, bossUnheld = 0;
+    uint32_t bossShotsMost = 0, bossHitsGiven = 0;   // totdonce: the most shots after one boss sentence; hits given without a shot
     uint32_t bossFreeStrikes = 0, bossBlocks = 0;   // totd8: free strikes let go, blocked by their sentence's first letters
     // totd8 (the prompt check): thrown things seen on the screen, prompted within 20 frames, later, never (by 20 frames)
     uint32_t projSeen = 0, projPrompted = 0, projLate = 0, projNever = 0;

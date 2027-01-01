@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +45,13 @@ enum TexFlag : uint16_t {
     kInsideRect = 1 << 7,   // arcade: all the polygon's texture points lie inside its texture (not repeated): the
                             // bilinear filter does not wrap into the texture's other side at its edges
     // bits 8-12: Model 2 lighting parameter index (polygon attr bits 18-22)
+    kThin = 1 << 12,        // PC (no lighting there): an untextured sliver, far longer than wide: glasses' arms (creator: never hair)
+    kSmoothNormal = 1 << 13,  // modelfit: a custom model's corner normals are the file's (arcade light per pixel from them)
+    // srclook: a custom model's glTF alphaMode BLEND material: its solid texels (alpha >= 0.9) drawn with the opaque
+    // polygons; a second copy of the triangle (kSoftFringe, drawn with the blended ones, no depth writes) draws the rest
+    // blended by alpha
+    kSoftAlpha = 1 << 14,
+    kSoftFringe = 1 << 15,
 };
 constexpr int kLightParamShift = 8;
 // arcade Vertex::layer bits 1-4: the polygon's Model 2 z-sort (Mesh::sortKeys)
@@ -51,6 +59,10 @@ constexpr uint16_t kSortShift = 1, kSortMask = 3 << kSortShift, kSortQuadFirst =
 constexpr uint8_t kSortMin = 1, kSortMax = 2, kSortFar = 3;
 
 // One vertex of a triangle. Per-polygon data is repeated on the polygon's vertices (flat).
+// Vertex::palette of a mod model's blood mark (glTF extras blood = "mark"; game/blood_marks.h): no palette entry
+// (>= 1024), its low bits as "none" (0xFFFF)
+constexpr uint16_t kBloodMarkPalette = 0x7FF;
+
 struct Vertex {
     float pos[3];        // model space (left-handed world: x right, y up, z forward)
     float uv[2];         // in texels, relative to rect (may run past the rect: textures repeat)
@@ -70,6 +82,9 @@ struct TextureSet {
     std::vector<std::vector<uint8_t>> layers;  // DirectRgba: RGBA8 (w*h*4). Model2Indexed: one shade 0-15 per texel (w*h)
     // PC only: the same pages through BROWN.TBL / BROWN.PAL, the PC's grey look (drawn while RenderOptions::grey)
     std::vector<std::vector<uint8_t>> layersBrown;
+    // h2look: PC only, with brown pages: the grey levels 0..255 (64 steps) through BROWN.TBL / BROWN.PAL, the ramp pack
+    // pictures (full colour, no page) take in the grey look as the pages do (empty: none)
+    std::vector<uint8_t> brownRamp;          // 64 x {r, g, b}
     std::vector<uint16_t> pageIds;           // PC only: the VMC page number of each layer (texture packs' IDs, assets/mods.h)
     // Model2Indexed only:
     std::vector<uint8_t> luma;               // 128 curves x 128 entries, values 0-63
@@ -151,6 +166,7 @@ struct StageData {
     // current zone, which the event scripts set (BGTB n). zoneLists[n] = placement table indices (Placement::romIndex).
     std::vector<std::vector<int>> zoneLists;
     Category categoryOf(uint32_t id) const;
+    std::set<uint32_t> groundModels;         // P41: the models that may be laid on uneven ground (DrawItem::ground): their triangles are kept
 };
 
 class AssetSource {
@@ -183,6 +199,14 @@ struct SourceSelection {
     void setAll(Source s);
 };
 
+// P41: uneven ground a flat model is laid on (a blood pool: game/poolfloor.h; drawn by assets/ground_patch.h)
+struct GroundPatch {
+    std::vector<float> tris;   // 9 floats a triangle, world space
+    float y = 0, hi = 0;       // its height under the model's middle, its highest place
+};
+// the ground's height at (x, z), the one nearest to nearY; false: none there
+bool groundHeight(const GroundPatch& g, float x, float z, float nearY, float& y);
+
 // One placed model to draw, resolved through the selection.
 struct DrawItem {
     const StageData* stage = nullptr;
@@ -202,10 +226,35 @@ struct DrawItem {
     int8_t ramp = -1;                        // 4P: the drawn colours through Renderer::rampStops[ramp] (players 3 / 4's shot spark)
     // v1.3.1 (Magician Afterimages mod, GitHub #54): this item's own colour for the Magician's colour word (polygon palette
     // entry 583; RGB555 with bit 15, R in the low bits; 0 none): each afterimage its own rainbow colour
+    uint16_t bloodEntry = 0;   // the blood entry 1023's colour for this item (RGB555, R low; 0: the frame's) (game/body_blood.h)
     uint16_t palOver = 0;
     uint16_t pcTint = 0;   // (the same for a PC model: its texels in that colour; 0 none)
+    // bossopt: the Magician's afterimage (model 0x1C20): its age in frames (-1: not one), phase (0 blue, 1 red, 2 other) and
+    // the Magician Afterimages mod's colour (RGB555, R low; 0 none). A pack model with afterimage = hotd2 is drawn in
+    // HOTD2's look from these (render/afterimage.h); other models ignore them
+    int8_t afterimageAge = -1;
+    uint8_t afterimagePhase = 2;
+    uint16_t afterimageColor = 0;
+    // charmaker (game/charmaker.h): a custom character's part colors: bit 0 its skin pixels in charSkin, bit 1 its other
+    // pixels (hair, clothes) in charOther (0xRRGGBB, the pixel's brightness kept), bit 2 the Creature group's skin
+    // (greener hues); 0 none: drawn as before
+    uint8_t charMode = 0;
+    uint8_t sceneLight = 0;   // recap (RenderOptions::sceneLook): 0 the scene's light, 1 the actors' (sceneActor*), 2 the scene's without fog (a sky dome)
+    uint32_t charSkin = 0, charOther = 0;
+    float charRefSkin = 0, charRefOther = 0;   // creator: the brightness (0..1) of the model's own skin / other pixels that shows as the color itself (0: 0.5)
+    int charThird = -1;       // creator2: the Magician's head: the flesh's color (0xRRGGBB, -1 none): HOTD2's has bare flesh on it.
+                              // The hips under a suit jacket (charmaker::hemColor): the color of the other half of the cut; -2: that half as painted
+    float charRefThird = 0;   // ... and that half's own typical brightness (0: 1)
+    int charBlood = -1;       // creator2: the wounds' color (0xRRGGBB, -1 as painted) ...
+    float charRefBlood = 0;   // ... and their own typical brightness
+    uint8_t charKind = 0;     // creator: which pixels are skin (charmaker::PartKind and its flags)
+    int rigFirst = 0, rigCount = -1;   // creator: these triangles of a mixed rig's mesh only (Renderer::updateRigModel's `from`); -1: all
+    int rigShown = -1;                 // a rig with hidden triangles: the first N, all that were sent (Renderer::updateRigShown); -1: all
+    uint8_t altXlat = 0;      // creator: this item's own colour table (Renderer::setAltXlat's number; 0: its texture set's): two looks of one texture area in one frame
     float bloodHue = -1.0f;                  // cosmods: Rainbow Blood's creature colour (game/cosmods.h creatureBloodHue): -1 none,
                                              // 0..1 the hue of its wounds and blood texels, 2 the cycling per-item hue
+    float markHue = -1.0f;                   // blood marks (game/blood_marks.h bloodMarkHue): -1 as painted
+    int16_t markEntry = -1;                  // and the model's own marked polygon palette entry (bloodMarkEntry), -1 none
     bool sideOnly = false;                   // endfloor: drawn only outside the centred 4:3 picture (widescreen's side strips)
     // vr3 (2026-11-09, GameView::vrAround): a neighbouring zone's piece wholly outside the game camera's 4:3 view (beside,
     // behind, above the player): drawn in a VR eye's view only (Renderer::eye), with the zone, depth-tested; never flat
@@ -220,7 +269,20 @@ struct DrawItem {
     // the VR frame only); dissolve: the share of its pixels left out (a screen-door fade, 0 opaque .. 1 none drawn;
     // the opaque pass, its depth writes and the arcade sort unchanged)
     uint32_t vrBody = 0;
+    bool bothSides = false;   // no face of it is culled: the shadows made of open parts (own_shadow.h), or their open ends are gaps
+    bool shadow = false;   // a creature's shadow on the floor: drawn after the world and before every creature (renderer.cpp)
     float dissolve = 0.0f;
+    float alpha = 1.0f;    // h2body: a pack model's glTF BLEND materials times this (1: as they are): HOTD2's blood pool fading out
+    bool ownLight = false; // a picture on the HUD (the weapons' icons): a pack's in a steady full light, not the scene's (user 2026-12-31)
+    bool blendAll = false; // P39: those materials blended whole, no solid middle (HOTD2's pool: its picture is 0.93 at most)
+    // P41: laid on this ground (null: as it is). groundRot / groundPos: its place in the world (its placement is the identity then);
+    // groundStand: a model of loose pieces standing on it (the pool's bubbles), else a flat one lying on it. Only the models in
+    // StageData::groundModels
+    const GroundPatch* ground = nullptr;
+    float groundRot[9] = {}, groundPos[3] = {};
+    bool groundStand = false;
+    uint8_t loopAhead = 0; // h2body: a pack model's loop drawn so many frames ahead of the frame counter
+    float clipY = -1e9f;   // h2play: nothing under this world height is drawn (a corpse sinking into the floor: DrawModel::clipY)
     // mixmodels (#49): Models: Mixed, an arcade model among the PC world: drawn by its own depth only, as the PC's (no sort
     // keys, in the whole depth range: the Depth Buffer's key band / Arcade Sort's keyed range 0 .. 2^-8 put it over the
     // PC world's walls: Chapter 1's dog seen through the fountain's wall); false: as before

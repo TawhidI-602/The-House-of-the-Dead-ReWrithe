@@ -541,6 +541,11 @@ void Scene::drawFades(bool under)
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const float v[20] = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1};
     if (under) {
+        if (fadeD3dGrey_ > 0.0f) {   // (pcgfx3: PC Renderer Direct3D's grey look, Hud::kD3dGrey over the 3D)
+            const float tint[4] = {game::Hud::kD3dGrey[0] / 255.0f, game::Hud::kD3dGrey[1] / 255.0f, game::Hud::kD3dGrey[2] / 255.0f,
+                                   fadeD3dGrey_};
+            drawSprite(v, 4, 0, 0, tint, ident);
+        }
         if (fadeWhite_ > 0.0f) {
             const float tint[4] = {1, 1, 1, fadeWhite_};
             drawSprite(v, 4, 0, 0, tint, ident);
@@ -549,6 +554,11 @@ void Scene::drawFades(bool under)
             const float c = fadeCover_ == 2 ? 1.0f : 0.0f, tint[4] = {c, c, c, 1};
             drawSprite(v, 4, 0, 0, tint, ident);
         }
+    } else if (fadePcD3d_ && (fadePc_ < 0.998f || fadePc_ > 1.002f)) {   // (Hud::pcFadeDraw's Direct3D quad)
+        const float s = std::clamp(fadePc_, 0.0f, 2.0f), c = fadePc_ > 1.0f ? 1.0f : 1.0f / 255.0f;
+        const float a = float(std::clamp(255 - int(std::lround((fadePc_ > 1.0f ? 2.0f - s : s) * 255.0f)), 0, 255)) / 255.0f;
+        const float tint[4] = {c, c, c, a};
+        drawSprite(v, 4, 0, 0, tint, ident);
     } else if (fadePc_ < 0.998f) {   // (Hud::pcFadeDraw: black over it at 1 - level)
         const float tint[4] = {0, 0, 0, std::round((1.0f - std::max(fadePc_, 0.0f)) * 255.0f) / 255.0f};
         drawSprite(v, 4, 0, 0, tint, ident);
@@ -628,10 +638,11 @@ void Scene::frame(const Frame& f)
     // the panel (it is only the 4:3 screen's rectangle in the view), drawn over each eye's whole view (drawFades)
     if (f.hud) {
         const game::Hud::ScreenFade sf = game::Hud::screenFade(rt);
-        fadeWhite_ = sf.white, fadeCover_ = sf.cover, fadePc_ = sf.pcLevel;
+        fadeWhite_ = sf.white, fadeCover_ = sf.cover, fadePc_ = sf.pcLevel, fadeD3dGrey_ = sf.d3dGrey;
+        fadePcD3d_ = game::Hud::pcD3dLook(rt);
         f.hud->vrFades = true;
     } else {
-        fadeWhite_ = 0.0f, fadeCover_ = 0, fadePc_ = 1.0f;
+        fadeWhite_ = 0.0f, fadeCover_ = 0, fadePc_ = 1.0f, fadeD3dGrey_ = 0.0f;
     }
     if (fadeWhite_ > 0.0f || fadeCover_ || fadePc_ < 0.998f || fadePc_ > 1.002f) {
         ++test.fadeFrames;
@@ -1496,6 +1507,7 @@ void Scene::frame(const Frame& f)
     const bool anyHeld = fs_.hand[0].trigger > 0.4f || fs_.hand[1].trigger > 0.4f || fs_.hand[0].primary || fs_.hand[1].primary;
     if (anyPress && !pressHeld_) pending_.press = true;
     pressHeld_ = pressHeld_ ? anyHeld : anyPress;
+    anyTriggerHeld_ = triggerHeldNext(anyTriggerHeld_, fs_.hand[0].trigger, fs_.hand[1].trigger);   // (vr_aim.h)
     const bool menu = pauseHeld(fs_);
     if (menu && !wasMenu_) menuPending_ = true;
     wasMenu_ = menu;

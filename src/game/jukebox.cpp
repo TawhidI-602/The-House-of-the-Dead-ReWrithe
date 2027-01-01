@@ -4,6 +4,9 @@
 #include "game/jukebox.h"
 
 #include "game/audio.h"
+#include "game/lang.h"
+#include "assets/mod_audio.h"
+#include <cctype>
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 
 namespace hotd::game {
@@ -21,25 +25,28 @@ const std::pair<uint32_t, int> kCueMap[] = {
 #include "game/cue_map.inc"
 };
 
-// the music cues 8..22 (THOTD.EXE's cue table; the arcade's 0xA01000 + n = cue 8 + n): the internal name, where the
-// game plays it, and whether it loops (formats.md section 4; the arcade-only cues have no PC track)
-struct Song { const char* name; const char* place; bool loops; };
+// the music cues 8..22 (THOTD.EXE's cue table; the arcade's 0xA01000 + n = cue 8 + n): the internal name, the title,
+// where the game plays it, and whether it loops (formats.md section 4; the arcade-only cues have no PC track). Titles
+// (user 2026-12-26: "thats on youtube what they are named"): as players name the arcade board's songs, the chapters by
+// their own names; which of the board's three spare cues is which is our reading (0x0A plays once, 56 s: the
+// alternate attract song; 0x07 and 0x09 the two unused themes)
+struct Song { const char* name; const char* title; const char* place; bool loops; };
 const Song kSongs[15] = {
-    {"MUSIC_ADV1", "Title and attract", true},
-    {"MUSIC_STG1", "Chapter 1", true},
-    {"MUSIC_STG2", "Chapter 2", true},
-    {"MUSIC_OVER", "Game over", false},
-    {"MUSIC_BOSS1", "Boss: Chariot, Hanged Man, Hermit", true},
-    {"MUSIC_STGCLEAR", "Chapter clear", false},
-    {"MUSIC_ENDING", "Ending and credits", true},
-    {"MUSIC_STG3", "Chapter 3 (first cue; not on the PC)", true},
-    {"MUSIC_STG3_2", "Chapter 3", true},
-    {"MUSIC_STG4", "Chapter 4 (first cue)", true},
-    {"MUSIC_STG4_2", "Chapter 4, second cue (not on the PC)", true},
-    {"MUSIC_STG4BOSS", "Boss: Magician", true},
-    {"MUSIC_STG4BOSS_V2", "Boss: Magician, second cue (not on the PC)", true},
-    {"MUSIC_NAMEENTRY", "Name entry, High Scores", true},
-    {"MUSIC_STG4BOSS_3", "Chapter 4, Menu", true},
+    {"MUSIC_ADV1", "Attract", "Title and attract", true},
+    {"MUSIC_STG1", "Chapter 1: Tragedy", "Chapter 1", true},
+    {"MUSIC_STG2", "Chapter 2: Revenge", "Chapter 2", true},
+    {"MUSIC_OVER", "Game Over", "Game over", false},
+    {"MUSIC_BOSS1", "Boss Theme", "The Chariot, the Hangedman, the Hermit", true},
+    {"MUSIC_STGCLEAR", "Chapter Clear", "Chapter clear", false},
+    {"MUSIC_ENDING", "Staff Roll", "Ending and credits", true},
+    {"MUSIC_STG3", "Unused Theme #1", "Arcade sound board only (not on the PC)", true},
+    {"MUSIC_STG3_2", "Chapter 3: Truth", "Chapter 3", true},
+    {"MUSIC_STG4", "Unused Theme #2", "Arcade sound board only (not on the PC)", true},
+    {"MUSIC_STG4_2", "Attract (Alternate)", "Arcade sound board only (not on the PC)", true},
+    {"MUSIC_STG4BOSS", "Theme of the Magician", "The Magician", true},
+    {"MUSIC_STG4BOSS_V2", "Theme of the Magician (Alternate)", "The Magician's second cue (not on the PC)", true},
+    {"MUSIC_NAMEENTRY", "High Score", "Name entry, High Scores", true},
+    {"MUSIC_STG4BOSS_3", "Chapter 4: The House of the Dead", "Chapter 4, main menu", true},
 };
 // PC CD track -> the Saturn disc's track (formats.md section 4, the user's Music\README.txt)
 int saturnOf(int track)
@@ -118,9 +125,25 @@ const char* Jukebox::modeName(int m)
     return m >= 0 && m < kModes ? k[m] : "?";
 }
 
+const char* Jukebox::songName(int cue)
+{
+    return cue >= 8 && cue <= 22 ? kSongs[cue - 8].title : "";
+}
+
+void Jukebox::keepTitles()
+{
+    for (const Song& s : kSongs)
+        lang::keep(s.title);
+}
+
+const char* Jukebox::songPlace(int cue)
+{
+    return cue >= 8 && cue <= 22 ? kSongs[cue - 8].place : "";
+}
+
 const char* Jukebox::categoryName(int c)
 {
-    static const char* const k[kCategories] = {"Music", "Sound Effects", "Voices"};
+    static const char* const k[kCategories] = {"Music", "Sound Effects", "Voices", "HOTD2"};
     return c >= 0 && c < kCategories ? k[c] : "?";
 }
 
@@ -128,6 +151,7 @@ void Jukebox::build(Audio& audio, bool arcadeThere)
 {
     audio_ = &audio;
     arcadeThere_ = arcadeThere;
+    keepTitles();
     for (auto& s : lists_)
         for (auto& l : s)
             l.clear();
@@ -166,17 +190,17 @@ void Jukebox::build(Audio& audio, bool arcadeThere)
             continue;
         JukeboxItem it;
         const Song* s = cue >= 0 ? &kSongs[cue - 8] : nullptr;
-        it.title = track == 13 ? "Chapter 4 (patch 7's copy)" : s ? s->place : "?";
+        it.title = track == 13 ? "Chapter 4: The House of the Dead (patch 7's copy)" : s ? s->title : "?";
         char num[16];
         std::snprintf(num, sizeof num, "Track %02d", track);
         it.number = num;
         it.track = track;
         it.cue = cue;
         it.loops = cue != 11 && cue != 13;
-        char inf[160];
-        std::snprintf(inf, sizeof inf, "Music\\Track%02d, Saturn disc %02d%s%s%s, %s", track, saturnOf(track),
-                      s ? ", cue " : "", s ? std::to_string(cue).c_str() : "", s ? (std::string(" ") + s->name).c_str() : "",
-                      it.loops ? "loops" : "plays once");
+        char inf[256];
+        std::snprintf(inf, sizeof inf, "%s%sMusic\\Track%02d, Saturn disc %02d%s%s%s, %s", s ? s->place : "", s ? ": " : "",
+                      track, saturnOf(track), s ? ", cue " : "", s ? std::to_string(cue).c_str() : "",
+                      s ? (std::string(" ") + s->name).c_str() : "", it.loops ? "loops" : "plays once");
         it.info = inf;
         if (!audio.hasMusicTrack(track))
             it.info = "No file for Track" + std::string(num + 6) + ": see README, the music files";
@@ -215,9 +239,9 @@ void Jukebox::build(Audio& audio, bool arcadeThere)
         const int cat = categoryOf(cue);
         if (cat == kMusic) {
             const Song& s = kSongs[cue - 8];
-            it.title = s.place;
+            it.title = s.title;
             it.loops = s.loops;
-            it.info = std::string("Sound command ") + hex(code) + ", " + s.name;
+            it.info = std::string(s.place) + ": sound command " + hex(code) + ", " + s.name;
             if (t == 3 && audio.cueValue(cue) > 0) {
                 char b[48];
                 std::snprintf(b, sizeof b, ", the PC's Track%02d", audio.cueValue(cue));
@@ -237,6 +261,165 @@ void Jukebox::build(Audio& audio, bool arcadeThere)
     if (!arcadeThere_)
         source = kPc;
     selected = std::clamp(selected, 0, std::max(0, int(current().size()) - 1));
+}
+
+std::string Jukebox::songTitle(const std::string& label)
+{
+    std::string out;
+    bool up = true;
+    for (size_t i = 0; i < label.size(); ++i) {
+        const char c = label[i];
+        if (c == '_' || c == '-' || c == ' ') {
+            if (!out.empty() && out.back() != ' ') out += ' ';
+            up = true;
+            continue;
+        }
+        const bool digit = c >= '0' && c <= '9';
+        if (digit && !out.empty() && out.back() != ' ' && !(out.back() >= '0' && out.back() <= '9'))
+            out += ' ';   // ("chapter1": "Chapter 1")
+        out += up && c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : c;
+        up = false;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+void Jukebox::setHotd2Music(const std::vector<std::pair<std::string, std::string>>& mods)
+{
+    namespace fs = std::filesystem;
+    for (auto& s : lists_)
+        s[kHotd2].clear();
+    std::vector<JukeboxItem> l;
+    for (const auto& [dir, modName] : mods) {
+        std::error_code ec;
+        // names (user 2026-12-22: "then seperate them all into the hotd2 tab"): a mod's jukebox\ folder (docs/modding.md
+        // "Music": the songs themselves, apart from the HOTD1 tracks they replace): its songs, in songs.ini's order with
+        // its titles, then any other song file by its name; such a mod's track files are not listed again
+        if (const auto songs = jukeboxFolder((fs::path(dir) / "jukebox").string(), modName); !songs.empty()) {
+            l.insert(l.end(), songs.begin(), songs.end());
+            continue;
+        }
+        const fs::path md = fs::path(dir) / "music";
+        if (!fs::is_directory(md, ec)) continue;
+        std::vector<std::pair<uint32_t, fs::path>> files;
+        for (fs::recursive_directory_iterator it(md, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".wav" && ext != ".ogg" && ext != ".mp3") continue;
+            std::string prefix;
+            uint32_t n = 0;
+            if (!hotd::parseModAudioName(it->path().stem().string(), prefix, n) || prefix != "track") continue;
+            files.push_back({n, it->path()});
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& [n, p] : files) {
+            JukeboxItem it;
+            const std::string stem = p.stem().string();
+            const size_t us = stem.find('_');
+            it.title = us == std::string::npos ? "Track " + std::to_string(n) : songTitle(stem.substr(us + 1));
+            char num[16];
+            std::snprintf(num, sizeof num, "Track %02u", n);
+            it.number = num;
+            it.track = int(n);
+            it.file = p.string();
+            it.info = modName + ": " + p.filename().string() + " (on HOTD1's Track" + std::string(num + 6) + ")";
+            l.push_back(it);
+        }
+    }
+    // (a song listed twice under the same title, as the pack's Chapter 4 on tracks 12 and 13: the second marked)
+    for (size_t i = 0; i < l.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (l[j].title == l[i].title) {
+                l[i].title += " (" + l[i].number + ")";
+                break;
+            }
+    for (const JukeboxItem& it : l)
+        lang::keep(it.title);
+    lists_[kPc][kHotd2] = l;
+    lists_[kArcade][kHotd2] = l;
+    if (category == kHotd2 && l.empty())
+        category = kMusic;
+    selected = std::clamp(selected, 0, std::max(0, int(current().size()) - 1));
+}
+
+double Jukebox::wavSeconds(const std::string& path)
+{
+    std::ifstream f(std::filesystem::path(path), std::ios::binary);
+    char h[12];
+    if (!f.read(h, 12) || std::memcmp(h, "RIFF", 4) || std::memcmp(h + 8, "WAVE", 4))
+        return 0;
+    uint32_t byteRate = 0;
+    for (char c[8]; f.read(c, 8);) {   // the chunks: "fmt " (its byte rate), then "data" (its size)
+        uint32_t size = 0;
+        for (int i = 0; i < 4; ++i) size |= uint32_t(uint8_t(c[4 + i])) << (8 * i);
+        if (!std::memcmp(c, "fmt ", 4) && size >= 16) {
+            uint8_t fmt[16];
+            if (!f.read(reinterpret_cast<char*>(fmt), 16)) return 0;
+            byteRate = uint32_t(fmt[8]) | uint32_t(fmt[9]) << 8 | uint32_t(fmt[10]) << 16 | uint32_t(fmt[11]) << 24;
+            f.seekg(std::streamoff(size - 16 + (size & 1)), std::ios::cur);
+        } else if (!std::memcmp(c, "data", 4))
+            return byteRate ? double(size) / byteRate : 0;
+        else
+            f.seekg(std::streamoff(size + (size & 1)), std::ios::cur);
+    }
+    return 0;
+}
+
+std::vector<JukeboxItem> Jukebox::jukeboxFolder(const std::string& folder, const std::string& modName)
+{
+    namespace fs = std::filesystem;
+    std::vector<JukeboxItem> out;
+    std::error_code ec;
+    if (!fs::is_directory(fs::path(folder), ec))
+        return out;
+    auto lower = [](std::string s) {
+        for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    std::map<std::string, fs::path> files;   // (lower-case name: the file)
+    for (fs::directory_iterator it(fs::path(folder), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string ext = lower(it->path().extension().string());
+        if (it->is_regular_file(ec) && (ext == ".wav" || ext == ".ogg" || ext == ".mp3"))
+            files.emplace(lower(it->path().filename().string()), it->path());
+    }
+    auto trim = [](std::string s) {
+        const size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    auto add = [&](const fs::path& p, const std::string& title, const std::string& where) {
+        JukeboxItem it;
+        it.title = title.empty() ? p.stem().string() : title;
+        it.number = p.stem().string();
+        it.place = where;
+        it.file = p.string();
+        it.loops = true;   // (as the HOTD2 game plays its songs; Play once / Loop all still move on at the end)
+        if (lower(p.extension().string()) == ".wav")
+            it.length = wavSeconds(it.file);
+        it.info = (where.empty() ? std::string() : where + ": ") + p.filename().string();
+        if (it.length > 0)
+            it.info += ", " + clock(it.length);
+        it.info += " (" + modName + ")";
+        out.push_back(it);
+    };
+    // songs.ini: "<file> = <title> | <where it plays>" per line, ';' / '#' comments
+    std::ifstream ini(fs::path(folder) / "songs.ini");
+    for (std::string line; std::getline(ini, line);) {
+        line = trim(line);
+        const size_t eq = line.find('=');
+        if (line.empty() || line[0] == ';' || line[0] == '#' || eq == std::string::npos)
+            continue;
+        const auto f = files.find(lower(trim(line.substr(0, eq))));
+        if (f == files.end())
+            continue;   // (a song the player's copy does not have)
+        const std::string rest = line.substr(eq + 1);
+        const size_t bar = rest.find('|');
+        add(f->second, trim(rest.substr(0, bar)), bar == std::string::npos ? std::string() : trim(rest.substr(bar + 1)));
+        files.erase(f);
+    }
+    for (const auto& [name, p] : files)   // (the rest: by file name)
+        add(p, "", "");
+    return out;
 }
 
 void Jukebox::select(int i)
@@ -264,8 +447,10 @@ void Jukebox::play(int i)
     status_.clear();
     playing_ = selected;
     playingCategory_ = category;
-    playingSource_ = source;
+    playingSource_ = category == kHotd2 ? kPc : source;   // (fe2: a mod's file: as the PC's music)
+    audio_->playOriginals(category != kHotd2);   // (a HOTD2 pack's own songs and sounds have their list)
     start(current()[size_t(selected)]);
+    audio_->playOriginals(false);
 }
 
 void Jukebox::start(const JukeboxItem& it)
@@ -276,6 +461,15 @@ void Jukebox::start(const JukeboxItem& it)
     pendingCode_ = 0;
     seekTo_ = -1;
     a.stopPcSound();
+    if (!it.file.empty()) {   // fe2: a HOTD2 mod's song: its file as the music
+        if (a.boardOn())
+            a.resetBoard();
+        if (!a.playMusicFile(it.file, mode == kLoopOne)) {
+            playing_ = -1;
+            status_ = "The song's file could not be played: " + it.file;
+        }
+        return;
+    }
     if (playingSource_ == kPc) {
         if (a.boardOn())
             a.resetBoard();
@@ -374,15 +568,22 @@ void Jukebox::setArcadeLengths(const std::map<uint32_t, ArcadeLength>& lengths, 
 
 void Jukebox::setCategory(int c)
 {
-    if (c == category)
+    c = (c + kCategories) % kCategories;
+    if (c == category || !hasCategory(c))   // (fe2: no HOTD2 songs: no HOTD2 list)
         return;
-    category = (c + kCategories) % kCategories;
+    // h2front (user 2026-12-22: "the jukebox still shows hotd1 stuff when switched to the hotd2 tab"): the other game's song
+    // does not go on (nor stay in the "now playing" panel) when the HOTD2 list is entered or left, as another source's
+    if (playing_ >= 0 && (c == kHotd2) != (category == kHotd2))
+        stop();
+    category = c;
     selected = 0;
 }
 
 void Jukebox::setSource(int s)
 {
     if (s == source || !hasSource(s))
+        return;
+    if (category == kHotd2)   // h2front: HOTD2's songs have no HOTD1 sound source (the page shows no Sound button there)
         return;
     stop();
     // the same row where both lists have it: music by its song, effects by the PC cue
@@ -419,7 +620,7 @@ void Jukebox::seek(double fraction)
     }
     double pos, len;
     int loops;
-    if (it && it->track > 0 && audio_->musicTime(pos, len, loops) && len > 0)
+    if (it && it->streams() && audio_->musicTime(pos, len, loops) && len > 0)
         audio_->seekMusic(std::clamp(fraction, 0.0, 1.0) * len);
 }
 
@@ -428,7 +629,7 @@ double Jukebox::length() const
     const JukeboxItem* it = nowItem();
     if (!it || !audio_)
         return 0;
-    if (playingSource_ == kPc && it->track > 0) {
+    if (playingSource_ == kPc && it->streams()) {
         double pos, len;
         int loops;
         return audio_->musicTime(pos, len, loops) ? len : 0;
@@ -453,13 +654,13 @@ int Jukebox::progress() const
     if (!it || !audio_)
         return -1;
     double pos = position(), len = length();
-    if (playingSource_ == kPc && it->track > 0) {
+    if (playingSource_ == kPc && it->streams()) {
         int loops;
         audio_->musicTime(pos, len, loops);
     }
     if (len <= 0)
         return -1;
-    if (it->loops && playingSource_ == kPc && it->track <= 0)
+    if (it->loops && playingSource_ == kPc && !it->streams())
         pos = std::fmod(pos, len);
     return std::clamp(int(pos / len * 1000.0), 0, 1000);
 }
@@ -470,7 +671,7 @@ std::string Jukebox::timeText() const
     if (!it || !audio_)
         return "";
     double pos = position(), len = length();
-    if (playingSource_ == kPc && it->track > 0) {
+    if (playingSource_ == kPc && it->streams()) {
         int loops;
         audio_->musicTime(pos, len, loops);
     }
@@ -510,7 +711,7 @@ void Jukebox::update(double dt)
         boardWait_ -= dt;
         if (boardWait_ > 0)
             return;
-        a.cue(pendingCode_);
+        a.boardCue(pendingCode_);
         pendingCode_ = 0;
         elapsed_ = 0;
         cmdSample_ = a.boardSamples();
@@ -536,7 +737,7 @@ void Jukebox::update(double dt)
         elapsed_ += dt;
     bool done = false;
     if (playingSource_ == kPc) {
-        if (it->track > 0)
+        if (it->streams())
             done = !a.musicPlaying();
         else {
             done = elapsed_ > 0.05 && !a.cueSounding(it->cue);
@@ -578,7 +779,7 @@ void Jukebox::ended()
         stop();
         return;
     }
-    if (playingCategory_ == category && playingSource_ == source)
+    if (playingCategory_ == category && (playingSource_ == source || category == kHotd2))
         selected = nextRow;   // the list follows what plays
     playing_ = nextRow;
     start(l[size_t(nextRow)]);

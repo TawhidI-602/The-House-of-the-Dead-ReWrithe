@@ -266,6 +266,7 @@ template <class P> void Game<P>::enemy_voice(uint32_t obj, int kind)
     case 0:
         sound_cue(mem.u32(at((rand() & 4) * 4)));
         cue = mem.u32(at(set ? 0x14 : 0x10));
+        if (const uint32_t own = cut_cry(obj)) cue = own;
         break;
     case 1:
         cue = set ? mem.u32(at(0x20) + mod2(rand()) * 4) : mem.u32(at(0x18));
@@ -275,6 +276,7 @@ template <class P> void Game<P>::enemy_voice(uint32_t obj, int kind)
         cue = mem.u32(at(set ? 0x2C : 0x28));
         break;
     case 3:
+        if (cut_heavy(obj)) set = 0;
         cue = mem.u32(at(set ? 0x38 : 0x30) + mod2(rand()) * 4);
         break;
     case 4:

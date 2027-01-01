@@ -1,9 +1,10 @@
-// lang: the shipped language files (data\lang): well formed, the {placeholders} of each key kept, every character
+// lang: the shipped language files (languages\): well formed, the {placeholders} of each key kept, every character
 // drawable with the language's fonts (or the PC fonts' Latin-1 when it names none), the lookup itself (tr / fmt).
 // Suite "lang" holds the rules whose break is a bug; suite "langdone" (CTest label "translation", not in CI) lists
 // the keys of en.txt a language has not translated yet and the stale ones (a translators' to-do, not a fault).
 #include "check.h"
 
+#include "game/gallery.h"
 #include "game/lang.h"
 #include "render/ttf.h"
 #include "util/utf8.h"
@@ -28,7 +29,7 @@ struct LangFile {
     std::vector<std::string> malformed;   // lines that are neither a comment nor "key = value"
 };
 
-std::string langDir() { return (fs::path(test::sourceDir()) / "data" / "lang").string(); }
+std::string langDir() { return (fs::path(test::sourceDir()) / "languages").string(); }
 
 LangFile readLang(const fs::path& p)
 {
@@ -247,5 +248,46 @@ TEST(langdone, every_key_translated)
                                     (miss.empty() ? std::string() : miss[0].substr(0, 60)) + ")");
         CHECK_MSG(stale.empty(), f.code + ": " + std::to_string(stale.size()) + " keys no longer in en.txt (first: " +
                                      (stale.empty() ? std::string() : stale[0].substr(0, 60)) + ")");
+    }
+}
+
+// launchqa (QA 12-22 #L1): an entry that carries an official or Remake name never says it has none ("Hanzou": "Not
+// matched to an official name yet" after the names job gave him the Remake name)
+TEST(lang, named_entries_never_say_unnamed)
+{
+    int named = 0;
+    for (const game::GalleryEntry& e : game::galleryEntries()) {
+        const std::string facts = e.facts ? e.facts : "", text = e.text ? e.text : "";
+        if (facts.find("no official one known") != std::string::npos) continue;   // the developer-name entries (Taalu)
+        ++named;
+        CHECK_MSG(text.find("official name") == std::string::npos, std::string(e.key) + ": " + text);
+    }
+    CHECK(named > 40);
+}
+
+// names (user 2026-12-22: "could you do the same but with hotd1"): the HOTD1 side uses the wiki's names: the types with no
+// official name take the 2022 Remake's (kage = Hanzou, neopetit 1-3 = Ivan / Shawn / Vincent), their facts say so, and our
+// own text writes the boss "Hangedman" as the 1998 PC release does (THOTD.EXE: "Hangedman Boss"); every language has them
+TEST(lang, hotd1_wiki_names)
+{
+    const std::map<std::string, std::pair<std::string, std::string>> want = {
+        {"t38", {"Hanzou", "Remake name; developer name BO_kage"}},
+        {"t41", {"Ivan", "Remake name; developer name BO_neopetit"}},
+        {"t42", {"Shawn", "Remake name; developer name BO_neopetit2"}},
+        {"t43", {"Vincent", "Remake name; developer name BO_neopetit3"}}};
+    int found = 0;
+    for (const game::GalleryEntry& e : game::galleryEntries())
+        if (auto it = want.find(e.key); it != want.end()) {
+            ++found;
+            CHECK_EQ(std::string(e.name), it->second.first);
+            CHECK_EQ(std::string(e.facts), it->second.second);
+        }
+    CHECK_EQ(found, 4);
+    for (const LangFile& f : allLangs()) {
+        for (const char* k : {"Hanzou", "Ivan", "Shawn", "Vincent", "The Hangedman", "Remake name; developer name BO_kage",
+                              "Remake name; developer name BO_neopetit3"})
+            CHECK_MSG(f.map.count(k), f.code + ": no \"" + k + "\"");
+        for (const auto& [k, v] : f.lines)
+            CHECK_MSG(k.find("Hanged Man") == std::string::npos && k != "Kage" && k.rfind("Neopetit", 0) != 0, f.code + ": " + k);
     }
 }

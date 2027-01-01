@@ -99,6 +99,7 @@ private:
     std::string editBackup_;
     size_t editMax_ = 32;
     bool ready_ = false, joinAfterEdit_ = false, scriptHost_ = false, tookHost_ = false, rosterLogged_ = false;
+    int scriptHostPcs_ = 1, scriptHostWait_ = 0;         // testing (host4:N): Start once N PCs are in (up to four PCs)
     std::string scriptLan_;                              // testing (join-lan:<code>): the code typed once the LAN list shows a game
     bool scriptLanOpen_ = false;                         // testing (join-lan-open): the LAN list's first game clicked, no code
     // a typed join code whose address is not on this network's list yet (the list hears each host once a second): the

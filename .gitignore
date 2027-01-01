@@ -14,3 +14,7 @@ __pycache__/
 /.vscode/
 *.user
 /build-*/
+languages/custom/
+# the player's songs are never committed or packaged (only the note is)
+/Custom Soundtracks/*
+!/Custom Soundtracks/README.txt

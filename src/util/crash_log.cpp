@@ -196,6 +196,7 @@ std::string writeReport(const std::string& what, const std::function<std::string
         // rescrash: what happened and the last log lines first (flushed), the stack after them: a stack walk that
         // fails (a broken driver's frames) still leaves a report
         std::fprintf(f, "The House of the Dead: ReWrithe crash report\n%s\n\n%s\n\n", name, what.c_str());
+        if (const std::string note = crashAssetNote(); !note.empty()) std::fprintf(f, "%s\n", note.c_str());
         std::fprintf(f, "Last log lines (the whole log: %s):\n", gLogPath.c_str());
         for (const std::string& l : gRecent) std::fprintf(f, "  %s\n", l.c_str());
         std::fflush(f);

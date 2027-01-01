@@ -40,6 +40,18 @@ void colourArt(std::vector<uint8_t>& px, uint32_t rgb)
         for (int c = 0; c < 3; ++c) px[i + c] = uint8_t(std::min(255.0f, fill[c] * l + 0.5f));
     }
 }
+// (user 2026-12-22, HOTD2's sights "color swappable"): a colored picture in another color: each pixel keeps its brightness, and
+// its colored share takes the color; what is grey, white or black in the picture stays so
+void recolourArt(std::vector<uint8_t>& px, uint32_t rgb)
+{
+    const float fill[3] = {float((rgb >> 16) & 255) / 255.0f, float((rgb >> 8) & 255) / 255.0f, float(rgb & 255) / 255.0f};
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        const float hi = float(std::max({px[i], px[i + 1], px[i + 2]})), lo = float(std::min({px[i], px[i + 1], px[i + 2]}));
+        if (!px[i + 3] || hi <= 0.0f) continue;
+        const float s = std::min(1.0f, (hi - lo) / hi * 1.25f);   // (0 grey .. 1 a pure color; a slightly pale one counts as pure)
+        for (int c = 0; c < 3; ++c) px[i + c] = uint8_t(hi * (1.0f - s + s * fill[c]) + 0.5f);
+    }
+}
 }
 
 bool seatSightArt(const SeatSight& s, bool pcModels, const assets::PcSprites* pc, const std::vector<CustomSight>& sets,
@@ -191,7 +203,7 @@ bool sightPixelArt(int style, int size, int thick, const CustomSight* custom, in
         }
     }
     const bool isCustom = drawStyle == kSightCustom;
-    const float scale = float(wh) / 1080.0f * sizeF;
+    const float scale = float(wh) / float(isCustom && custom ? custom->lines : 1080) * sizeF;
     std::vector<uint8_t> px;
     int tw, th;
     out.linear = false;
@@ -278,6 +290,8 @@ bool sightPixelArt(int style, int size, int thick, const CustomSight* custom, in
     }
     if (rgb && !(isCustom && custom && !custom->tint))   // (firing range: the chosen colour; a set's own p1 / p2: as they are)
         colourArt(px, rgb);
+    else if (rgb && isCustom && custom && custom->recolor)   // (sight.ini recolor = on: they take it too)
+        recolourArt(px, rgb);
     else if (seat >= 2)
         recolourRgba(px.data(), px.size() / 4, playerRecolour(seat));
     out.rgba = std::move(px);

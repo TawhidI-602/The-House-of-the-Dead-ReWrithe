@@ -52,6 +52,10 @@ struct NetArgs {
     // charsel: an arcade game (not PC Mode) whose host picked characters (Character Select, cosmetic; main: --char /
     // characters=, then pcChar holds those picks): the settings carry every seat's character (protocol 21)
     bool charPick = false;
+    // charmaker: this PC's Character Maker characters for its first / second seat (game/charmaker.h encode; the
+    // settings carry the seats' base characters): sent to the other PCs every few seconds (NetGame::pumpAll)
+    bool hasCharPreset[2] = {};
+    std::vector<uint8_t> charPreset[2];   // (game/charmaker.h wire)
     // Boss Mode online (protocol 18): the host's boss game (--boss-mode; the Host page's Game Mode): 0 none, 2-6
     int bossMode = 0;
     // Survival Mode online (protocol 22): the host's Survival game (--survival with --host; the Host page's Game Mode):
@@ -77,6 +81,8 @@ struct NetArgs {
 
 class NetGame {
 public:
+    // charmaker: another PC's seat's Character Maker preset (the fixed bytes; the receiver validates them: decode)
+    std::function<void(int seat, const uint8_t* bytes, size_t n)> onCharPreset;
     static constexpr int kMaxRollback = 12;
     ~NetGame() { close(); }
     // the connection without blocking: open, then poll() every frame: 1 = start the game (client: the host's settings
@@ -296,6 +302,10 @@ private:
     void renewSeat(int s);
     void relay();
     void pumpAll(int waitMs);
+    // charmaker: this PC's presets out every few seconds; the received ones, their seat checked (a PC sends only its
+    // own seats': the host takes a joiner's seat from its seat session only and passes it on), to onCharPreset
+    void charPresets();
+    double charPresetAt_ = 0;
     bool anyDesync(uint32_t& frame, uint32_t& mine, uint32_t& theirs) const;
     bool ownKnown(uint32_t f, Input& own);
     bool realFull(uint32_t f, Input out[2]) const;

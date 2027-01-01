@@ -192,6 +192,11 @@ bool aimPoint(Runtime& rt, uint32_t obj, uint32_t pick, float& x, float& y, floa
 bool partAim(Runtime& rt, uint32_t obj, uint32_t pick, float& x, float& y);
 // totd5: a landed shot's hit of `player` on the object's biggest body part that takes damage (no shot fired); false: no body
 bool partHit(Runtime& rt, uint32_t obj, int player);
+// totdonce: a boss's weak spot on the screen: the armoured Chariot's weapon hand (his hit box), else a part that takes damage and that
+// the shot test reaches, else its centre; false: nothing of it on the screen
+bool bossAim(Runtime& rt, uint32_t obj, float& x, float& y);
+// .. and a landed shot's hit there without a shot; false: not now (in its hit reaction, no such part)
+bool bossHit(Runtime& rt, uint32_t obj);
 
 void installCrashHandler(const uint64_t* frameCounter);   // a crash prints "ROBUST: result=crash" and exits 3
 

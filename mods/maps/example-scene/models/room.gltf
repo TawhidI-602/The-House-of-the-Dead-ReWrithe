@@ -1,0 +1,339 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "ReWrithe tools/make_example_scene.py"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "floor",
+   "mesh": 0
+  },
+  {
+   "name": "pillar0",
+   "mesh": 1
+  },
+  {
+   "name": "pillar1",
+   "mesh": 2
+  },
+  {
+   "name": "pillar2",
+   "mesh": 3
+  },
+  {
+   "name": "pillar3",
+   "mesh": 4
+  }
+ ],
+ "meshes": [
+  {
+   "name": "floor",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0
+     },
+     "indices": 1,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "name": "pillar0",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 2
+     },
+     "indices": 3,
+     "material": 1
+    }
+   ]
+  },
+  {
+   "name": "pillar1",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 4
+     },
+     "indices": 5,
+     "material": 2
+    }
+   ]
+  },
+  {
+   "name": "pillar2",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 6
+     },
+     "indices": 7,
+     "material": 3
+    }
+   ]
+  },
+  {
+   "name": "pillar3",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 8
+     },
+     "indices": 9,
+     "material": 4
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "floor",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.35,
+     0.33,
+     0.3,
+     1
+    ]
+   }
+  },
+  {
+   "name": "pillar0",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.55,
+     0.52,
+     0.48,
+     1
+    ]
+   }
+  },
+  {
+   "name": "pillar1",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.55,
+     0.52,
+     0.48,
+     1
+    ]
+   }
+  },
+  {
+   "name": "pillar2",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.55,
+     0.52,
+     0.48,
+     1
+    ]
+   }
+  },
+  {
+   "name": "pillar3",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.55,
+     0.52,
+     0.48,
+     1
+    ]
+   }
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    -60,
+    -2,
+    -60
+   ],
+   "max": [
+    60,
+    0,
+    60
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    -34,
+    0,
+    -34
+   ],
+   "max": [
+    -26,
+    40,
+    -26
+   ]
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    26,
+    0,
+    -34
+   ],
+   "max": [
+    34,
+    40,
+    -26
+   ]
+  },
+  {
+   "bufferView": 5,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 6,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    -34,
+    0,
+    26
+   ],
+   "max": [
+    -26,
+    40,
+    34
+   ]
+  },
+  {
+   "bufferView": 7,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 8,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    26,
+    0,
+    26
+   ],
+   "max": [
+    34,
+    40,
+    34
+   ]
+  },
+  {
+   "bufferView": 9,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 288,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 288,
+   "byteLength": 72,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 360,
+   "byteLength": 288,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 648,
+   "byteLength": 72,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 720,
+   "byteLength": 288,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1008,
+   "byteLength": 72,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1080,
+   "byteLength": 288,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1368,
+   "byteLength": 72,
+   "target": 34963
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1440,
+   "byteLength": 288,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 1728,
+   "byteLength": 72,
+   "target": 34963
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 1800,
+   "uri": "data:application/octet-stream;base64,AABwwgAAAMAAAHDCAABwQgAAAMAAAHDCAABwQgAAAAAAAHDCAABwwgAAAAAAAHDCAABwQgAAAMAAAHBCAABwwgAAAMAAAHBCAABwwgAAAAAAAHBCAABwQgAAAAAAAHBCAABwwgAAAMAAAHBCAABwwgAAAMAAAHDCAABwwgAAAAAAAHDCAABwwgAAAAAAAHBCAABwQgAAAMAAAHDCAABwQgAAAMAAAHBCAABwQgAAAAAAAHBCAABwQgAAAAAAAHDCAABwwgAAAAAAAHDCAABwQgAAAAAAAHDCAABwQgAAAAAAAHBCAABwwgAAAAAAAHBCAABwwgAAAMAAAHBCAABwQgAAAMAAAHBCAABwQgAAAMAAAHDCAABwwgAAAMAAAHDCAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcAAAAIwgAAAAAAAAjCAADQwQAAAAAAAAjCAADQwQAAIEIAAAjCAAAIwgAAIEIAAAjCAADQwQAAAAAAANDBAAAIwgAAAAAAANDBAAAIwgAAIEIAANDBAADQwQAAIEIAANDBAAAIwgAAAAAAANDBAAAIwgAAAAAAAAjCAAAIwgAAIEIAAAjCAAAIwgAAIEIAANDBAADQwQAAAAAAAAjCAADQwQAAAAAAANDBAADQwQAAIEIAANDBAADQwQAAIEIAAAjCAAAIwgAAIEIAAAjCAADQwQAAIEIAAAjCAADQwQAAIEIAANDBAAAIwgAAIEIAANDBAAAIwgAAAAAAANDBAADQwQAAAAAAANDBAADQwQAAAAAAAAjCAAAIwgAAAAAAAAjCAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcAAADQQQAAAAAAAAjCAAAIQgAAAAAAAAjCAAAIQgAAIEIAAAjCAADQQQAAIEIAAAjCAAAIQgAAAAAAANDBAADQQQAAAAAAANDBAADQQQAAIEIAANDBAAAIQgAAIEIAANDBAADQQQAAAAAAANDBAADQQQAAAAAAAAjCAADQQQAAIEIAAAjCAADQQQAAIEIAANDBAAAIQgAAAAAAAAjCAAAIQgAAAAAAANDBAAAIQgAAIEIAANDBAAAIQgAAIEIAAAjCAADQQQAAIEIAAAjCAAAIQgAAIEIAAAjCAAAIQgAAIEIAANDBAADQQQAAIEIAANDBAADQQQAAAAAAANDBAAAIQgAAAAAAANDBAAAIQgAAAAAAAAjCAADQQQAAAAAAAAjCAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcAAAAIwgAAAAAAANBBAADQwQAAAAAAANBBAADQwQAAIEIAANBBAAAIwgAAIEIAANBBAADQwQAAAAAAAAhCAAAIwgAAAAAAAAhCAAAIwgAAIEIAAAhCAADQwQAAIEIAAAhCAAAIwgAAAAAAAAhCAAAIwgAAAAAAANBBAAAIwgAAIEIAANBBAAAIwgAAIEIAAAhCAADQwQAAAAAAANBBAADQwQAAAAAAAAhCAADQwQAAIEIAAAhCAADQwQAAIEIAANBBAAAIwgAAIEIAANBBAADQwQAAIEIAANBBAADQwQAAIEIAAAhCAAAIwgAAIEIAAAhCAAAIwgAAAAAAAAhCAADQwQAAAAAAAAhCAADQwQAAAAAAANBBAAAIwgAAAAAAANBBAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcAAADQQQAAAAAAANBBAAAIQgAAAAAAANBBAAAIQgAAIEIAANBBAADQQQAAIEIAANBBAAAIQgAAAAAAAAhCAADQQQAAAAAAAAhCAADQQQAAIEIAAAhCAAAIQgAAIEIAAAhCAADQQQAAAAAAAAhCAADQQQAAAAAAANBBAADQQQAAIEIAANBBAADQQQAAIEIAAAhCAAAIQgAAAAAAANBBAAAIQgAAAAAAAAhCAAAIQgAAIEIAAAhCAAAIQgAAIEIAANBBAADQQQAAIEIAANBBAAAIQgAAIEIAANBBAAAIQgAAIEIAAAhCAADQQQAAIEIAAAhCAADQQQAAAAAAAAhCAAAIQgAAAAAAAAhCAAAIQgAAAAAAANBBAADQQQAAAAAAANBBAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcA"
+  }
+ ]
+}

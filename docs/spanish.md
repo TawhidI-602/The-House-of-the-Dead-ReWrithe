@@ -96,7 +96,7 @@ the same outcome are merged. V = verified headless (render shots / sound traces,
 
 The other settings, for every row:
 
-- **Sound** (arcade board / PC sound): the Spanish voices on both (the board's voice codes play the Spanish samples).
+- **Sound Effects Source** (arcade board / PC sound): the Spanish voices on both (the board's voice codes play the Spanish samples).
 - **Reload Voice** On / Off: On plays the empty gun's "Reload!" (0xA01404 = cue 161), Off leaves it out, the board's
   and the PC sound's, in every row. On, it is the English "Reload!" (the board's line, or the US GAMESNDS.RBH sample 36:
   the Spanish copy's silent sample 36 is not taken, not a dubbed line); only ES with the PC sound has none even with
@@ -197,9 +197,9 @@ The 128 translated runs of the Spanish `THOTD.EXE` were paired with the US ones 
 | Pad: Fire | Mando: Disparar | Mando: Disparo |
 | Pad: Reload | Mando: Recargar | Mando: Recarga |
 | Reload | Recargar | Recarga |
-| The Hanged Man | The Hanged Man | Gárgola |
-| Start Chapter 2 (its boss: The Hanged Man) | Empieza el Capítulo 2 (su jefe: The Hanged Man) | Empieza el Capítulo 2 (su jefe: Gárgola) |
-| The Hanged Man (Chapter 2's boss): beat it as fast as you can, the best times go in its table | The Hanged Man (jefe del Capítulo 2): vencelo lo más rápido posible, los mejores tiempos van a su tabla | Gárgola (jefe del Capítulo 2): vencelo lo más rápido posible, los mejores tiempos van a su tabla |
+| The Hangedman | The Hangedman | Gárgola |
+| Start Chapter 2 (its boss: The Hangedman) | Empieza el Capítulo 2 (su jefe: The Hangedman) | Empieza el Capítulo 2 (su jefe: Gárgola) |
+| The Hangedman (Chapter 2's boss): beat it as fast as you can, the best times go in its table | The Hangedman (jefe del Capítulo 2): vencelo lo más rápido posible, los mejores tiempos van a su tabla | Gárgola (jefe del Capítulo 2): vencelo lo más rápido posible, los mejores tiempos van a su tabla |
 | All Bosses: the four bosses one after the other on one clock | Todos los jefes: los cuatro jefes uno tras otro con un solo reloj | Todos: los cuatro jefes uno tras otro con un solo reloj |
 | Researcher (2) | Investigador (2) | Científico (2) |
 | Researcher (3) | Investigador (3) | Científico (3) |

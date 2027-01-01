@@ -32,8 +32,5 @@ std::string findProgram(const std::string& name);
 // this program's own path (Windows: GetModuleFileName; Linux: /proc/self/exe; macOS: _NSGetExecutablePath)
 std::string selfExePath();
 
-// setup (2026-10-31): Windows: the window's frame as a fixed dialog (on: no minimize / maximize box, no sizing border;
-// off: the minimize box back, the rest is SDL's again). hwnd = SDL's SDL_PROP_WINDOW_WIN32_HWND_POINTER; elsewhere nothing
-void dialogFrame(void* hwnd, bool on);
 
 }  // namespace winshell

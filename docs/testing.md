@@ -44,6 +44,8 @@ keys no longer in en.txt: a to-do for the translators, not a fault.
 `build\module_tests\<name>`, a timeout, and its pass lines). The game files come from the environment and a test that
 needs a missing one is **skipped**: `HOTD_TEST_ARCADE` (the arcade zip), `HOTD_TEST_PC` (the PC game's folder),
 `HOTD_TEST_ES` (a Spanish PC copy), `HOTD_TEST_PC_HARNESS` (the input test's PC folder; default `HOTD_TEST_PC`).
+`HOTD_TEST_HOTD2` (a MAME `hotd2.zip`) is for `module.addon_page`: the setup's HOTD2 Add-on page driven by its own events
+(`HOTD_ADDON_TEST`, game/addon_test.h): too little disk space, build, cancel, build again, Turn on and play.
 `run_tests.ps1 -Root <main>` fills them from `<main>\private`. The tests and their pass rules (tests/CMakeLists.txt):
 
 | Test | Pass rule |
@@ -77,6 +79,9 @@ boot's attract alone is 2 x 6056 frames, all logged as "frame 172") and longer o
 Now:
 - the results file gets a `progress <s> s: frame N, stage S, step wait W, attract frames A, game frame F, C checks so far`
   line every 30 s (alive, and where it is);
+- the menus' timers run on `util::menuClock` (`src/util/menu_clock.h`): in this test one frame moves it at most 50 ms, so a stalled PC cannot
+  use up a splash or fade. `HOTD_TEST_STALL=N`: about every N-th frame waits 0.1 - 2 s (same frames each run);
+  `HOTD_TEST_CLOCK=real`: the plain clock (with stalls it fails, the proof);
 - past `HOTD_INPUT_TEST_LIMIT` seconds (default 1800, 0 = none) the test writes
   `FAIL frame N: the input test timed out after <s> s (HOTD_INPUT_TEST_LIMIT): stage ...` and the summary, and ends;
 - `tools\input_test.ps1` runs it with a wall-clock timeout (default 2400 s) and, when the game could not write the
@@ -96,7 +101,7 @@ Exit code 0 = all checks passed. Give a caller timeout of at least 15 minutes (`
   window; Survival's score-font lines, `Hud::scoreText`, against the 2D canvas) and prints at the run's end
   `TEXTFIT <px> px (WxH) <text>` per text and `text-fit: N texts past the screen's edge, M pictures (lang xx)`.
   Ready pictures (TotD word boxes, sights) are listed as `TEXTFIT-PICTURE` and not counted.
-- The sweep: every language in `data\lang` x 640x480 and 1920x1080 x (menus, Survival, TotD 0):
+- The sweep: every language in `languages\` x 640x480 and 1920x1080 x (menus, Survival, TotD 0):
 ```
 powershell -ExecutionPolicy Bypass -File tools\text_fit.ps1 -Root "<main>" [-Langs en,de,ko] [-Sizes 640x480,1920x1080]
     [-Modes menus,survival,totd] [-Frames 3000] [-Jobs 4] [-Out build\textfit]

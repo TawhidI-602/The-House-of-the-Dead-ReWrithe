@@ -1,7 +1,7 @@
 # Subtitles: edit the cut-scene captions
 
 The captions of the cut-scenes and voice lines ("Sophie!?", "Others are still inside. Save them.") come from the
-game itself: the arcade's text, or the 1998 PC's font with PC models. A language file (`data/lang/<code>.txt`,
+game itself: the arcade's text, or the 1998 PC's font with PC models. A language file (`languages/<code>.txt`,
 [translating.md](translating.md)) can translate them, at the same time and place as the original.
 
 A **subtitle file** goes further: for any caption you can change the text, when it starts and ends, its size and its
@@ -24,7 +24,7 @@ Original / Custom, the words also read; `subtitlesize=<percent>`). For one run: 
 ## Where the file goes
 
 The file is named after the language's code: `en.txt` for English, `es.txt` for Spanish, ... (the code of
-Options > System > Language: the name of its `data/lang` file). The game looks in this order and takes the first it finds:
+Options > System > Language: the name of its `languages/` file). The game looks in this order and takes the first it finds:
 
 1. an On mod's folder: `data/mods/<mod>/subtitles/<code>.txt` (or the settings folder's `mods/<mod>/subtitles/`): share
    your subtitles as a mod ([modding.md](modding.md));

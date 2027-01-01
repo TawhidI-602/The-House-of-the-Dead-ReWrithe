@@ -335,3 +335,38 @@ where the modulation is read (fix 1's path; with fix 1 off, fix 32 does nothing)
 Testing aids: `HOTD_SCSP_SOLO=<SA hex>` (only that sample in the direct mix), `HOTD_SCSP_KEYS=1` now also prints the
 time, the modulation / loop / send registers, a short 16-bit wave's data once and the 68000's stack writes,
 `HOTD_BOARD_RAMDUMP=<prefix>` (sound RAM + SCSP registers every 5 s).
+
+## The tempo (GitHub #26, 2026-12-31, claude/v150final)
+
+Recordings of the real board (all 15 songs; the issue's playlist, files supplied by the user, not in the repository),
+compared by the length of the songs' loops (the onsets' autocorrelation) and, for the songs that play once, by the time-scale
+fit of their halves.
+
+- **What the board does.** The slowdown is not one factor: 0.4 % in Chapter 2, 3.6 % in the boss theme, none in the first
+  half of the attract song and 3.5 % in its second. The driver reloads timer B (the tempo) inside its interrupt; a note's work holds that
+  interrupt off, and a reload that comes late lengthens that tick. So the time a note's work takes decides the tempo.
+- **What was tried.** Waits on the sound RAM's reads / writes and the SCSP's registers (`HOTD_SCSP_WAIT=<read>,<write>,
+  <register read>,<register write>`-style runs): writes alone (18 cycles) fit four songs within 0.7 % and made the two unused
+  themes 3 % too slow: rejected. **Waits on the 68000's program ROM reads** (every opcode word) fit all ten loops within
+  1.2 % with one value (about 7 cycles a word), and, not used for the fit, both halves of the songs that play once.
+- **The fix:** bit 64 of `hotd_scsp_fix` (Sound Chip: Accurate; MAME stays MAME's): `Impl::romWaitOf`, in quarter cycles, per
+  song (`kSongRomWait`) the value whose loop is the recording's; other codes and the two jingles (too short to measure) the common
+  one. Not in the board's first second (the program's own start keeps its 0.6 s). `HOTD_ROM_WAIT=<quarter cycles>`: every song
+  (testing).
+- The chip's sample counter now starts again with the board (it went on from the board before, so a song's timers fell on
+  other samples the second time).
+
+| Song | Recording's loop | Before | After |
+|---|---|---|---|
+| Chapter 1 | 149.20 s | 146.68 s | 149.22 s |
+| Chapter 2 | 104.93 s | 104.50 s | 104.97 s |
+| Boss | 105.08 s | 101.46 s | 105.08 s |
+| Unused Theme #1 | 102.66 s | 100.90 s | 102.49 s |
+| Chapter 3 | 97.35 s | 94.99 s | 97.37 s |
+| Unused Theme #2 | 108.89 s | 105.86 s | 108.88 s |
+| Magician | 73.51 s | 71.95 s | 73.53 s |
+| Magician (Alternate) | 60.13 s | 58.83 s | 60.14 s |
+| High Score | 14.15 s | 13.96 s | 14.15 s |
+| Chapter 4 | 51.35 s | 50.49 s | 51.36 s |
+
+The 244 effects and voices: the same lengths as before (`--jukebox-lengths`), started within 1 ms of before.

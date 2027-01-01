@@ -10,6 +10,7 @@
 //
 // Units: a Remake screen is 480 units high and cw_ wide (setViewAspect); the picture has ps_ (2 .. 3, setOutputHeight) pixels a unit.
 #include "game/frontend.h"
+#include "game/hud_mods.h"
 #include "game/cosmods.h"
 #include "game/keybinds.h"
 #include "game/pad_prompts.h"
@@ -251,6 +252,55 @@ bool Frontend::widgetCentre(const std::string& text, int& x, int& y)
     return found;
 }
 
+// mobile: the rows a finger can tap: the widgets with an action, not the page-sized ones (a backdrop's click)
+bool Frontend::tapSpan(int& y0, int& y1, int& medH, int& topAll) const
+{
+    // the focus list's rows (nav: a Remake page's rows) when the page has them, else every tappable widget (the Classic
+    // pages; the prompts' and the arrows' small widgets are then in it too, which the median ignores)
+    struct R { int y, h; bool nav; };
+    std::vector<R> rs;
+    bool anyNav = false;
+    std::function<void(const Widget*, int, int, int, int)> walk = [&](const Widget* w, int ox, int oy, int pw, int ph) {
+        for (; w; w = w->next) {
+            const int ax = ox + w->x, ay = oy + w->y, aw = w->w ? w->w : pw, ah = w->h ? w->h : ph;
+            if (w->activate && ah >= 14 && ah < kHeight / 4)
+                rs.push_back({ay, ah, w->nav}), anyNav = anyNav || w->nav;
+            walk(w->child, ax, ay, aw, ah);
+        }
+    };
+    walk(root_, 0, 0, cw_, kHeight);
+    y0 = kHeight, y1 = 0, medH = 0, topAll = kHeight;
+    for (const R& r : rs)
+        topAll = std::min(topAll, r.y);   // (a page's very top: the Options tabs above the rows)
+    std::vector<int> hs, ys;
+    for (const R& r : rs)
+        if (!anyNav || r.nav)
+            y0 = std::min(y0, r.y), y1 = std::max(y1, r.y + r.h), hs.push_back(r.h), ys.push_back(r.y);
+    if (hs.empty())
+        return false;
+    // the rows' pitch (the distance between a row and the next: what a finger has to hit, gap included): the median
+    // of the steps between the rows' tops; the rows' own height when they are side by side or one
+    std::sort(ys.begin(), ys.end());
+    std::vector<int> steps;
+    for (size_t i = 1; i < ys.size(); ++i)
+        if (ys[i] - ys[i - 1] >= 8)
+            steps.push_back(ys[i] - ys[i - 1]);
+    std::vector<int>& m = steps.empty() ? hs : steps;   // (the median: one tall card or a gap does not set it)
+    std::nth_element(m.begin(), m.begin() + std::ptrdiff_t(m.size() / 2), m.end());
+    medH = m[m.size() / 2];
+    return true;
+}
+
+// mobile: the page's whole content (the main menu family has the logo above its panel), for the phone zoom's fit cap
+bool Frontend::fitSpan(int& y0, int& y1) const
+{
+    if (sc_ <= 1 || rPanel_[3] <= 0)
+        return false;
+    y0 = screen_ == 1 ? 8 : std::max(0, rPanel_[1] - 6);
+    y1 = std::min(kHeight, rPanel_[1] + rPanel_[3] + 10);
+    return true;
+}
+
 std::string Frontend::focusText() const
 {
     for (const Widget* w = root_ && sc_ > 1 ? root_->child : nullptr; w; w = w->next)
@@ -275,6 +325,7 @@ void Frontend::remakeBegin(int screen, const std::string& key)
     if (remakeFirstFocus_ && remakeFresh_ && !handShown_)
         px_ = py_ = 0;   // (inputfix: the pointer off the old screen's rows: the page's own first focus)
     rPlain_ = rGrid_ = false, rTabFn_ = nullptr, rPage_[2] = 0, rArt_ = -1;   // (remakepages: a page sets its own)
+    rSplitX_ = 0;   // (modsui: the Mods page sets its columns)
     rTabsRtl_ = false;
     if (key != ddKey_)
         ddRow_ = -1;   // (remakefix: another page: its dropdown closed)
@@ -355,36 +406,55 @@ void Frontend::remakeMainMenu()
 // Quit's question (the Classic's screen 21: "Are you sure?", Yes / No with the tags 2 / 1)
 void Frontend::remakeQuit()
 {
-    remakeBegin(21, "quit");
-    rebuild_ = [this]() { remakeQuit(); };
+    Confirm c;
+    c.title = label(8);   // "Are you sure?"
+    c.yes = label(9), c.no = label(10);
+    c.yesHelp = "Leave the game", c.noHelp = "Back to the main menu (Escape)";
+    c.onYes = [this]() { if (onMainMenu) onMainMenu(5); };
+    c.onNo = [this]() { screenMainMenu(); };
+    remakeConfirm(c);
+}
+
+// A question on a small torn panel (user 2026-12-17: Reset to Defaults' dialog had its title above the panel and its two
+// rows jammed in the panel's top-left corner; Quit's "No" went missing): the title inside the panel's top, the two
+// choices as centred strips under it, the panel sized to them and centred; Escape = the second choice. Tags 2 / 1 as Quit's
+void Frontend::remakeConfirm(const Confirm& c)
+{
+    remakeBegin(c.screen, "quit");
+    rebuild_ = [this, c]() { remakeConfirm(c); };
     root_->user = 2;
-    const int pw = 290, ph = 170, px = (cw_ - pw) / 2, py = 170;
+    const float th = 13.0f;
+    int pw = 290;
+    for (const std::string& s : {c.title, c.yes, c.no})
+        pw = std::max(pw, int(std::ceil(rTextWidth(s, th))) + 80);
+    pw = std::min(pw, cw_ - 40);
+    const int ph = 170, px = (cw_ - pw) / 2, py = 170;
     rPanel_[0] = px, rPanel_[1] = py, rPanel_[2] = pw, rPanel_[3] = ph;
     Widget* q = widgetNew();
     addChild(root_, q);
     setRect(q, px, py + 26, pw, 30);
-    q->text = label(8);   // "Are you sure?"
+    q->text = c.title;
     q->draw = &Frontend::drawRLabel;
     q->flags |= 0x100;
     q->user = int(kRowLit), q->seed = 17;
+    const int bw = std::min(pw - 40, std::max(160, int(std::ceil(std::max(rTextWidth(c.yes, 15.0f), rTextWidth(c.no, 15.0f)))) + 40));
     for (int k = 0; k < 2; ++k) {
         Widget* w = widgetNew();
         addChild(root_, w);
-        setRect(w, cw_ / 2 - 80, py + 72 + k * 34, 160, 26);
-        w->text = label(k ? 10 : 9);
-        w->help = k ? "Back to the main menu (Escape)" : "Leave the game";
+        setRect(w, cw_ / 2 - bw / 2, py + 72 + k * 34, bw, 26);
+        w->text = k ? c.no : c.yes;
+        w->help = k ? c.noHelp : c.yesHelp;
         w->seed = 300 + k * 11;
         w->draw = &Frontend::drawRStrip;
         w->flags |= 0x100;
         w->nav = true;
-        w->tag = k ? 1 : 2;
-        if (k)
-            setHandlers(w, [this](Widget&) { walking_ = false; screenMainMenu(); }, &Frontend::hitRect);
-        else
-            setHandlers(w, [this](Widget&) { walking_ = false; if (onMainMenu) onMainMenu(5); }, &Frontend::hitRect);
+        w->tag = k ? (c.screen == 21 ? 1 : 0) : 2;   // (Escape: Quit's No; else the Back prompt's widget)
+        const std::function<void()> act = k ? c.onNo : c.onYes;
+        setHandlers(w, [this, act](Widget&) { walking_ = false; if (act) act(); }, &Frontend::hitRect);
     }
+    rHelp_[0] = cw_ / 2, rHelp_[2] = cw_ - 300;
     rHelp_[1] = py + ph + 14;
-    remakePrompts(root_, false, [this]() { screenMainMenu(); });
+    remakePrompts(root_, false, c.onNo);
     if (remakeFirstFocus_ && !handShown_) {   // (the focus on No, as Escape)
         remakeFocus(0);
         remakeFocus(1);
@@ -487,31 +557,10 @@ void Frontend::remakeTab(int i)
     }
 }
 
-// a settings page: the tabs, the rows, the help, the prompts
-void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows, int current, std::function<void()> back)
+// the settings pages' tab strip (modsui: the Mods page's too): "Game" + the categories, the current one raised; current < 0: the
+// title on one raised tab
+void Frontend::remakeTabStrip(const std::string& title, int current, int px, int pw, int tabY)
 {
-    const int screen = current == 0 ? 2 : 100;
-    remakeBegin(screen, "set|" + title);
-    rPreviewRow_.clear();
-    rPrvRows_.clear();
-    rRowWidgets_.clear();
-    if (remakeFirstFocus_)
-        remakeScroll_ = 0, rPrvFocus_ = false;   // (a new page: every row until a row with pictures has the focus)
-    rebuild_ = [this, title, rows, current, back]() { remakeSettings(title, rows, current, back); };
-    root_->user = 1;
-    // (the panel leaves the prompts' column free at the right where the screen is wide enough)
-    const int pw = std::clamp(std::min(int(float(cw_) * 0.78f), cw_ - 216), 520, 900), px = (cw_ - pw) / 2;
-    // (blood2, user 2026-10-21 "the text in the settings is a bit too small": the rows' text 15 units (was 11; about
-    // 2.4 % of the height for its small capitals), the tabs 14 / 17, the help 11; the tabs and the panel moved up and
-    // the panel taller so 12 rows of 26 still fit)
-    // the prompts in a row along the bottom (a screen too narrow for their column: 4:3, 3:2): 11 rows, the panel ending
-    // above them
-    int labelW = 0;
-    for (const char* l : {"Right", "Left", "Back", "Accept"})
-        labelW = std::max(labelW, int(std::ceil(rTextWidth(l, 12.0f))));
-    const bool narrow = cw_ - kPromptMargin - (labelW + int(kPromptGap + kPromptCapW) + 2) < px + pw + 6;
-    const int tabY = 38, py = 74, ph = narrow ? 362 : 396;
-    rPanel_[0] = px, rPanel_[1] = py, rPanel_[2] = pw, rPanel_[3] = ph;
     // the tabs: "Game" + the categories (a page without the strip: its title on one raised tab)
     std::vector<std::string> names;
     if (current >= 0) {
@@ -544,6 +593,38 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
                 setHandlers(t, [this, i](Widget&) { remakeTab(i); }, &Frontend::hitRect);
         }
     }
+}
+
+// a settings page: the tabs, the rows, the help, the prompts
+void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows, int current, std::function<void()> back)
+{
+    if (setSplit(title, current)) {   // setsplit: a list and a panel (frontend_settings.cpp)
+        remakeSetSplit(title, rows, current, back);
+        return;
+    }
+    const int screen = current == 0 ? 2 : 100;
+    remakeBegin(screen, "set|" + title);
+    rPreviewRow_.clear();
+    rPrvRows_.clear();
+    rRowWidgets_.clear();
+    if (remakeFirstFocus_)
+        remakeScroll_ = 0, rPrvFocus_ = false;   // (a new page: every row until a row with pictures has the focus)
+    rebuild_ = [this, title, rows, current, back]() { remakeSettings(title, rows, current, back); };
+    root_->user = 1;
+    // (the panel leaves the prompts' column free at the right where the screen is wide enough)
+    int pw = std::clamp(std::min(int(float(cw_) * 0.78f), cw_ - 216), 520, 900), px = (cw_ - pw) / 2;
+    // (blood2, user 2026-10-21 "the text in the settings is a bit too small": the rows' text 15 units (was 11; about
+    // 2.4 % of the height for its small capitals), the tabs 14 / 17, the help 11; the tabs and the panel moved up and
+    // the panel taller so 12 rows of 26 still fit)
+    // the prompts in a row along the bottom (a screen too narrow for their column: 4:3, 3:2): 11 rows, the panel ending
+    // above them
+    int labelW = 0;
+    for (const char* l : {"Right", "Left", "Back", "Accept"})
+        labelW = std::max(labelW, int(std::ceil(rTextWidth(l, 12.0f))));
+    const bool narrow = cw_ - kPromptMargin - (labelW + int(kPromptGap + kPromptCapW) + 2) < px + pw + 6;
+    const int tabY = 38, py = 74, ph = narrow ? 362 : 396;
+    rPanel_[0] = px, rPanel_[1] = py, rPanel_[2] = pw, rPanel_[3] = ph;
+    remakeTabStrip(title, current, px, pw, tabY);
     // the rows (scrolled: the focus past the last one shown moves them)
     // relfix2 (user 2026-11-03: the pictures covered the help line and the rows): a page with comparison pictures keeps
     // a strip of kPrvRows rows' height under its rows for them (above the help line); fewer rows shown, nothing covered
@@ -566,6 +647,16 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
         Widget* w = widgetNew();
         addChild(root_, w);
         setRect(w, px + 22, rowTop + r * rowH, pw - 44, rowH - 2);
+        w->extra = i;   // (makerpolish: hoveredExtra)
+        if (e.note) {   // modpage2: body text (a mod's description), not a row: no cursor, no click, no value
+            w->text = e.name;
+            w->raw = true;
+            w->user = e.note;
+            w->draw = &Frontend::drawRNote;
+            w->flags |= 0x100;
+            w->help = e.help;
+            continue;
+        }
         const std::string off = e.off ? e.off() : std::string();
         const bool on = e.click && off.empty();
         const bool exp = e.experimental && e.experimental();
@@ -630,60 +721,7 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
         // remakefix: the dropdown open: the rows wait (no hover, no click: a click outside the list closes it)
         if (!on || dd)
             continue;
-        const std::string key = remakeKey_;
-        auto after = [this, screen, key]() {   // the new value: the page again (another page opened: left alone)
-            walking_ = false;
-            if (screen_ == screen && remakeKey_ == key && rebuild_) {
-                const auto f = rebuild_;
-                f();
-            }
-        };
-        auto step = [this, rows, i, after]() {
-            if ((*rows)[size_t(i)].click) {   // a copy: the click may replace the rows
-                const auto click = (*rows)[size_t(i)].click;
-                click();
-            }
-            after();
-        };
-        // remakefix (user 2026-10-22): a choice opens its dropdown (optui, user 2026-10-26: every row with a fixed list,
-        // any length: a long one scrolls); Right steps as the click did
-        const bool list = e.choices.size() >= 2 && e.value;
-        if (list) {
-            setHandlers(w, [this, i, after](Widget&) {
-                ddRow_ = i;
-                ddKey_ = remakeKey_;
-                ddFocus_ = true;
-                ddScroll_ = -1;   // (optui: scrolled to show the current value)
-                after();
-            }, &Frontend::hitRect);
-            w->right = step;
-        } else
-            setHandlers(w, [step](Widget&) { step(); }, &Frontend::hitRect);
-        w->left = [this, rows, i, after]() {
-            const auto fn = (*rows)[size_t(i)].clickBack ? (*rows)[size_t(i)].clickBack : (*rows)[size_t(i)].click;
-            if (fn) fn();
-            after();
-        };
-        // padpass: a value bar (the volumes, the custom blood's red / green / blue): Left / Right (the d-pad, the stick,
-        // held: repeated) move it down / up a step and stop at its ends (before: Left stepped up like a click and both
-        // wrapped round to 0)
-        if (e.barGet && e.barSet) {
-            const int stepK = e.barMax >= 200 ? 16 : std::max(1, e.barStep);   // (prerel: the volumes' 5 %)
-            auto barStep = [this, rows, i, after, stepK](int dir) {
-                const Extra& x = (*rows)[size_t(i)];
-                if (!x.barGet || !x.barSet)
-                    return;
-                const int v = x.barGet(), n = std::clamp(dir > 0 ? (v / stepK + 1) * stepK : (v + stepK - 1) / stepK * stepK - stepK, 0, x.barMax);
-                if (n != v) {
-                    const auto set = x.barSet;
-                    set(n);
-                }
-                after();
-            };
-            w->left = [barStep]() { barStep(-1); };
-            w->right = [barStep]() { barStep(1); };
-        }
-        w->nav = true;
+        remakeRowInput(w, rows, i, screen);
     }
     if (dd)
         rScroll_ = nullptr;   // (the list's own Up / Down)
@@ -741,10 +779,85 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
     }
     rHelp_[0] = px + (pw - 110) / 2, rHelp_[1] = rowTop + fullRows * rowH + 17, rHelp_[2] = pw - 150;
     remakePrompts(root_, current >= 0, dd ? std::function<void()>([this]() { ddClose(); }) : back);
-    // remakefix: the dropdown (over everything): under its row's value (above it when there is no room below), the
-    // values on a small dark torn panel, the current one marked; picking one steps the row's click to it
     if (dd) {
         const int r = ddRow_ - remakeScroll_;
+        // (smallfix2 user 2026-11-09: the list stayed over the tab bar: kept inside the page's panel, the rows' area)
+        remakeDropdown(rows, px + 22, rowTop + r * rowH, pw - 44, rowH, py + 3, std::min(kHeight - 6, rowTop + fullRows * rowH + 4), screen);
+        return;
+    }
+    if (remakeFirstFocus_ && !handShown_)
+        remakeFocus(0);
+}
+
+// a settings row's keys / clicks (setsplit: the list's rows too): a click / Enter opens a choice's dropdown or steps, Left /
+// Right the value before / after, a bar's steps
+void Frontend::remakeRowInput(Widget* w, std::vector<Extra>* rows, int i, int screen)
+{
+    {
+        const Extra& e = (*rows)[size_t(i)];
+        const std::string key = remakeKey_;
+        auto after = [this, screen, key]() {   // the new value: the page again (another page opened: left alone)
+            walking_ = false;
+            if (screen_ == screen && remakeKey_ == key && rebuild_) {
+                const auto f = rebuild_;
+                f();
+            }
+        };
+        auto step = [this, rows, i, after]() {
+            if ((*rows)[size_t(i)].click) {   // a copy: the click may replace the rows
+                const auto click = (*rows)[size_t(i)].click;
+                click();
+            }
+            after();
+        };
+        // remakefix (user 2026-10-22): a choice opens its dropdown (optui, user 2026-10-26: every row with a fixed list,
+        // any length: a long one scrolls); Right steps as the click did
+        const bool list = e.choices.size() >= 2 && e.value;
+        if (list) {
+            setHandlers(w, [this, i, after](Widget&) {
+                ddRow_ = i;
+                ddKey_ = remakeKey_;
+                ddFocus_ = true;
+                ddScroll_ = -1;   // (optui: scrolled to show the current value)
+                after();
+            }, &Frontend::hitRect);
+            w->right = step;
+        } else
+            setHandlers(w, [step](Widget&) { step(); }, &Frontend::hitRect);
+        w->left = [this, rows, i, after]() {
+            const auto fn = (*rows)[size_t(i)].clickBack ? (*rows)[size_t(i)].clickBack : (*rows)[size_t(i)].click;
+            if (fn) fn();
+            after();
+        };
+        // padpass: a value bar (the volumes, the custom blood's red / green / blue): Left / Right (the d-pad, the stick,
+        // held: repeated) move it down / up a step and stop at its ends (before: Left stepped up like a click and both
+        // wrapped round to 0)
+        if (e.barGet && e.barSet) {
+            const int stepK = e.barMax >= 200 ? 16 : std::max(1, e.barStep);   // (prerel: the volumes' 5 %)
+            auto barStep = [this, rows, i, after, stepK](int dir) {
+                const Extra& x = (*rows)[size_t(i)];
+                if (!x.barGet || !x.barSet)
+                    return;
+                const int v = x.barGet(), n = std::clamp(dir > 0 ? (v / stepK + 1) * stepK : (v + stepK - 1) / stepK * stepK - stepK, 0, x.barMax);
+                if (n != v) {
+                    const auto set = x.barSet;
+                    set(n);
+                }
+                after();
+            };
+            w->left = [barStep]() { barStep(-1); };
+            w->right = [barStep]() { barStep(1); };
+        }
+        w->nav = true;
+    }
+}
+
+// remakefix: the dropdown (over everything): under its row (rx, ry, rw, rowH; above it when there is no room below), kept
+// between dTop and dBot (the page's rows' area), the values on a small dark torn panel, the current one marked; picking one
+// steps the row's click to it
+void Frontend::remakeDropdown(std::vector<Extra>* rows, int rx, int ry, int rw, int rowH, int dTop, int dBot, int screen)
+{
+    {
         const Extra& e = (*rows)[size_t(ddRow_)];
         const std::vector<std::string> ch = e.choices;
         const std::string cur = e.value ? e.value() : std::string();
@@ -752,32 +865,40 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
         // optui: a crosshair row's values drawn as their icons (taller items); a long list shows up to 10 (7 with icons)
         // values and scrolls (Up / Down past its ends, the wheel, its arrows), its first one ddScroll_
         const bool icons = bool(e.art);
-        const int itemH = icons ? 28 : 20, m = 5, nItems = int(ch.size());
+        int curK = -1;
+        for (int k = 0; k < int(ch.size()); ++k)
+            if (curIdx >= 0 ? k == curIdx : ch[size_t(k)] == cur)
+                curK = k;
+        // songtabs: the tab's choices; the panel as high as the longest tab needs (it stays put from tab to tab)
+        const int nTabs = int(e.choiceTabs.size());
+        if (nTabs && ddScroll_ < 0)
+            listTab_ = curK >= 0 && e.choiceTab ? std::max(0, e.choiceTab(curK)) : 0;
+        const std::vector<int> shown = listShown(e, listTab_);
+        int nMost = int(shown.size());
+        for (int t = 0; t < nTabs; ++t)
+            nMost = std::max(nMost, int(listShown(e, t).size()));
+        const int itemH = icons ? 28 : 20, m = 5, nItems = int(shown.size()), tabH = nTabs ? 24 : 0;
         float tw = 0;
         for (const std::string& c : ch)
             tw = std::max(tw, rTextWidth(c, 13.0f));
-        const int rx = px + 22, ry = rowTop + r * rowH, rw = pw - 44;
         const int lw0 = std::max(150, int(std::ceil(tw)) + 46 + (icons ? 30 : 0));
-        // (smallfix2 user 2026-11-09: the list stayed over the tab bar: kept inside the page's panel, the rows' area)
-        const int dTop = py + 3, dBot = std::min(kHeight - 6, rowTop + fullRows * rowH + 4);
         const int below = dBot - (ry + rowH), above = ry - 2 - dTop;
-        int vis = std::min(nItems, icons ? 7 : 10);
-        auto heightOf = [&](int v) { return v * itemH + 2 * m + (v < nItems ? 24 : 0); };   // (the arrows' room)
-        while (vis > 3 && heightOf(vis) > std::max(below, above))
+        int vis = std::min(nMost, icons ? 7 : 10);
+        auto heightOf = [&](int v) { return v * itemH + 2 * m + (v < nMost ? 24 : 0) + tabH; };   // (the arrows' room)
+        while (vis > 1 && heightOf(vis) > std::max(below, above))   // (user 2026-12-17: was down to 3 and no further: a last row clipped)
             --vis;
+        const bool longest = vis < nMost;
+        const int lh = heightOf(vis), arrowH = longest ? 12 : 0, sbW = longest ? 14 : 0;   // (menufb: its scroll bar's room)
+        vis = std::min(vis, nItems);
         const bool scroll = vis < nItems;
-        const int lh = heightOf(vis), arrowH = scroll ? 12 : 0, sbW = scroll ? 14 : 0;   // (menufb: its scroll bar's room)
-        const int lw = lw0 + sbW;
+        const int lw = std::min(lw0 + sbW, std::max(150, rx + rw - 8));   // (songpick: never off the screen's left)
         const int lx = rx + rw - lw;
         int ly = ry + rowH;
         if (ly + lh > dBot)
             ly = std::max(dTop, ry - lh - 2);
-        int curK = -1;
-        for (int k = 0; k < nItems; ++k)
-            if (curIdx >= 0 ? k == curIdx : ch[size_t(k)] == cur)
-                curK = k;
+        const int curAt = int(std::find(shown.begin(), shown.end(), curK) - shown.begin()), top = ly + m + tabH;
         if (ddScroll_ < 0)   // (just opened: the current value in view, near the middle)
-            ddScroll_ = curK >= 0 ? curK - vis / 2 : 0;
+            ddScroll_ = curK >= 0 && curAt < nItems ? curAt - vis / 2 : 0;
         ddScroll_ = std::clamp(ddScroll_, 0, nItems - vis);
         ddRows_ = rows;
         ddRect_[0] = lx, ddRect_[1] = ly, ddRect_[2] = lw, ddRect_[3] = lh;
@@ -789,23 +910,41 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
         panel->draw = &Frontend::drawRDrop;
         panel->flags |= 0x100;
         panel->seed = 700 + ddRow_ * 7;
+        for (int t = 0; t < nTabs; ++t) {   // songtabs: the tabs along the top
+            Widget* tb = widgetNew();
+            addChild(root_, tb);
+            ++added;
+            setRect(tb, lx + 8 + t * (lw - 16) / nTabs, ly + m, (lw - 16) / nTabs, tabH - 4);
+            tb->text = e.choiceTabs[size_t(t)];
+            tb->user = t == listTab_ ? 1 : 0;
+            tb->seed = 712 + t;
+            tb->help = e.help;
+            tb->draw = &Frontend::drawRDropTab;
+            tb->flags |= 0x100;
+            setHandlers(tb, [this, t](Widget&) { listTabTo(t); }, &Frontend::hitRect);
+        }
         Widget* focus = nullptr;
         for (int v = 0; v < vis; ++v) {
-            const int k = ddScroll_ + v;
+            const int k = shown[size_t(ddScroll_ + v)];
             Widget* it = widgetNew();
             addChild(root_, it);
             ++added;
-            setRect(it, lx + 4, ly + m + arrowH + v * itemH, lw - 8 - sbW, itemH);
-            it->text = ch[size_t(k)];
+            setRect(it, lx + 4, top + arrowH + v * itemH, lw - 8 - sbW, itemH);
+            const float room = float(lw - 8 - sbW - (icons ? 60 : 30));   // (songpick: a long file name: cut on a whole letter)
+            it->text = rTextWidth(ch[size_t(k)], 13.0f) <= room
+                           ? ch[size_t(k)]
+                           : util::utf8Fit(T(ch[size_t(k)]), "...", [&](const std::string& q) { return rTextWidth(q, 13.0f) <= room; });
+            if (it->text != ch[size_t(k)])
+                lang::keep(it->text);
             it->id = int16_t(k);
             it->value = icons ? artSig_ : std::string();   // (the icons: drawn again when the settings change)
             it->user = (k == curK ? 1 : 0) | (e.choiceOff && e.choiceOff(k) ? 2 : 0);   // (padfix: 2 = not available: grey)
             it->seed = 720 + k;
-            it->help = e.help;
+            it->help = e.choiceHelp ? e.choiceHelp(k) : e.help;
             it->draw = &Frontend::drawRDropItem;
             it->flags |= 0x100;
             it->nav = true;
-            if (it->user & 1)
+            if ((it->user & 1) || (nTabs && !focus))   // (a tab without the current value: its first)
                 focus = it;
             setHandlers(it, [this, rows, i = ddRow_, k, screen](Widget&) {
                 walking_ = false;
@@ -832,7 +971,7 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
             Widget* a = widgetNew();
             addChild(root_, a);
             ++added;
-            setRect(a, lx + (lw - sbW) / 2 - 20, d ? ly + lh - m - arrowH : ly + m, 40, arrowH);
+            setRect(a, lx + (lw - sbW) / 2 - 20, d ? ly + lh - m - arrowH : top, 40, arrowH);
             a->user = d;
             a->draw = &Frontend::drawRArrow;
             a->flags |= 0x100;
@@ -846,7 +985,7 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
             }, &Frontend::hitRect);
         }
         if (scroll) {   // menufb: the list's scroll bar at its right
-            scrollBar(root_, lx + lw - sbW - 2, ly + m + arrowH, 7, vis * itemH, ddScroll_, vis, nItems, [this](int first) {
+            scrollBar(root_, lx + lw - sbW - 2, top + arrowH, 7, vis * itemH, ddScroll_, vis, nItems, [this](int first) {
                 ddScroll_ = first;
                 if (rebuild_) {
                     const auto f = rebuild_;
@@ -875,10 +1014,7 @@ void Frontend::remakeSettings(const std::string& title, std::vector<Extra>* rows
         if (ddFocus_ && !handShown_ && focus)   // (opened by a key: the focus on the current value)
             px_ = focus->x + focus->w / 2, py_ = focus->y + focus->h / 2;
         ddFocus_ = false;
-        return;
     }
-    if (remakeFirstFocus_ && !handShown_)
-        remakeFocus(0);
 }
 
 // remakefix: the dropdown closed (Escape / B, Back, a click outside): the page again, the focus back on its row
@@ -887,13 +1023,18 @@ void Frontend::ddClose()
     if (ddRow_ < 0)
         return;
     int row = ddRow_ - remakeScroll_;
+    const int was = ddRow_;
     ddRow_ = -1;
     walking_ = false;
     if (rebuild_ && sc_ > 1) {
         const auto f = rebuild_;
         f();
     }
-    if (!handShown_) {   // (the focus on the row it came from; the children are newest first: by their y)
+    if (!handShown_ && rSplitX_ > 0) {   // (setsplit: the list's row of that setting: its id)
+        for (Widget* w = root_ ? root_->child : nullptr; w; w = w->next)
+            if (w->draw == &Frontend::drawRSetRow && w->id == was)
+                px_ = w->x + w->w / 2, py_ = w->y + w->h / 2;
+    } else if (!handShown_) {   // (the focus on the row it came from; the children are newest first: by their y)
         std::vector<Widget*> rs;
         for (Widget* w = root_ ? root_->child : nullptr; w; w = w->next)
             if (w->draw == &Frontend::drawRRow)
@@ -906,7 +1047,7 @@ void Frontend::ddClose()
 
 // the controls prompts at the bottom right: Accept (Enter / A), Back (Esc / B), on a page with tabs Left (Q / LB) and
 // Right (E / RB); the mouse can click Back, Left and Right
-void Frontend::remakePrompts(Widget* root, bool tabsKeys, std::function<void()> back)
+void Frontend::remakePrompts(Widget* root, bool tabsKeys, std::function<void()> back, bool turns)
 {
     struct P { const char* label; const char* key; const char* pad; std::function<void()> act; int tag; };
     std::vector<P> ps;
@@ -921,6 +1062,7 @@ void Frontend::remakePrompts(Widget* root, bool tabsKeys, std::function<void()> 
         ps.push_back({"Right", "E", "RB", step(1), 0});
         ps.push_back({"Left", "Q", "LB", step(-1), 0});
     }
+    if (turns) ps.push_back({"Rotate", "Drag", "RS", nullptr, 0});   // (the Gallery's words)
     const bool top = screen_ == 1 && mainGroup_ == 0;   // (Escape is Quit there, SKIDMARX or not)
     // (the main menu: Escape is its last item's, Quit / Back; the pages: this prompt is Escape's widget)
     ps.push_back({top ? "Quit" : "Back", "Esc", "B", back, screen_ == 1 || screen_ == 21 ? 0 : 1});
@@ -935,10 +1077,13 @@ void Frontend::remakePrompts(Widget* root, bool tabsKeys, std::function<void()> 
     const int colX = cw_ - kPromptMargin - colW, rowY = kHeight - kPromptMargin - 24;
     // (leftovers, rtl: mirrored: the column at the bottom left, the caps at its left, the labels after them)
     const bool rtl = lang::rtl();
-    const bool row = screen_ != 1 && screen_ != 21 &&
+    const bool row = (screen_ != 1 && screen_ != 21 &&
                      (rtl ? cw_ - colX > rPanel_[0] - 6 : colX < rPanel_[0] + rPanel_[2] + 6) &&
-                     rowY - (n - 1) * kPromptStep < rPanel_[1] + rPanel_[3];
-    int rx = cw_ - kPromptMargin;   // (the row: from the right)
+                     rowY - (n - 1) * kPromptStep < rPanel_[1] + rPanel_[3]);
+    int rowW = -18;   // (the row: in the middle, as the panel over it: user 2026-12-28)
+    for (const P& p : ps)
+        rowW += int(std::ceil(rTextWidth(p.label, 12.0f))) + int(kPromptGap + kPromptCapW) + 2 + 18;
+    int rx = std::min(cw_ - kPromptMargin, (cw_ + rowW) / 2);
     for (int k = n - 1; k >= 0; --k) {
         Widget* w = widgetNew();
         addChild(root, w);
@@ -976,6 +1121,16 @@ void Frontend::remakeFocus(int dir)
             nav.push_back(w);
     if (nav.empty())
         return;
+    // modsui: the Mods page's two columns: Up / Down stay in the focus's column (the list, or the panel)
+    if (rSplitX_ > 0) {
+        int side = 0;
+        for (const Widget* w : nav)
+            if (px_ >= w->x && px_ < w->x + w->w && py_ >= w->y && py_ < w->y + w->h)
+                side = w->x + w->w / 2 >= rSplitX_;
+        nav.erase(std::remove_if(nav.begin(), nav.end(), [&](const Widget* w) { return (w->x + w->w / 2 >= rSplitX_) != (side == 1); }), nav.end());
+        if (nav.empty())
+            return;
+    }
     std::sort(nav.begin(), nav.end(), [](const Widget* a, const Widget* b) { return a->y != b->y ? a->y < b->y : a->x < b->x; });
     int cur = -1;
     for (size_t i = 0; i < nav.size(); ++i)
@@ -1006,7 +1161,7 @@ void Frontend::remakeFocus(int dir)
                     if (focusText().empty()) {   // (the end reached on grey rows: the last row that takes it that way)
                         Widget* best = nullptr;
                         for (Widget* w = root_ ? root_->child : nullptr; w; w = w->next)
-                            if (w->nav && w->activate && (!best || (dir > 0 ? w->y > best->y : w->y < best->y)))
+                            if (w->nav && w->activate && (rSplitX_ <= 0 || (w->x + w->w / 2 >= rSplitX_) == (px_ >= rSplitX_)) && (!best || (dir > 0 ? w->y > best->y : w->y < best->y)))
                                 best = w;
                         if (best)
                             px_ = best->x + best->w / 2, py_ = best->y + best->h / 2;
@@ -1015,11 +1170,12 @@ void Frontend::remakeFocus(int dir)
                 }
                 // relmenu (user 2026-10-30: at the very bottom, Down went to the first row shown, not the page's top):
                 // past the end the list goes round: scrolled to its other end, the focus on its first / last row
+                const bool rightSide = rSplitX_ > 0 && px_ >= rSplitX_;   // (modsui: the same column)
                 const auto f = rScroll_;
                 if (f(-dir * 100000)) {
                     std::vector<Widget*> nv;
                     for (Widget* w = root_ ? root_->child : nullptr; w; w = w->next)
-                        if (w->nav && w->activate)
+                        if (w->nav && w->activate && (rSplitX_ <= 0 || (w->x + w->w / 2 >= rSplitX_) == rightSide))
                             nv.push_back(w);
                     if (!nv.empty()) {
                         std::sort(nv.begin(), nv.end(), [](const Widget* a, const Widget* b) { return a->y != b->y ? a->y < b->y : a->x < b->x; });
@@ -1070,16 +1226,12 @@ void Frontend::remakeNav(FrontendInput& in, uint32_t nowMs)
     }
     const bool held[4] = {in.up, in.down, in.left, in.right};
     bool edge[4] = {};
-    for (int k = 0; k < 4; ++k) {
-        if (held[k] && !navHeld_[k]) {
-            edge[k] = true;
-            navNext_[k] = nowMs + 380;   // (held: again after 380 ms, then every 110 ms)
-        } else if (held[k] && int(nowMs - navNext_[k]) >= 0) {
-            edge[k] = true;
-            navNext_[k] = nowMs + 110;
-        }
-        navHeld_[k] = held[k];
-    }
+    // (held: again after 380 ms, then every 110 ms; navfix: the held time counted per frame, at most 50 ms a frame, so a
+    // slow frame never makes a short press step twice)
+    const uint32_t dt = navLastMs_ ? nowMs - navLastMs_ : 0;
+    navLastMs_ = nowMs;
+    for (int k = 0; k < 4; ++k)
+        edge[k] = nav_[k].update(held[k], dt);
     const bool any = edge[0] || edge[1] || edge[2] || edge[3] || in.tabPrev || in.tabNext;
     // the keyboard / a pad took over: the focus, no hand (remakefix, user 2026-10-22 "sometimes the mouse disappears
     // with clicks": a mouse click is a press too and the host counted its button as the keyboard: only a key's / pad
@@ -1092,6 +1244,8 @@ void Frontend::remakeNav(FrontendInput& in, uint32_t nowMs)
     if (ddOpen()) {   // remakefix: the list's Up / Down only (Left / Right / the tabs wait until it closes)
         if (edge[0] || edge[1])
             remakeFocus(edge[0] ? -1 : 1);
+        else if (edge[2] || edge[3] || in.tabPrev || in.tabNext)   // (songtabs: a list in tabs: the next one)
+            listTabStep(edge[3] || in.tabNext ? 1 : -1);
         return;
     }
     if (in.tabPrev || in.tabNext) {
@@ -1101,6 +1255,10 @@ void Frontend::remakeNav(FrontendInput& in, uint32_t nowMs)
             return;
         }
     }
+    if ((edge[0] || edge[1] || edge[2] || edge[3]) && creatorNavKey(edge[2] ? -1 : edge[3] ? 1 : 0, edge[2] || edge[3] ? 0 : edge[0] ? -1 : 1))
+        return;   // creator
+    if ((edge[0] || edge[1] || edge[2] || edge[3]) && csNavKey(edge[2] ? -1 : edge[3] ? 1 : 0, edge[2] || edge[3] ? 0 : edge[0] ? -1 : 1))
+        return;   // charsel5: Character Select: the arrows on its grid (cell by cell, the rows scroll)
     if (rGrid_ && (edge[0] || edge[1] || edge[2] || edge[3])) {   // remakepages: cards / PC Mode: the nearest that way
         remakeFocusDir(edge[2] ? -1 : edge[3] ? 1 : 0, edge[0] ? -1 : edge[1] ? 1 : 0);
         return;
@@ -1112,7 +1270,7 @@ void Frontend::remakeNav(FrontendInput& in, uint32_t nowMs)
     if (edge[2] || edge[3]) {   // a settings row under the focus: its value before / next
         for (Widget* w = root_ ? root_->child : nullptr; w; w = w->next) {
             // (actorswap: the Cut-scenes page's Actors rows, drawReOpt with Left / Right of their own, too)
-            if ((w->draw != &Frontend::drawRRow && !(w->draw == &Frontend::drawReOpt && w->left)) || !w->activate)
+            if ((w->draw != &Frontend::drawRRow && w->draw != &Frontend::drawRSetRow && !((w->draw == &Frontend::drawReOpt || w->draw == &Frontend::drawRModItem || w->draw == &Frontend::drawRStrip) && w->left)) || !w->activate)
                 continue;
             if (px_ < w->x || px_ >= w->x + w->w || py_ < w->y || py_ >= w->y + w->h)
                 continue;
@@ -2163,7 +2321,7 @@ uint32_t Frontend::bloodColour(bool smooth) const
     }
     // red, green, blue, purple, yellow (the PC's), as deep as the red
     static const uint32_t kHue[5] = {0xA00C08, 0x1E8A12, 0x1630B4, 0x7C129E, 0xB09A10};
-    return kHue[std::clamp(options.blood, 0, 4)];
+    return kHue[std::clamp(menuColor, 0, 4)];
 }
 
 uint32_t Frontend::tint(uint32_t c) const
@@ -2498,7 +2656,7 @@ void Frontend::drawRPanel(Widget& w)
             const float lw = std::min(340.0f, float(cw_) * 0.5f), lh = lw * float(logoH_) / float(logoW_);
             const float lx = (float(cw_) - lw) / 2, ly = std::max(4.0f, float(p[1]) - lh + 22.0f);
             rImage(logo_, logoW_, logoH_, lx, ly, lw, lh, 1.0f);
-            if (wordW_ > 0) {   // logo2: the wordmark centred at the logo's (286, 282) (of its 645 x 340), 3x art
+            if (wordW_ > 0 && wordmarkShown) {   // logo2: the wordmark centred at the logo's (286, 282) (of its 645 x 340), 3x art
                 const float k = lw / float(logoW_), ww = float(wordW_) / 3 * k, wh = float(wordH_) / 3 * k;
                 rImageSoft(word_, wordW_, wordH_, lx + 286.0f * k - ww / 2, ly + 282.0f * k - wh / 2, ww, wh);
             }
@@ -2639,6 +2797,104 @@ void Frontend::drawRRow(Widget& w)
     rText(v, mx(right), ty, th, col, al(2), 0.06f, w.seed + 2, fx);
 }
 
+// modpage2 (user 2026-12-17): a block of body text (a mod's description) on a Remake settings page: the PC's small help
+// font (sentence case; the row font has capitals only), muted, indented beside a thin red bar, 2 lines to a row slot, the
+// block's lines 12 units apart across the slots. w.text: its lines (split at \n); w.user: 1 + (the block goes on in the
+// next slot) + 2 * (it goes on from the slot before)
+void Frontend::drawRNote(Widget& w)
+{
+    int x, y, ww, hh;
+    absRect(w, x, y, ww, hh);
+    std::vector<std::string> lines;
+    for (size_t i = 0; i <= w.text.size();) {
+        const size_t j = std::min(w.text.find('\n', i), w.text.size());
+        lines.push_back(w.text.substr(i, j - i));
+        i = j + 1;
+    }
+    const bool goesOn = (w.user - 1) & 1, fromBefore = (w.user - 1) & 2, rtl = lang::rtl();
+    const float S = ps_, lineH = 13.0f, slot = float(hh + 2), size = 12.0f;   // (size: the capitals' height in units)
+    const float top = float(y) + (float(hh) - size * 1.6f) / 2, barTop = fromBefore ? float(y) : float(y) + 3.0f, bottom = goesOn ? float(y) + slot : float(y) + slot - 3.0f;
+    const float barX = rtl ? float(x + ww - 5) : float(x + 3);   // the bar, along the block (to the slot's end where it goes on)
+    for (int py = int(barTop * S); py < int(bottom * S); ++py)
+        for (int px = int(barX * S); px < int((barX + 2) * S); ++px)
+            rBlend(px, py, tint(0xB0201A), 0.8f);
+    float ly = top;
+    for (const std::string& line : lines) {
+        std::string s = line;
+        if (s.size() > 3 && !lang::fontFor(s))   // (cut with "..." at a whole letter where it would run past the row)
+            s = util::utf8Fit(s, "...", [&](const std::string& q) { return rNoteWidth(q, size) <= float(ww - 24); });
+        const float x0 = rtl ? float(x + ww - 14) - rNoteWidth(s, size) : float(x + 12);
+        rNoteText(s, x0, ly, size, 0xB5ADA5);
+        ly += lineH;
+    }
+}
+
+// the note font (the PC's row font, sentence case, smooth-scaled; modsui: the Mods page's texts too): a line's width at
+// size (its capitals' height, units), and the line drawn there in rgb (scaled by the font's shading; another script: the
+// language's font)
+float Frontend::rNoteWidth(const std::string& q, float size)
+{
+    if (lang::fontFor(q)) return rTextWidthRaw(q, size + 2.0f);
+    const float glyphH = float(std::max(1, spr_.height(glyph(uint8_t(0x41), 0x20000))));
+    float sum = 0;
+    for (const char ch : lang::plain(q) ? q : pcBytes(q)) {
+        const int g = ch == ' ' ? 0 : glyph(uint8_t(ch), 0x20000);
+        sum += ch == ' ' ? 8.0f : g ? float(spr_.width(g) + 1) : 8.0f;
+    }
+    return sum * size / glyphH;
+}
+
+void Frontend::rNoteText(const std::string& s, float x0, float ly, float size, uint32_t rgb)
+{
+    const float S = ps_, glyphH = float(std::max(1, spr_.height(glyph(uint8_t(0x41), 0x20000)))), k = size * S / glyphH;
+    if (lang::fontFor(s)) {   // another script: the language's font
+        const RawText raw(this);
+        rText(s, x0, ly, size - 2.0f, rgb == 0xB5ADA5 ? 0xA39B93 : rgb, 0, 0.0f, 0, kTxShadow);
+        return;
+    }
+    auto advance = [&](char ch) {   // (a glyph's width + 1 in the font's pixels; a space 4)
+        const int g = ch == ' ' ? 0 : glyph(uint8_t(ch), 0x20000);
+        return ch == ' ' ? 8.0f : g ? float(spr_.width(g) + 1) : 8.0f;
+    };
+    const std::string bb = lang::plain(s) ? s : pcBytes(s);
+    float gx = x0;
+    for (const char ch : bb) {
+        const int g = ch == ' ' ? 0 : glyph(uint8_t(ch), 0x20000);
+        if (!g) {
+            gx += advance(ch) * size / glyphH;
+            continue;
+        }
+        const std::vector<uint8_t>& img = glyphImage(g);
+        const int iw = spr_.width(g), ih = spr_.height(g);
+        if (iw > 0 && ih > 0 && img.size() >= size_t(iw) * size_t(ih) * 4) {
+            const int ow = int(std::ceil(float(iw) * k)), oh = int(std::ceil(float(ih) * k)), bx = int(gx * S), by = int(ly * S);
+            for (int j = 0; j < oh; ++j)   // (smooth: the glyph's coverage sampled between its pixels)
+                for (int i = 0; i < ow; ++i) {
+                    const float sx = (float(i) + 0.5f) / k - 0.5f, sy = (float(j) + 0.5f) / k - 0.5f;
+                    const int x0i = int(std::floor(sx)), y0i = int(std::floor(sy));
+                    float a = 0, lum = 0;
+                    for (int q = 0; q < 4; ++q) {
+                        const int cx = x0i + (q & 1), cy = y0i + (q >> 1);
+                        if (cx < 0 || cy < 0 || cx >= iw || cy >= ih)
+                            continue;
+                        const float fx = sx - float(x0i), fy = sy - float(y0i);
+                        const float wt = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy);
+                        const uint8_t* p = &img[(size_t(cy) * size_t(iw) + size_t(cx)) * 4];
+                        if (p[3]) {   // (the font's own shading kept: its brightness scales the muted colour)
+                            a += wt;
+                            lum += wt * (0.3f * p[0] + 0.59f * p[1] + 0.11f * p[2]) / 255.0f;
+                        }
+                    }
+                    if (a < 0.04f)
+                        continue;
+                    lum /= a;
+                    rBlend(bx + i + 1, by + j + 1, 0x000000, 0.3f * a);   // (a shadow)
+                    rBlend(bx + i, by + j, scale(rgb, 0.45f + 0.55f * lum), std::min(1.0f, a));
+                }
+        }
+        gx += float(iw + 1) * size / glyphH;
+    }
+}
 void Frontend::drawRPrompt(Widget& w)
 {
     int x, y, ww, hh;
@@ -2748,6 +3004,20 @@ void Frontend::drawRDropItem(Widget& w)
     rText(w.text, tx, ty, th, off ? kRowOff : cur ? tint(kInkLit) : lit ? kRowLit : kRowText, 0, 0.04f, w.seed, kTxOutline | kTxShadow);
 }
 
+// songtabs: a tab of the dropdown's: its name in the middle, the open one red with a red line under it
+void Frontend::drawRDropTab(Widget& w)
+{
+    int x, y, ww, hh;
+    absRect(w, x, y, ww, hh);
+    const bool cur = w.user == 1, lit = (w.flags & 0x40000) != 0;
+    const float S = ps_, th = 13.0f;
+    for (int py = int(float(y + hh - 2) * S); py < int(float(y + hh - (cur ? 0 : 1)) * S); ++py)
+        for (int px = int(float(x) * S); px < int(float(x + ww) * S); ++px)
+            rBlend(px, py, cur ? tint(0xD0180E) : 0x5A4A46, cur ? 0.95f : 0.6f);
+    rText(w.text, float(x) + float(ww) / 2, float(y) + (float(hh) - 2 - th) / 2, th, cur ? tint(kInkLit) : lit ? kRowLit : kRowText, 1, 0.04f,
+          w.seed, kTxOutline | kTxShadow);
+}
+
 // ---- optui: the crosshair preview (user 2026-10-26: "show the crosshair options so players know what it looks like
 // before playing") ----
 
@@ -2834,19 +3104,35 @@ void Frontend::loadPreviewBg()
         prevBg_.clear(), prevBgW_ = prevBgH_ = 0;
 }
 
+// the game's logo alone (PC sprite 0xD4), or a HUD mod's picture for it (id p0d4); read again when the mods change
+void Frontend::loadLogo()
+{
+    const uint64_t gen = texturePacks().generation();
+    if (gen == logoFor_)
+        return;
+    logoFor_ = gen;
+    hudmods::sync();
+    if (const hudmods::Element* el = hudmods::registry().find(hudmods::kPc, "p0d4"); el && el->image) {
+        logo_ = el->image->rgba, logoW_ = el->image->w, logoH_ = el->image->h;
+        return;
+    }
+    logo_ = spr_.image(0xD4);
+    logoW_ = spr_.width(0xD4), logoH_ = spr_.height(0xD4);
+    if (logo_.size() < size_t(logoW_) * size_t(logoH_) * 4) logoW_ = 0;
+}
+
 // ---- the background: the hall (0xD1) slowly drifting, grey and dark, a vignette, blood at the edges ----
 bool Frontend::rBackground()
 {
     const int W = cw_, H = kHeight;
     if (hall_.empty()) {
         hall_ = spr_.image(0xD1);
-        logo_ = spr_.image(0xD4);
-        logoW_ = spr_.width(0xD4), logoH_ = spr_.height(0xD4);
-        if (logo_.size() < size_t(logoW_) * size_t(logoH_) * 4) logoW_ = 0;
+        logoFor_ = ~0ull;
         std::string err;
         if (wordmarkFile.empty() || !readPngRgba(wordmarkFile, wordW_, wordH_, word_, err))
             wordW_ = 0;   // (no wordmark: the logo alone)
     }
+    loadLogo();
     const int hw = spr_.width(0xD1), hh = spr_.height(0xD1);
     if (splatW_ != W) {   // the vignette (per width; remake2: the edges' blood is the foreground's, drawRPanel)
         splatW_ = W;
@@ -3028,7 +3314,7 @@ void Frontend::remakeRender()
         int d[4] = {1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};   // the changed part (units)
         // (leftovers: the Jukebox too: its list's page turned redraws the rows' part, not the whole page)
         bool partial = flat && fgStatic_.size() == bytes && skey == staticKey_ &&
-                       (remakeKey_.rfind("set|", 0) == 0 || remakeKey_ == "jukebox") &&
+                       (remakeKey_.rfind("set|", 0) == 0 || remakeKey_ == "jukebox" || remakeKey_.rfind("charsel", 0) == 0) &&
                        !staticWs_.empty() && !nowWs.empty() && staticWs_[0].key == nowWs[0].key;
         if (partial) {
             std::multiset<std::string> before, after;
@@ -3106,8 +3392,9 @@ void Frontend::remakeRender()
         }
     }
     auto previewHidden = [&](const Widget* w) {
+        // (setsplit: a panel's pictures, no row: always shown)
         const auto it = rPreviewRow_.find(w);
-        return it != rPreviewRow_.end() && std::find(lit.begin(), lit.end(), it->second) == lit.end();
+        return it != rPreviewRow_.end() && it->second && std::find(lit.begin(), lit.end(), it->second) == lit.end();
     };
     if (!rPreviewRow_.empty()) {
         sig += "|P" + std::to_string(previewGenSeen_);
@@ -3216,23 +3503,20 @@ void Frontend::remakeRender()
                 }
                 return;
             }
-            if (lang::active()) {
-                lines = lang::wrapBy(help, float(rHelp_[2]), [&](const std::string& s) { return rTextWidthRaw(s, th); });
-                if (langCheck && lines.size() > 2)
-                    langOverflow(help, 0, cw_ * 2, cw_, nullptr);
-            } else if (rTextWidth(help_, th) > float(rHelp_[2])) {
-                size_t cut = std::string::npos;
-                for (size_t i = 0; i < help_.size(); ++i)
-                    if (help_[i] == ' ' && (cut == std::string::npos ||
-                                            std::abs(int(i) - int(help_.size() / 2)) < std::abs(int(cut) - int(help_.size() / 2))))
-                        cut = i;
-                if (cut != std::string::npos)
-                    lines = {help_.substr(0, cut), help_.substr(cut + 1)};
+            // user 2026-12-17: every language, English too: wrapped inside the panel's width into even lines, each centred;
+            // a text that still needs more than 3 lines is drawn a little smaller (down to 8 units)
+            float hh = th;
+            lines = lang::wrapBalanced(help, float(rHelp_[2]), [&](const std::string& s) { return rTextWidthRaw(s, hh); });
+            while (lines.size() > 3 && hh > 8.0f) {
+                hh -= 1.0f;
+                lines = lang::wrapBalanced(help, float(rHelp_[2]), [&](const std::string& s) { return rTextWidthRaw(s, hh); });
             }
-            float y = float(rHelp_[1]) - (lines.size() > 1 ? 6.0f : 0.0f);
+            if (langCheck && lines.size() > 3)
+                langOverflow(help, 0, cw_ * 2, cw_, nullptr);
+            float y = float(rHelp_[1]) - float(lines.size() - 1) * (hh + 4) * 0.5f;
             for (const std::string& l : lines) {
-                rText(l, float(rHelp_[0]), y, th, 0xB4AAA2, 1, 0.0f, 0, kTxOutline | kTxShadow);
-                y += th + 4;
+                rText(l, float(rHelp_[0]), y, hh, 0xB4AAA2, 1, 0.0f, 0, kTxOutline | kTxShadow);
+                y += hh + 4;
             }
         });
         dirty = true;

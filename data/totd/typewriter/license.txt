@@ -1,0 +1,15 @@
+Typewriter model for The Typing of the Dead 0 (ReWrithe)
+
+Source:  "Low Poly Typewriter" by Jerd
+         https://opengameart.org/content/low-poly-typewriter   (posted 2019-09-05, 3D Art)
+         download: https://opengameart.org/sites/default/files/Typewriter.zip (Typewriter.fbx)
+License: CC0 1.0 Universal (public domain dedication), as shown on that page ("License(s): CC0")
+         https://creativecommons.org/publicdomain/zero/1.0/
+
+CC0 needs no credit and allows copying, modification and redistribution, also in a free (MIT) game; the credit is
+given anyway (NOTICE.md, docs/release/CREDITS.txt).
+
+Changes made for ReWrithe (typewriter.obj / typewriter.mtl): the original's computer monitor (and its neck) removed,
+leaving the typewriter; the mesh split into its loose parts and given three plain colors (near-black iron, charcoal iron,
+aged ivory keys; no texture, no rig); recentered on its base; exported as OBJ (y up, keys toward -z). The two flat strap
+boxes added first were taken out again (2026-12-22). The rig and the unwrapped UVs of the original are not kept.

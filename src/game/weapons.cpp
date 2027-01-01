@@ -1,6 +1,7 @@
 // Weapons (ours): see weapons.h and docs/weapons.md
 #include "game/weapons.h"
 
+#include "assets/mod_audio.h"
 #include "game/audio.h"
 #include "game/lang.h"
 #include "game/ragdoll.h"
@@ -35,28 +36,28 @@ std::vector<WeaponDef> defaults()
     std::vector<WeaponDef> v(kWeapons);
     WeaponDef& pistol = v[kPistol];
     pistol.key = "pistol", pistol.name = "HANDGUN";
-    pistol.magazine = 6, pistol.reserveMags = -1, pistol.reload = 36, pistol.rank = 0;
-    WeaponDef& smg = v[kSmg];   // (Survival's SMG as survival2 tuned it: 30 rounds, 12 shots a second, 72-frame reload)
+    pistol.magazine = 6, pistol.reserveMags = -1, pistol.reload = 22, pistol.rank = 0;
+    WeaponDef& smg = v[kSmg];   // (Survival's SMG as survival2 tuned it: 30 rounds, 12 shots a second, 42-frame reload)
     smg.key = "smg", smg.name = "SMG";
-    smg.magazine = 30, smg.reserveMags = 4, smg.reload = 72, smg.period = 5, smg.burst = 3, smg.damage = 100;
+    smg.magazine = 30, smg.reserveMags = 4, smg.reload = 42, smg.period = 5, smg.burst = 3, smg.damage = 100;
     smg.fireSound = "smg_fire", smg.fireCue = 30, smg.firePitch = 1.4f, smg.fireClip = 0.4f, smg.fireVolume = 0.9f;
     smg.reloadSound = "smg_reload", smg.reloadPitch = 0.8f;
     smg.price = 1000, smg.drop = 4, smg.rank = 4;
     WeaponDef& rifle = v[kRifle];
     rifle.key = "rifle", rifle.name = "ASSAULT RIFLE";
-    rifle.magazine = 30, rifle.reserveMags = 4, rifle.reload = 84, rifle.period = 6, rifle.burst = 4, rifle.damage = 140;
+    rifle.magazine = 30, rifle.reserveMags = 4, rifle.reload = 48, rifle.period = 6, rifle.burst = 4, rifle.damage = 140;
     rifle.fireSound = "rifle_fire", rifle.fireCue = 30, rifle.firePitch = 1.15f, rifle.fireClip = 0.55f, rifle.fireVolume = 1.0f;
     rifle.reloadSound = "rifle_reload", rifle.reloadPitch = 0.7f;
     rifle.scale = 1.15f, rifle.price = 2500, rifle.drop = 3, rifle.rank = 5;
     WeaponDef& dual = v[kDual];
     dual.key = "dual", dual.name = "DOUBLE PISTOLS";
-    dual.magazine = 16, dual.reserveMags = 5, dual.reload = 60, dual.period = 0, dual.damage = 200, dual.dual = 14.0f;
+    dual.magazine = 16, dual.reserveMags = 5, dual.reload = 34, dual.period = 0, dual.damage = 200, dual.dual = 14.0f;
     dual.fireSound = "dual_fire", dual.fireCue = 30, dual.firePitch = 1.2f, dual.fireClip = 0.7f;
     dual.reloadSound = "dual_reload", dual.reloadPitch = 0.9f;
     dual.price = 1500, dual.drop = 3, dual.rank = 2;
     WeaponDef& shotgun = v[kShotgun];
     shotgun.key = "shotgun", shotgun.name = "SHOTGUN";
-    shotgun.magazine = 6, shotgun.reserveMags = 5, shotgun.reload = 90, shotgun.damage = 130;
+    shotgun.magazine = 6, shotgun.reserveMags = 5, shotgun.reload = 9, shotgun.perRound = true, shotgun.damage = 130;
     shotgun.pellets = 6, shotgun.spread = 24.0f, shotgun.range = 170.0f;
     shotgun.fireSound = "shotgun_fire", shotgun.fireCue = 30, shotgun.firePitch = 0.7f, shotgun.fireClip = 1.0f;
     shotgun.reloadSound = "shotgun_reload", shotgun.reloadPitch = 0.6f;
@@ -67,7 +68,7 @@ std::vector<WeaponDef> defaults()
     // reload) and the Hand was gone when used up, the light guns' auto best picked it last; the balance runs (Hand
     // buyer, 3 arenas x 8 seeds, 18 rounds) lost 90 / 97 / 135 lives (the Double Pistols' 47 / 63 / 82). Now 6 + 5 x 6
     // shots, a 1.3 s reload, 550 % in a 50 radius, kept empty (Ammo / Max Ammo fill it), the top auto rank: 25 / 39 / 36
-    hand.magazine = 6, hand.reserveMags = 5, hand.reload = 75, hand.damage = 550, hand.area = 50.0f, hand.projectile = true;
+    hand.magazine = 6, hand.reserveMags = 5, hand.reload = 56, hand.damage = 550, hand.area = 50.0f, hand.projectile = true;
     hand.keepEmpty = true;
     hand.model = kMagicianHand, hand.pickupModel = kMagicianHand, hand.scale = 0.8f;
     hand.fireSound = "hand_fire", hand.fireGameCue = 0xA01463;   // (magician_fireball's throw: the PC's cue 249)
@@ -158,6 +159,8 @@ std::string weaponsIniPath()
 {
     namespace fs = std::filesystem;
     std::error_code ec;
+    if (const std::string m = hotd::modFile("weapons/weapons.ini"); !m.empty())   // modkit: an On mod's weapons\weapons.ini
+        return m;
     for (const std::string& d : lang::dataDirs())
         if (fs::is_regular_file(fs::path(d) / "data" / "weapons.ini", ec))
             return (fs::path(d) / "data" / "weapons.ini").string();
@@ -223,6 +226,7 @@ bool loadWeapons(const std::string& path, std::string* log)
         else if (k == "magazine") w->magazine = std::clamp(i, 1, 99);
         else if (k == "reserve_magazines") w->reserveMags = std::max(-1, i);
         else if (k == "reload_frames") w->reload = std::clamp(i, 0, 600);
+        else if (k == "reload_per_round") w->perRound = u != 0;
         else if (k == "fire_period") w->period = std::clamp(i, 0, 120);
         else if (k == "burst") w->burst = std::clamp(i, 1, 10);
         else if (k == "damage") w->damage = std::clamp(i, 1, 2000);
@@ -356,8 +360,11 @@ int Weapons::reloadFrames(int p) const
 {
     const Seat& s = seat[p & 3];
     // Drops: the handgun reloads at once as the arcade's (an off-screen pull); the others take their time
+    // (hordefix, user 2026-12-17: reloads in Horde / Survival were too slow: the table's times are 25-45 % shorter, by weapon:
+    // handgun < double pistols < SMG < rifle < shotgun < the Hand; this module only runs in those two modes, the arcade / PC /
+    // TotD 0 reload is the game's own, untouched)
     const int f = mode == Drops && s.cur == kPistol ? 0 : def(s.cur).reload;
-    return s.quick ? f / 2 : f;
+    return s.quick ? f / 2 : f;   // (Quick Reload: half; the shotgun: also 2 shells a step, 3 with Big Mag)
 }
 
 bool Weapons::hasAmmo(int p, int w) const
@@ -577,6 +584,10 @@ void Weapons::gunInput(Runtime& rt, int p, bool& trigger, bool onScreen, bool he
             return;
         }
     // the reload in progress: the gun does nothing until it is done; then the magazine from the reserve
+    // (hordefix 2026-12-17: the shotgun loads shell by shell: each step adds 1 round (Quick Reload: 2, with Big Mag too: 3);
+    // a pull on the screen interrupts it and fires the shells loaded so far)
+    if (s.reload > 0 && def(s.cur).perRound && pl.rounds > 0 && trigger && onScreen && shots)
+        s.reload = 0;
     if (s.reload > 0) {
         trigger = false;
         s.timer = 0, s.burst = 0;
@@ -585,12 +596,15 @@ void Weapons::gunInput(Runtime& rt, int p, bool& trigger, bool onScreen, bool he
             if (def(s.cur).reserveMags < 0) {
                 pl.rounds = uint8_t(mag);
             } else {
-                const int take = std::max(0, std::min(mag - int(pl.rounds), s.reserve[s.cur]));
+                const int step = def(s.cur).perRound ? (s.quick ? (s.bigMag ? 3 : 2) : 1) : mag;
+                const int take = std::max(0, std::min({mag - int(pl.rounds), s.reserve[s.cur], step}));
                 s.reserve[s.cur] -= take;
                 pl.rounds = uint8_t(int(pl.rounds) + take);
             }
             pl.empty = pl.rounds == 0 ? 1 : 0;
             s.mag[s.cur] = pl.rounds;
+            if (def(s.cur).perRound && int(pl.rounds) < magazine(p, s.cur) && s.reserve[s.cur] > 0)
+                s.reload = reloadFrames(p);   // (the next shell)
         }
         setShot(rt, p, false);
         return;
@@ -814,6 +828,8 @@ bool Weapons::cue(Runtime& rt, uint32_t c)
     // the user's file in data/weapons, else (the SMG's old place) data/survival, else the stand-in
     auto dirOf = [&](const std::string& name) {
         std::error_code ec;
+        if (const std::string m = hotd::modFile("weapons/" + name + ".wav"); !m.empty())   // modkit: an On mod's weapons\<name>.wav
+            return fs::path(m).parent_path().string();
         const std::string wd = weaponsSoundDir();
         if (fs::is_regular_file(fs::path(wd) / (name + ".wav"), ec))
             return wd;
@@ -824,7 +840,7 @@ bool Weapons::cue(Runtime& rt, uint32_t c)
     if (c == kCueShotP1 || c == kCueShotP2) {
         // player_shoot's shot (players 1 / 3: 0xA01208; 2 / 4: 0xA01207): the seat that fired this frame
         for (int p = 0; p < 4; ++p) {
-            if (rt.shot_cue(p) != c)   // (charsel4: Rogan / G their own cue in any seat, look_seat)
+            if (rt.shot_cue(p) != c)
                 continue;
             const Seat& s = seat[p];
             if (s.shotFrame != rt.frameCount || s.cur == kPistol)
@@ -870,7 +886,8 @@ bool Weapons::worldRay(const Runtime& rt, const float o[3], const float d[3], fl
     constexpr float kNear = 2.0f;   // (nothing nearer: the eye's own surroundings)
     float best = maxT;
     bool hit = false;
-    const RagdollWalls* w = rt.ragdollWorld ? rt.ragdollWorld() : nullptr;
+    // hordedet: the game's own stage (game/stage_walls.h), not the view's: the same drawn or not, in any Models setting
+    const RagdollWalls* w = rt.stageWalls.get(rt);
     if (w && !w->active.empty()) {
         // a triangle (12 floats: its corners, its normal), both sides (Moeller-Trumbore)
         auto tri = [&](const float* p) {
@@ -893,7 +910,7 @@ bool Weapons::worldRay(const Runtime& rt, const float o[3], const float d[3], fl
                 best = tt, hit = true;
         };
         for (const int oi : w->active) {
-            if (oi < 0 || size_t(oi) >= w->objs.size() || (rt.onlineGame && size_t(oi) >= w->statics))
+            if (oi < 0 || size_t(oi) >= w->objs.size())
                 continue;
             const RagdollWalls::Obj& ob = w->objs[size_t(oi)];
             // its box first (slabs, a unit of slack)
@@ -918,8 +935,8 @@ bool Weapons::worldRay(const Runtime& rt, const float o[3], const float d[3], fl
                 tri(&ob.floors[k]);
         }
     } else {
-        // headless (no view): the ground the creatures walk on, the floor (their place's height) of the one nearest
-        // the ray
+        // no stage walls (no arcade files, a chapter past 4, a zone that draws nothing): the ground the creatures walk
+        // on, the floor (their place's height) of the one nearest the ray
         float bestD = 1e30f, floorY = 0.0f;
         for (const uint32_t obj : rt.shootable) {
             const port::a::Obj& ob = rt.mem.at<port::a::Obj>(obj);
@@ -944,6 +961,49 @@ bool Weapons::worldRay(const Runtime& rt, const float o[3], const float d[3], fl
     return hit;
 }
 
+DrawModel Weapons::iconModel(int weapon, float ax, float ay, float size, int copy)
+{
+    // (camera space: x right, y up, z ahead; arcade screen x = x 496 / z. Near the camera, in front of the scene's own
+    // geometry; the size follows from the depth)
+    constexpr float kZ = 6.0f;
+    const bool hand = weapon == kHand;
+    const float c = 0.70710678f, sn = 0.70710678f;   // (45 degrees: the barrel to the top right)
+    float x[3], y[3], z[3];
+    float mid[3];   // (the model's middle in its own axes: the origin is not the middle)
+    float len;      // (its length in model units)
+    if (hand) {
+        // the fingers along the model's +x, rolled 45 degrees about the view axis, the palm to the camera
+        x[0] = c, x[1] = sn, x[2] = 0.0f;
+        y[0] = -sn, y[1] = c, y[2] = 0.0f;
+        z[0] = 0.0f, z[1] = 0.0f, z[2] = 1.0f;
+        mid[0] = 2.52f, mid[1] = 0.30f, mid[2] = 0.12f;
+        len = 5.5f;
+    } else {
+        // the gun lies on its side as the shop's (muzzle = the model's -y, the slide up = +z) but the muzzle to the top
+        // right: model y to the bottom left, z to the top left, x toward the camera (a rotation, not a mirror)
+        x[0] = 0.0f, x[1] = 0.0f, x[2] = -1.0f;
+        y[0] = -c, y[1] = -sn, y[2] = 0.0f;
+        z[0] = -sn, z[1] = c, z[2] = 0.0f;
+        mid[0] = 0.0f, mid[1] = -0.9f, mid[2] = 0.44f;   // (measured: the shot at the screen centre)
+        len = 3.2f;
+    }
+    const float s = size * kZ / (496.0f * len);
+    float p[3] = {ax * kZ / 496.0f, ay * kZ / 496.0f, kZ};
+    if (copy) {
+        p[0] += 0.10f * size * kZ / 496.0f, p[1] -= 0.10f * size * kZ / 496.0f;
+    }
+    // (user 2026-12-23: "completely on its side", as flat as the shop's guns: the icon sits in a corner, so the eye would see
+    // it at an angle, the muzzle and the grip's edge with it. Its depth runs along the line of sight there: a pure side view)
+    const float sx = p[0] / kZ, sy = p[1] / kZ;
+    for (float* v : {x, y, z})
+        v[0] += v[2] * sx, v[1] += v[2] * sy;
+    for (int k = 0; k < 3; ++k)
+        p[k] -= (x[k] * mid[0] + y[k] * mid[1] + z[k] * mid[2]) * s;
+    DrawModel d = placed(hand ? kMagicianHand : kGunOnly, x, y, z, p, s);
+    d.ownLight = true;   // (a pack's gun: the scene's light left players 3 / 4's darker than 1 / 2's: user 2026-12-31)
+    return d;
+}
+
 void Weapons::overlay(const Runtime& rt, std::vector<DrawModel>& out) const
 {
     if (!live || rt.mem.at<int16_t>(G::game_mode) != 4)
@@ -953,7 +1013,8 @@ void Weapons::overlay(const Runtime& rt, std::vector<DrawModel>& out) const
     // their own phase, + the item's index)
     const float t = float(rt.frameCount);
     const float angle = t * 0.03f, bob = std::sin(t * 0.05f);
-    // Survival's shop items over their signs: 40 units ahead, turning
+    // Survival's shop items over their signs: 40 units ahead, turning and bobbing as in v1.4.1 (user 2026-12-27:
+    // "spin like they used to"). The turn starts on its side, the cross and the coin face to the screen (angle 0)
     for (const ShopItem& it : shopItems) {
         const float z = 40.0f;
         const float pos[3] = {it.x * z / 496.0f, (it.y + 3.0f * bob) * z / 496.0f, z};

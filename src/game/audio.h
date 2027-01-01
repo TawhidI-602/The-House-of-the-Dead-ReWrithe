@@ -11,6 +11,8 @@
 // the music cues are logged and skipped.
 #pragma once
 
+#include "game/song_pick.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -38,6 +40,7 @@ public:
     // pcRoot: the PC game's folder (THOTD.EXE, SOUND\, Music\); device false: no audio device (headless runs: the cues
     // are still decoded and counted)
     bool init(const std::string& pcRoot, bool device, std::string& err);
+    bool pcOptional = false;   // init: PC files that cannot be read leave the PC side empty instead of failing (the board plays)
     const std::string& pcRoot() const { return root_; }
     void shutdown();
     // --audio-wav: the mixed output goes to a WAV file (44.1 kHz stereo 16-bit), one game frame (1 / the tick rate) per
@@ -62,28 +65,51 @@ public:
     // 0xA01404 = PC cue 161, GAMESNDS.RBH sample 36: what the Spanish release made silent), the board's and the PC's
     void setReloadVoice(bool on) { reloadVoice_ = on; }
     void cue(uint32_t arcadeCode);   // the arcade's sound_cue (0x154D0) argument
+    // Options > Audio: Music Source and Sound Effects Source (true: the 1998 PC port's). With the arcade board on, each
+    // code goes to its source's side only (docs/runtime.md "Sound"); what the PC files do not have plays from the board
+    void setSources(bool musicPc, bool sfxPc) { musicPc_ = musicPc; sfxPc_ = sfxPc; }
+    bool boardNeeded();                  // after init: the arcade board has a part to play with those sources
+    bool sfxOnBoard() const { return boardOn_ && !(sfxPc_ && sfxPcReady()); }
+    void boardCue(uint32_t arcadeCode);  // the arcade board's own code whatever the sources (the Jukebox, a menu song)
     void pcCue(int cue);             // the PC's sound_cue (0x412000) argument
-    void setVolume(float sfx, float music) { sfxVolume_ = sfx; musicVolume_ = music; }
+    void setVolume(float sfx, float music) { sfxVolume_ = sfx; musicVolume_ = music; musicMuteChanged(); boardMusicGain(); }
     // launcher / --no-music: the music is not mixed while off (the track keeps its place); effects play on
-    void setMusicOn(bool on) { musicOn_ = on; }
+    void setMusicOn(bool on) { musicOn_ = on; musicMuteChanged(); }
     bool musicOn() const { return musicOn_; }
+    // GitHub #120: music off or its volume 0 = silent on both sounds. The PC track is not mixed; the arcade board has no
+    // separate music level (its music is in its one mix), so its music codes are left out while muted and a song
+    // already playing is ended (arcade code 0xA00002, music off)
+    bool musicMuted() const { return !musicOn_ || musicVolume_ <= 0.0f; }
     // leaving play / the attract: the music and sounds end, the arcade board's too (user 2026-10-18: the attract's board
     // music went on under the menu music)
-    void silence() { stopMusic(); stopAll(); musicHeld_ = false; resetBoard(); }
+    void silence() { stopMusic(); stopAll(); musicHeld_ = false; gameHold_ = focusHold_ = false; lastPcTrack_ = -1; resetBoard(); }
     void resetBoard();
+    void leaveOutSounds(const std::string& dir) { std::lock_guard<std::recursive_mutex> g(lock_); leaveOut_ = dir; }
     // the in-game pause (game/pause.h): true holds every sound that plays and the music where they are, false lets them
     // go on from there (never cued again); sounds started while held play
     void pause(bool hold);   // leaving the game (Esc to the launcher): music and sounds end
+    // the window inactive (Alt+Tab, main.cpp): a second, separate hold. Sounds stay held while either the game's pause or
+    // this one holds them: the focus coming back never resumes a game that is still paused (user 2026-12-17: Alt+Tab in
+    // the pause menu's Settings restarted the music)
+    void focusHold(bool hold);
+    bool held() const { return gameHold_ || focusHold_; }
     // a cut-scene's hold-to-skip (ours, main.cpp): while on, the effects started are silent for their whole length
     // (the scene's lines and sounds, run through in a moment, are not heard); loops play as usual
     void quietEffects(bool on) { std::lock_guard<std::recursive_mutex> g(lock_); quietEffects_ = on; }
 
+    // the player's own music for the chapters and the credits (game/song_pick.h): gameCue is the game's own sound
+    // (never the menus' or the Jukebox's); songPick says what it plays instead (nothing: the code as it is)
+    std::function<SongTarget(uint32_t arcadeCode, int chapter)> songPick;
+    void gameCue(uint32_t arcadeCode);
+    bool playPick(const SongTarget& pick);    // false: it cannot play (the game's own then does)
+    bool songFailed(const std::string& file) const { return badSongs_.count(file) != 0; }   // (the menu: missing)
     std::function<void(const std::string&)> log;
     std::string packageRoot;                 // the portable package's folder (its data\music: the CD tracks), or empty
     int musicNumbering = 0;                  // the music files' numbers: 0 auto, 1 the PC CD's, 2 the Saturn disc's
     std::map<int, uint64_t> cueCount;        // PC cues played (diagnostics)
     std::map<uint32_t, uint64_t> codeCount;  // arcade sound codes received (diagnostics)
     uint64_t frameNo = 0;                    // set by the frame loop (the cue trace's frame numbers)
+    int chapter = 0;                         // the chapter being played, 1-4 (0: the title, menus ...): a mod's ch<C>_track<NN> (h2play)
     bool traceCues = false;                  // HOTD_TRACE_SOUND: every cue with its frame
     std::string describe(int cue) const;     // "type name / value" of a PC cue (the report)
     void reportCues(float peak);             // (testing, HOTD_TOTD_SOUNDLIST: the cues by loudness at that peak)
@@ -101,6 +127,9 @@ public:
     std::set<uint32_t> unmapped;             // arcade codes without a PC cue (logged once)
     std::set<int> silent;                    // PC sample / file cues that had nothing to mix (missing data)
     bool musicAvailable() const;
+    // modkit (docs/modding.md, assets/mod_audio.h): hotd --export-all writes every cue's sample as sounds\cue<N>_<label>.wav
+    // (the names a mod uses) and lists the CD tracks it finds; returns the sounds written, `index` gets one row each
+    int exportSounds(const std::string& folder, std::vector<std::string>& index, std::vector<std::string>& songs);
 
     // the Jukebox (game/jukebox.h): the PC's music files and cues played directly, and what plays now
     bool playMusicTrack(int track, bool loop);   // Music\TrackNN (false: no file / cannot be opened)
@@ -116,6 +145,10 @@ public:
     double cueLength(int cue);        // a sample / file cue's length in seconds (0: none)
     bool cueSounding(int cue);        // a voice still plays that cue's sample
     bool cueLoops(int cue) const;     // that sample loops (a loop start, or the "has a stop cue" flag)
+    // recap (scripted scenes, game/scene_player.h): a mod's own file (WAV / OGG / MP3) as the music (the Music volume,
+    // replacing what plays) or as a sound (WAV / OGG, the effects' volume x volume). false: it cannot be read
+    bool playMusicFile(const std::string& path, bool loop);
+    bool playSoundFile(const std::string& path, float volume);
     double trackLength(int track);    // a music file's length in seconds (0: none; read once)
     // the arcade board's output level (the peak of the last mixed block, before the gain) and its own volume (-1: the
     // effects volume, as in the game; the Jukebox's music uses the music volume)
@@ -128,6 +161,9 @@ public:
         mix(out.data(), frames);
     }
 
+    // the Jukebox (user 2026-12-28): the game's own songs and sounds, no mod's in their place, for what starts while it is on
+    void playOriginals(bool on) { bypassMod_ = on; }
+    static constexpr int kCutCryCount = 2;   // (audio.cpp kCutCries)
     // the arcade sound board (src/audio/sound_board.h; built with HOTD_ARCADE_SOUND): the game's sound codes go to it
     // instead of the PC cues, its output is mixed in. program / samples: the ROM files as they are (epr-19720.31;
     // mpr-19721.32 + mpr-19722.34). False (err): not built in or no ROMs; the PC sound stays.
@@ -151,7 +187,8 @@ public:
 private:
     struct Cue { int type = 0; std::string name; int32_t value = -1; };
     struct Voice {
-        const uint8_t* data = nullptr;   // 8-bit unsigned
+        const uint8_t* data = nullptr;   // 8-bit unsigned (a mod's sound: its 16-bit samples' address, only as the voice's identity)
+        const int16_t* wide = nullptr;   // modkit: a mod's sound (16-bit mono, assets/mod_audio.h); data is then not read
         uint32_t length = 0, loopStart = 0;
         bool loop = false;
         double pos = 0, step = 0;
@@ -175,11 +212,42 @@ private:
     const std::vector<uint8_t>* loadOneShot(const std::string& name);
     bool play(int sample, const uint8_t* data, uint32_t size);   // data null: the bank; false: nothing to mix
     void stopSample(int sample);
+    // modkit: a mod's replacement for a cue (sounds\cue<N> / code_<hex>): true = it plays (the game's own is left out)
+    bool playModSound(int cue, uint32_t arcadeCode);
+    // the arcade board on and a source the PC's: the PC's part of a code; true: the board does not get it
+    bool pcPart(uint32_t arcadeCode, int cue);
+    bool sfxPcReady() const { return !cues_.empty() && !bank_.empty(); }
+    bool pcHasSong(int cue);             // the PC files (or a mod) have that cue's CD track
+    void boardSend(uint32_t arcadeCode);
+    bool musicPc_ = false, sfxPc_ = false;
+    bool boardOnly_ = false;             // boardCue
+    bool noPcCues_ = false;              // init (pcOptional): the PC files could not be read
+    bool songOnBoard_ = false;           // the last song went to the board (a PC song ends it, and it ends a PC song)
+    std::string leaveOut_;   // zombielook: mod files under this folder are passed over (the game's own sound plays)
+    struct ModWav { std::vector<int16_t> pcm; uint32_t rate = 0; };
+    std::map<std::string, ModWav> modWavs_;   // a mod's decoded sounds by file (kept: voices point into them)
+    const ModWav* loadModWav(const std::string& path);
+    bool bypassMod_ = false;                  // a .remap plays the game's own cue (no mod sound for it)
+    bool modMusicOn_ = false;                 // a mod's song is the one playing (a board song code then ends it)
+    bool pickOn_ = false;                     // the player's own file is the music (the game's next music code ends it)
+    bool pickedSong_ = false;                 // a game song was picked: no mod replaces it (cue, playTrack)
+    bool lastPcPicked_ = false;               // (the music turned back on: the same)
+    std::set<std::string> badSongs_;          // picked files that could not be read (logged once)
     void stopAll();
     struct TrackFile { std::string path, where; int rank = 0; };
     void indexTracks();   // the music files of every music place (audio.cpp "musicdirs")
     void playTrack(int track, bool loop);
+    void openMusic(const TrackFile& tf, bool loop);   // (playTrack's file part; recap: playMusicFile)
+    void playCutCry(int k);            // a hurt cry cut from a longer sound (audio.cpp kCutCries)
+    bool makeCutCry(int k, const std::vector<int16_t>& all, int rate);   // its part, faded out, as loud as the other cries
+    std::vector<uint8_t> cutCryRom_[kCutCryCount];    // the arcade's bytes of it (startBoard); empty: the PC's file
+    std::shared_ptr<ModWav> cutCry_[kCutCryCount];
+    void startModVoice(const ModWav* w, int slot, bool loop, float volume);   // (playModSound's voice part; recap: playSoundFile)
     void stopMusic();
+    // the arcade's "music out" (0xA00301: the door to Dr. Curien, Chapter 4; the board's song is gone within half a second).
+    // THOTD.EXE ignores it (0x411F9C command 6): its own song goes on, but a mod's or the player's song ends as the board's
+    void fadeMusic();
+    float musicFade_ = 1;   // the song's level while it goes out (1: it is not)
     void mix(float* out, int frames);
     static void callback(void* self, SDL_AudioStream* stream, int additional, int total);
     void note(const std::string& s) { if (log) log(s); }
@@ -212,8 +280,21 @@ private:
     std::atomic<uint64_t> lateTotal_{0};
     float sfxVolume_ = 0.8f, musicVolume_ = 0.6f;
     bool quietEffects_ = false;
-    bool musicOn_ = true;
+    bool musicOn_ = true, wasMuted_ = false;
+    void musicMuteChanged();
+    void boardMusicGain();   // #120: Music Volume 1-99 % on the arcade board's song voices (100 % = untouched)
     bool musicHeld_ = false;   // Audio::pause
+    // #120 (user 2026-12-17: Music Off, then On again: no music): the song the game last asked for, kept while the music
+    // is muted so turning it back on starts it (the arcade board's code / the PC's track), 0 / -1: none or ended
+    uint32_t lastBoardSong_ = 0;
+    int lastPcTrack_ = -1;
+    bool lastPcLoop_ = true;
+public:
+    uint32_t requestedBoardSong() const { return lastBoardSong_; }   // (tests, proof)
+    int requestedPcTrack() const { return lastPcTrack_; }
+private:
+    bool gameHold_ = false, focusHold_ = false;   // the two holds behind pause() / focusHold()
+    void applyHold();
     std::vector<float> mixBuf_;
     std::FILE* wav_ = nullptr;
     uint64_t wavFrames_ = 0;

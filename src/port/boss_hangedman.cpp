@@ -171,7 +171,14 @@ template <class P> void Game<P>::hangedman_hit(uint32_t obj)
     of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) & ~0x100u;
     if (mem.at<uint16_t>(G::players_in_game) == 2)
         mem.at<int16_t>(G::hit_damage) = int16_t(int32_t(float(mem.at<int16_t>(G::hit_damage)) * 0.8f));
-    of<uint16_t>(obj, 0x70) = uint16_t(of<uint16_t>(obj, 0x70) - mem.at<uint16_t>(G::hit_damage));
+    // GitHub #101 (ours, weapons: the Magician's Hand's big shots): Chapter 4's event 1 waits for flag 193 (he is back
+    // after the bats: below the block's share 6 he calls the swarm off, flees, returns). The arcade's guns never take his
+    // hit points to 0 before that; a killing shot before it skipped the whole sequence and the event waited forever
+    // (the softlock), so with the weapons on he keeps 1 hit point until the flag is set (the sequence then runs from his low hit points)
+    int32_t hp = int32_t(of<int16_t>(obj, 0x70)) - int32_t(mem.at<int16_t>(G::hit_damage));
+    if ((weaponHooks || shot_scaled(100) > 100) && hp <= 0 && mem.at<uint8_t>(G::chapter) == 3 && mem.at<uint8_t>(G::event_flags + 193) == 0)
+        hp = 1;
+    of<uint16_t>(obj, 0x70) = uint16_t(hp);
     if ((of<uint8_t>(obj, 0x324) & 0x10) == 0) {
         of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) | 0x10000000u;
         const uint8_t target = of<uint8_t>(obj, 0x2E8);
@@ -991,7 +998,7 @@ template <class P> void Game<P>::hangedman_wait_reappear(uint32_t obj)
         } else {
             b = mem.at<uint8_t>(G::solo_player_is_p2) != 0;
         }
-        sound_cue(voice_cue(b ? 1 : 0, b ? 0xA0145A : 0xA01457));   // (fix141 #88: the seat's Rogan / G voice)
+        sound_cue(fall_cue(b ? 1 : 0, b ? 0xA0145A : 0xA01457));   // (fix141 #88: the seat's Rogan / G voice)
         next();
     }
         [[fallthrough]];

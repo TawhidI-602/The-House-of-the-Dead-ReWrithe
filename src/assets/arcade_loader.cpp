@@ -64,7 +64,110 @@ V3 rdv(const std::vector<uint8_t>& b, size_t word)
     return {rdf(b, word * 4), rdf(b, word * 4 + 4), rdf(b, word * 4 + 8)};
 }
 
+// world_draw_task (0x4B300) turns three placements after their translation (copro 0x12): Chapter 1 indices 0x37 / 0x47
+// by copro 0x15 (rotate Y) 0x4000, Chapter 2 index 0x1B by copro 0x16 (rotate Z) 0x4000. 90 degrees as Tgp::rot turns
+// the matrix rows: 0x15 (x, y, z) -> (x c - z s, y, x s + z c), 0x16 -> (x c + y s, y c - x s, z). Without it Chapter
+// 1's room5a_CT model list (the corridor's windows before the Chariot room, 0xCE8 / 0xD18..) stood across the corridor
+// instead of on its right wall (user play-test 2026-10-16). False: the placement keeps the identity
+bool placementTurn(int stage, int index, float rot[9])
+{
+    if ((stage == 0 && (index == 0x37 || index == 0x47)) || (stage == 1 && index == 0x1B)) {
+        const float r0[9] = {0, 0, -1, 0, 1, 0, 1, 0, 0}, r1[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
+        std::copy_n(stage == 0 ? r0 : r1, 9, rot);
+        return true;
+    }
+    return false;
+}
+
+// no texset file (the packaged viewer): the sky models per texture area as the texset file has them (measured in MAME:
+// the sky drawn around the camera in each outdoor area), by area instead of set index
+struct DefaultSky { int stage, area; uint32_t id; float y; };
+constexpr DefaultSky kDefaultSkies[] = {
+    {0, 1, 0x608, -9}, {0, 1, 0xA29, -9}, {1, 5, 0x608, -9}, {1, 5, 0x1238, -9}, {1, 6, 0x608, -200},
+    {1, 6, 0x137C, -200}, {1, 7, 0x608, -9}, {1, 7, 0x14B9, -9}, {3, 12, 0x608, -9}, {3, 12, 0x1D20, -9},
+};
+
 } // namespace
+
+// hordedet (2026-12-20): see arcade_loader.h. The polygon walk is buildMeshes' (positions only): a model's two start
+// points, then 10 words a polygon (attributes, normal, two points), link type 0 hidden (it only moves the shared edge)
+bool arcadeWorldGeometry(const std::string& regionsDir, int stage, std::vector<ArcadeWorldPiece>& out, std::string& err)
+{
+    out.clear();
+    if (stage < 0 || stage >= 4) {
+        err = "arcade: no placement table for stage " + std::to_string(stage);
+        return false;
+    }
+    std::vector<uint8_t> maincpu;
+    if (!readFile(regionsDir + "/maincpu.bin", maincpu, err))
+        return false;
+    std::ifstream data(regionsDir + "/main_data.bin", std::ios::binary), poly(regionsDir + "/polygons.bin", std::ios::binary);
+    if (!data || !poly) {
+        err = "arcade: main_data.bin / polygons.bin missing in " + regionsDir;
+        return false;
+    }
+    poly.seekg(0, std::ios::end);
+    const size_t polyWords = size_t(poly.tellg()) / 4;
+    std::vector<uint8_t> rec(16), words;
+    int index = 0;
+    for (size_t p = kPlacementTables[stage]; p + 24 <= maincpu.size() && rd32(maincpu, p) != 0xFFFFFFFF; p += 24, ++index) {
+        const uint32_t id = rd32(maincpu, p);
+        bool sky = false;
+        for (const DefaultSky& s : kDefaultSkies)
+            sky |= s.id == id;
+        if (sky)
+            continue;   // (a sky model in the table: drawn around the camera, no wall)
+        data.clear();
+        data.seekg(std::streamoff(kModelTable) + std::streamoff(id) * 16);
+        if (!data.read(reinterpret_cast<char*>(rec.data()), 16))
+            continue;
+        const uint32_t obj = rd32(rec, 8), links = rd32(rec, 12);
+        const size_t addr = obj & 0x7FFFFF;
+        if (!(obj & 0x800000) || addr + 7 > polyWords)
+            continue;
+        const size_t n = std::min(polyWords - addr, size_t(6) + (size_t(links) + 2) * 10);
+        words.assign(n * 4, 0);
+        poly.clear();
+        poly.seekg(std::streamoff(addr) * 4);
+        poly.read(reinterpret_cast<char*>(words.data()), std::streamsize(words.size()));
+        ArcadeWorldPiece pc;
+        pc.romIndex = index;
+        pc.id = id;
+        float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        placementTurn(stage, index, rot);
+        const float pos[3] = {rdf(maincpu, p + 4), rdf(maincpu, p + 8), rdf(maincpu, p + 12)};
+        auto put = [&](const V3& s) {
+            const float v[3] = {s.x, s.y, s.z};
+            for (int i = 0; i < 3; ++i)
+                pc.tris.push_back(rot[i * 3] * v[0] + rot[i * 3 + 1] * v[1] + rot[i * 3 + 2] * v[2] + pos[i]);
+        };
+        V3 p0 = rdv(words, 0), p1 = rdv(words, 3);
+        size_t q = 6;
+        for (uint32_t k = 0; k <= links + 1 && q + 10 <= n; ++k, q += 10) {
+            const uint32_t attr = rd32(words, q * 4);
+            if ((attr & 3) == 0)
+                break;
+            V3 pa = rdv(words, q + 4), pb = rdv(words, q + 7);
+            const bool quad = attr & 1;
+            const int link = (attr >> 8) & 3;
+            if (link != 0) {
+                const V3 pv[4] = {p1, p0, pa, pb};
+                const int tri[2][3] = {{0, 1, 2}, {0, 2, 3}};
+                for (int t = 0; t < (quad ? 2 : 1); ++t)
+                    for (int c = 0; c < 3; ++c)
+                        put(pv[tri[t][c]]);
+            }
+            if (!quad)
+                pb = pa;
+            if (link == 0 || link == 2) { p0 = pa; p1 = pb; }
+            else if (link == 1) p1 = pa;
+            else p0 = pb;
+        }
+        if (!pc.tris.empty())
+            out.push_back(std::move(pc));
+    }
+    return true;
+}
 
 ArcadeSource::ArcadeSource(ArcadeConfig cfg) : cfg_(std::move(cfg))
 {
@@ -488,16 +591,10 @@ std::unique_ptr<StageData> ArcadeSource::loadStage(int stage, std::string& err)
         palettes_[stage].push_back(std::move(pal));
     }
     if (cfg_.texsetFile.empty() && cfg_.defaultSkies) {
-        // no texset file (the packaged viewer): the sky models per texture area as the texset file has them
-        // (measured in MAME: the sky drawn around the camera in each outdoor area), by area instead of set index.
-        // Without them the viewer drew no sky at all (viewer fix, 2026-10-20); the game draws its own (sky_task).
-        struct DefaultSky { int stage, area; uint32_t id; float y; };
-        static const DefaultSky kSkies[] = {
-            {0, 1, 0x608, -9}, {0, 1, 0xA29, -9}, {1, 5, 0x608, -9}, {1, 5, 0x1238, -9}, {1, 6, 0x608, -200},
-            {1, 6, 0x137C, -200}, {1, 7, 0x608, -9}, {1, 7, 0x14B9, -9}, {3, 12, 0x608, -9}, {3, 12, 0x1D20, -9},
-        };
+        // no texset file (the packaged viewer): the sky models per texture area (kDefaultSkies). Without them the
+        // viewer drew no sky at all (viewer fix, 2026-10-20); the game draws its own (sky_task).
         skies_[stage].clear();
-        for (const DefaultSky& d : kSkies)
+        for (const DefaultSky& d : kDefaultSkies)
             for (size_t i = 0; i < out->textureSets.size(); ++i)
                 if (d.stage == stage && out->textureSets[i].romArea == d.area) {
                     StageData::Sky sky{};
@@ -524,15 +621,7 @@ std::unique_ptr<StageData> ArcadeSource::loadStage(int stage, std::string& err)
         pl.pos[0] = rdf(maincpu_, p + 4);
         pl.pos[1] = rdf(maincpu_, p + 8);
         pl.pos[2] = rdf(maincpu_, p + 12);
-        // world_draw_task (0x4B300) turns three placements after their translation (copro 0x12): Chapter 1 indices
-        // 0x37 / 0x47 by copro 0x15 (rotate Y) 0x4000, Chapter 2 index 0x1B by copro 0x16 (rotate Z) 0x4000. 90 degrees
-        // as Tgp::rot turns the matrix rows: 0x15 (x, y, z) -> (x c - z s, y, x s + z c), 0x16 -> (x c + y s, y c - x s, z).
-        // Without it Chapter 1's room5a_CT model list (the corridor's windows before the Chariot room, 0xCE8 / 0xD18..)
-        // stood across the corridor instead of on its right wall (user play-test 2026-10-16).
-        if ((stage == 0 && (index == 0x37 || index == 0x47)) || (stage == 1 && index == 0x1B)) {
-            const float r0[9] = {0, 0, -1, 0, 1, 0, 1, 0, 0}, r1[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
-            std::copy_n(stage == 0 ? r0 : r1, 9, pl.rot);
-        }
+        placementTurn(stage, index, pl.rot);   // (world_draw_task's three turned placements)
         bool alternate = false;
         if (!cfg_.keepAlternates && out->zoneLists.empty())
             for (uint32_t a : kAlternateStates) alternate |= pl.id == a;
@@ -618,6 +707,37 @@ std::unique_ptr<StageData> ArcadeSource::loadStage(int stage, std::string& err)
                 m.vertices = std::move(kept);
                 m.sortKeys = std::move(gunKeys);
             }
+            // the grip's top piece is wood on the gun's one side and bare metal on the other, under the hand: the wood began on a level
+            // line across the tilted icon (user 2027-01-01). The metal one takes its twin's picture and color (the same y and z)
+            const auto isGrip = [](const Vertex& v) { return v.color[0] == 22 && v.color[1] == 8 && v.color[2] == 0; };
+            for (Mesh& m : gun.meshes)
+                for (size_t t = 0; t + 2 < m.vertices.size(); t += 3) {
+                    if (!isGrip(m.vertices[t])) continue;
+                    for (size_t o = 0; o + 2 < m.vertices.size(); o += 3) {
+                        if (isGrip(m.vertices[o])) continue;
+                        size_t twin[3];
+                        int found = 0;
+                        for (size_t k = 0; k < 3; ++k)
+                            for (size_t q = 0; q < 3; ++q) {
+                                const Vertex &v = m.vertices[o + k], &w = m.vertices[t + q];
+                                if (std::fabs(v.pos[1] - w.pos[1]) < 0.01f && std::fabs(v.pos[2] - w.pos[2]) < 0.01f) {
+                                    twin[k] = t + q, ++found;
+                                    break;
+                                }
+                            }
+                        // (both flat sides: every corner at one x)
+                        const auto side = [&m](size_t a) {
+                            return std::fabs(m.vertices[a].pos[0] - m.vertices[a + 1].pos[0]) < 0.01f && std::fabs(m.vertices[a].pos[0] - m.vertices[a + 2].pos[0]) < 0.01f;
+                        };
+                        if (found != 3 || !side(o) || !side(t)) continue;
+                        for (size_t k = 0; k < 3; ++k) {
+                            Vertex& v = m.vertices[o + k];
+                            const Vertex& w = m.vertices[twin[k]];
+                            std::copy_n(w.uv, 2, v.uv), std::copy_n(w.rect, 4, v.rect), std::copy_n(w.color, 4, v.color);
+                            v.flags = w.flags, v.palette = w.palette, v.lodCoef = w.lodCoef;
+                        }
+                    }
+                }
             gun.computeBounds();
             if (gun.triangleCount() > 0)
                 out->models[kGunOnlyKey] = std::move(gun);
@@ -719,10 +839,12 @@ void ArcadeSource::buildMeshes(int stage, const std::vector<uint8_t>& poly, size
         // one mesh for every texture set (perf, 2026-10-16; was one copy per set, ~1 GB in Chapter 1): the renderer takes
         // the base colours from the drawn set's palette (TextureSet::basePalette by Vertex::palette); Vertex::color holds
         // the preferred set's (debugging lists)
-        if (palettes_[stage].empty()) return;
+        // (a skin rebuilt for a stage another reader loaded: no palette here, the lists' colours black; it was not drawn at all:
+        // the pack page's HOTD1 researcher without a belly, user 2026-12-28)
+        static const std::vector<uint16_t> kNoPalette(0x2000, 0);
         {
-        const int set = std::clamp(model.preferredVariant, 0, int(palettes_[stage].size()) - 1);
-        const std::vector<uint16_t>& palette = palettes_[stage][size_t(set)];
+        const int set = std::clamp(model.preferredVariant, 0, std::max(0, int(palettes_[stage].size()) - 1));
+        const std::vector<uint16_t>& palette = palettes_[stage].empty() ? kNoPalette : palettes_[stage][size_t(set)];
         Mesh mesh;
         mesh.textureSet = -1;
         mesh.variant = -1;

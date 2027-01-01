@@ -4,6 +4,10 @@
 //
 // UNVERIFIED (teaser): not compared with a PC harness capture of screen 16 yet.
 #include "game/frontend.h"
+#include "game/zombieplay.h"
+#include "game/charmaker.h"
+#include "game/charkind.h"
+#include "game/charsel_tabs.h"
 
 #include "port/game.h"
 #include "util/utf8.h"
@@ -20,6 +24,13 @@ using Chars = port::Game<port::A>;
 // half the rows' room (centred above the name), the 4-seat panel's contents centred in its frame (PC Mode: as it is)
 constexpr int kCsPicDy = 60, kCsPanel4Dy = 0x2E;
 int rating(float v, float lo, float hi) { return !(lo < v) ? 0x58 : (v <= lo || hi < v) ? 0x5A : 0x59; }
+// v150fix (B4): the tombstone's portrait / name: the grid picker's help line (languages/*.txt)
+constexpr const char* kPickHelp = "Choose from every character";
+// fe2: the seats' "Select Character" button (Classic: its row in the stone's alcove under the portrait, panel units)
+constexpr const char* kSelectText = "Select Character";
+constexpr const char* kSelectShort = "Select";   // (the 4-seat quarters' header)
+constexpr const char* kSelectHelp = "Open the character picker for this player (tabs, a grid and a preview)";
+constexpr int kSelectY = 0x9A;
 
 // namefit: a name still too wide in the PC's small font (`shown`: nm as drawn, its translation): a short one
 // ("Researcher (woman, 2)" -> "Researcher W2", "Dr. Curien (Dead)" -> "Curien (Dead)"), else the words before " ("
@@ -70,12 +81,25 @@ void Frontend::pcNameText(Widget* name, int ch, int room)
 // pmextra (docs/pcmode.md "Extra Characters"; ours): an extra character's lines under its portrait (the PC's portrait of
 // the character whose rules it plays by): the group, whose rules, and when the PC files have no model of it, the body
 // the PC models draw instead. Empty for the PC's own 0..6
-std::vector<std::string> Frontend::pcExtraNotes(int ch)
+std::vector<std::string> Frontend::pcExtraNotes(int ch, int seat)
 {
+    if (Chars::pm_custom(ch)) {   // charmaker: a Character Maker character (rigchars: a rig mod's)
+        const auto& l = charmaker::library().list;
+        const size_t i = size_t(ch - Chars::kPmCustomFirst);
+        // h2front (user 2026-12-22: "the hotd2 character select get rid of the yellow text"): a HOTD2 character has no group
+        // line ("": the pages draw nothing there and leave no gap)
+        if (i < l.size() && l[i].rigChar >= 0 && charsel::tabOf(ch) == charsel::kTabHotd2)
+            return {std::string(), std::string("Plays as ") + Chars::pm_table(charmaker::entryBase(l[i], seat)).name};
+        if (i < l.size() && l[i].rigChar >= 0)
+            return {"Mod Character", std::string("Plays as ") + Chars::pm_table(charmaker::entryBase(l[i], seat)).name};   // (the seat's base)
+    }
+    if (Chars::pm_custom(ch))
+        return {"Custom Character", std::string("Plays as ") + Chars::pm_table(Chars::pm_rules_char(ch)).name};
     const auto* x = Chars::pm_extra(ch);
     if (!x)
         return {};
-    std::vector<std::string> v = {"Extra Characters", std::string("Plays as ") + Chars::pm_table(x->base).name};
+    std::vector<std::string> v = {port::zp::entryOf(ch) ? port::zp::entryOf(ch)->group : "Extra Characters",
+                                  std::string("Plays as ") + Chars::pm_table(x->base).name};
     if (!x->pcModel)
         v.push_back(std::string("PC models: ") + Chars::pm_table(x->base).name + "'s body");
     return v;
@@ -83,24 +107,37 @@ std::vector<std::string> Frontend::pcExtraNotes(int ch)
 
 void Frontend::setPcPortrait(int ch, bool small, int w, int h, std::vector<uint8_t> rgba)
 {
-    if (!Chars::pm_extra(ch))
+    if (!Chars::pm_extra(ch) && !Chars::pm_custom(ch))
         return;
     int ox = 0, oy = 0;   // (where the PC's picture of its base starts: the same place)
     const auto& base = Chars::pm_table(ch);
     spr_.origin(small ? base.sprite2 : base.portrait, ox, oy);
-    const int id = (small ? kPmPortraitSmall : kPmPortraitBig) + ch;
+    const int id = portraitImageId(ch, small);
     spr_.addImage(id, w, h, std::move(rgba), ox, oy);
     glyphCache_.erase(id);   // (pmpick: the other model set's picture replaced: the Remake pages' copy too)
 }
 
 // pmpick (user 2026-10-30: an extra showed the portrait of the PC character it plays as): an extra's own picture, or
 // none while it is still being made (pcPortraitsChanged then builds the page again)
-int Frontend::pcPortraitId(int ch, bool small) const
+int Frontend::pcPortraitId(int ch, bool small, int seat) const
 {
     const auto& c = Chars::pm_table(ch);
+    if (Chars::pm_custom(ch)) {   // rigchars: a mod character: its own picture once made, else its base's for this seat (G's for seat 2)
+        const auto& l = charmaker::library().list;
+        const size_t i = size_t(ch - Chars::kPmCustomFirst);
+        if (i < l.size() && l[i].rigChar >= 0) {
+            const int id = portraitImageId(ch, small);
+            const auto& b = Chars::pm_table(charmaker::entryBase(l[i], seat));
+            return spr_.width(id) > 0 ? id : small ? b.sprite2 : b.portrait;
+        }
+    }
     if (Chars::pm_extra(ch)) {
         const int id = (small ? kPmPortraitSmall : kPmPortraitBig) + ch;
         return spr_.width(id) > 0 ? id : 0;
+    }
+    if (Chars::pm_custom(ch)) {   // charmaker: its own picture once made, else its base's
+        const int id = portraitImageId(ch, small);
+        return spr_.width(id) > 0 ? id : small ? c.sprite2 : c.portrait;
     }
     return small ? c.sprite2 : c.portrait;
 }
@@ -115,20 +152,46 @@ void Frontend::pcPortraitsChanged()
 
 // (0x427E70 hitImage: frontend.cpp)
 
+// a PC Mode card's stat: a long translated label ("Hit Size:") is made smaller, never under its value
+void Frontend::pcFitStat(Widget* l, int labelId, const std::string& value, int width)
+{
+    const std::string ls = label(labelId);
+    int lw = 0, vw = 0, h = 0;
+    measureRaw(langOn() ? lang::tr(ls) : ls, 0x20002, lw, h);
+    measureRaw(langOn() ? lang::tr(value) : value, 0x20004, vw, h);
+    if (lw + vw + 8 > width)
+        l->fitW = width - 8 - vw, l->fitFont = true;
+}
+
 // 0x420080 (panel, player): with a character (not 0): the portrait (+0x18), Hit Points "%d" (+0x20), Chamber "%d"
 // (+0x24), Bullet Damage / Reload Time / Hit Size rated Low / Medium / High; then the name (or No Player) between the
 // arrows 0xD8 (hover 0xDA) and 0xD9 (hover 0xDB)
 void Frontend::pcModePanel(Widget* panel, int p)
 {
     const int ch = pcChars[p];
+    if (!charSel) {   // fe2 (user 2026-12-22: "adding a button called Select Character"): the seat's grid picker, on the
+        Widget* sel = widgetNew();   // alcove's ledge under the portrait (added first: drawn over the picture's lower edge)
+        addChild(panel, sel);
+        setRect(sel, 0, kSelectY, 0, 0);
+        setText(sel, kSelectText, 0x20020);
+        sel->fitW = 0xF8 - 16;
+        setHandlers(sel, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitText);
+        sel->help = kSelectHelp;
+    }
     if (ch != 0) {
         const auto& c = Chars::pm_table(ch);
         Widget* pic = widgetNew();
         addChild(panel, pic);
         setRect(pic, 0, charSel ? kCsPicDy : 0, 0, 100);   // (charcards: no ratings, the picture centred above the name)
-        setImage(pic, pcPortraitId(ch, false), -1, 0x100020);
-        const std::vector<std::string> notes = pcExtraNotes(ch);   // pmextra: the lines under the name
+        setImage(pic, pcPortraitId(ch, false, p), -1, 0x100020);
+        if (!charSel) {   // v150fix (B4): the portrait opens the grid picker
+            setHandlers(pic, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);   // (the picture's band)
+            pic->help = kPickHelp;
+        }
+        const std::vector<std::string> notes = pcExtraNotes(ch, p);   // pmextra: the lines under the name
         for (size_t i = 0; i < notes.size() && (!charSel || i < 1); ++i) {   // (charsel: the group only; "Plays as" is PC Mode's rules)
+            if (notes[i].empty())
+                continue;   // (h2front: a HOTD2 character: no group line)
             Widget* n = widgetNew();
             addChild(panel, n);
             setRect(n, 0, 0x14A + int(i) * 24, 0, 0);   // (under the name: the PC's portrait fills the room above the rows)
@@ -151,6 +214,7 @@ void Frontend::pcModePanel(Widget* panel, int p)
                 setText(v, *text, 0x20004);
             else
                 setLabel(v, valueLabel, 0x20004);
+            pcFitStat(l, labelId, text ? *text : std::string(label(valueLabel)), 0xF8);
         };
         const std::string hp = std::to_string(c.hp), rounds = std::to_string(c.rounds);
         row(0xB8, 0x51, &hp, 0);                                                    // Hit Points:
@@ -166,6 +230,10 @@ void Frontend::pcModePanel(Widget* panel, int p)
         setLabel(name, 0x50, 0x20020);   // No Player
     else
         pcNameText(name, ch, 0xF8 - 56);
+    if (!charSel) {   // v150fix (B4): the name too (No Player has no portrait)
+        setHandlers(name, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitText);
+        name->help = kPickHelp;
+    }
     Widget* prev = widgetNew();
     addChild(panel, prev);
     setRect(prev, 0, 0x130, 0, 0);
@@ -185,23 +253,98 @@ void Frontend::pcModePanel(Widget* panel, int p)
 // (the wrap at the last of them instead of 6)
 void Frontend::pcModeStep(int p, int dir)
 {
-    const int last = Chars::kPmCharCount - 1;
-    if (dir < 0) {
-        if (--pcChars[p] < 0 || ((p == 0 || charSel) && pcChars[p] == 0))   // (charsel: every seat a character)
-            pcChars[p] = last;
-    } else if (++pcChars[p] > last) {
-        pcChars[p] = p == 0 || charSel ? 1 : 0;
-    }
+    std::vector<int> order = zp::pickOrder();
+    if (p != 0 && !charSel)   // (charsel: every seat a character)
+        order.insert(order.begin(), 0);
+    for (int i = 0, n = customChars ? customChars() : 0; i < n; ++i)   // charmaker: the usable custom characters after the roster (then the wrap)
+        if (!customUsable || customUsable(i))
+            order.push_back(Chars::kPmCustomFirst + i);
+    const auto at = std::find(order.begin(), order.end(), pcChars[p]);
+    const int k = at == order.end() ? 0 : int(at - order.begin()), m = int(order.size());
+    pcChars[p] = order[size_t(((k + dir) % m + m) % m)];
     if (pcSeats == 4)   // (No Player: nothing to be ready for; a computer seat is ready with any character)
         pcReady[p] = pcChars[p] != 0 && (pcCpu[p] || pcReady[p]);
+    if (charSel) {   // charsel5: a seat's own keys / pad (3-4 players): that seat picks, its pick shown in the grid
+        csSeat_ = p;
+        csShow(pcChars[p]);
+    }
     walking_ = false;
     screenPcMode();
+}
+
+// v150fix (B4): a seat's grid picker (Character Select's tabs, grid and preview; frontend_charsel.cpp csPickMode). Not
+// while the seat is Ready (its pick kept, as the arrows)
+void Frontend::pcPickOpen(int seat)
+{
+    if (charSel || seat < 0 || seat >= pcSeats || (pcSeats == 4 && pcReady[seat] && !pcCpu[seat]))
+        return;
+    walking_ = false;
+    pcPick_ = seat;
+    csScroll_ = 0;
+    csShow(pcChars[seat] > 0 ? pcChars[seat] : 1);
+    screenPcMode();
+    if (sc_ > 1 && !handShown_)   // (Remake, keys / pad: the focus on the seat's character)
+        csFocusCell(csFocus_);
+}
+
+void Frontend::pcPickClose()
+{
+    walking_ = false;
+    pcPick_ = -1;
+    screenPcMode();
+}
+
+// v150fix (B4): the picker's preview keeps PC Mode's rules: 0x420080's five ratings (Classic: the panel's rows at `step`)
+void Frontend::pcRatingRows(Widget* panel, int ch, int step)
+{
+    if (ch <= 0)
+        return;
+    const auto& c = Chars::pm_table(ch);
+    const std::string hp = std::to_string(c.hp), rounds = std::to_string(c.rounds);
+    const struct { int lid; const std::string* text; int value; } rows[5] = {
+        {0x51, &hp, 0}, {0x52, &rounds, 0}, {0x53, nullptr, rating(c.damage, 0.8f, 1.2f)},
+        {0x54, nullptr, rating(float(c.reload_ms), 200.0f, 300.0f)}, {0x55, nullptr, rating(c.hit_size, 0.8f, 1.2f)}};
+    for (int i = 0; i < 5; ++i) {
+        Widget* l = widgetNew();
+        addChild(panel, l);
+        setRect(l, 0, i * step, 0, 0);
+        setLabel(l, rows[i].lid, 0x20002);
+        Widget* v = widgetNew();
+        addChild(panel, v);
+        setRect(v, 0, i * step, 0, 0);
+        if (rows[i].text)
+            setText(v, *rows[i].text, 0x20004);
+        else
+            setLabel(v, rows[i].value, 0x20004);
+    }
+}
+
+void Frontend::remakeRatingRows(int x, int y, int w, int ch, int step)
+{
+    if (ch <= 0)
+        return;
+    const auto& c = Chars::pm_table(ch);
+    const std::string vals[5] = {std::to_string(c.hp), std::to_string(c.rounds), label(rating(c.damage, 0.8f, 1.2f)),
+                                 label(rating(float(c.reload_ms), 200.0f, 300.0f)), label(rating(c.hit_size, 0.8f, 1.2f))};
+    for (int i = 0; i < 5; ++i) {
+        Widget* s = rWidget(x, y + i * step, w, step, &Frontend::drawRStat, label(0x51 + i));
+        s->value = vals[i];
+        s->user = 14;
+        s->seed = 680 + i;
+    }
 }
 
 // 0x4259AC (screen 16)
 void Frontend::screenPcMode()
 {
     walking_ = false;   // (called from a widget's handler: the walk stops, as the other screen builders' callers do)
+    if (charSel || csPickMode()) {   // charsel5: Character Select: the tabs and the grid (frontend_charsel.cpp); v150fix (B4): PC Mode's picker
+        if (style == kStyleRemake)
+            remakeCharSel();
+        else
+            classicCharSel();
+        return;
+    }
     if (style == kStyleRemake) {   // remakepages: the Remake layout (frontend_remake_pages.cpp)
         remakePcMode();
         return;
@@ -349,10 +492,19 @@ void Frontend::remakePcPanel(int p, int x, int y)
     if (ch != 0) {
         const auto& c = Chars::pm_table(ch);
         Widget* pic = rWidget(x, y + (charSel ? kCsPicDy : 0), pw, 100, &Frontend::drawRSprite);   // (charcards: centred)
-        pic->id = int16_t(pcPortraitId(ch, false));
-        const std::vector<std::string> notes = pcExtraNotes(ch);   // pmextra: between the portrait and the rows
+        pic->id = int16_t(pcPortraitId(ch, false, p));
+        if (!charSel) {   // v150fix (B4): the portrait opens the grid picker
+            setHandlers(pic, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);
+            pic->help = kPickHelp;
+            pic->nav = true;
+        }
+        const std::vector<std::string> notes = pcExtraNotes(ch, p);   // pmextra: between the portrait and the rows
         for (size_t i = 0; i < notes.size() && (!charSel || i < 1); ++i) {   // (charsel: the group only)
-            Widget* n = rWidget(x + 4, y + 102 + int(i) * 24, pw - 8, 22, &Frontend::drawRLabel, notes[i]);
+            if (notes[i].empty())
+                continue;   // (h2front: a HOTD2 character: no group line)
+            // (charsel: under the name, as the Classic card: over the picture it crossed the figure)
+            // (fe2: 20 apart from y + 100, so a third line ends above the Select Character button at y + 0xA0)
+            Widget* n = rWidget(x + 4, charSel ? y + 0x130 + 30 : y + 100 + int(i) * 20, pw - 8, 20, &Frontend::drawRLabel, notes[i]);
             n->user = i == 0 ? 0xE0C020 : 0xB0A898, n->seed = 70 + int(i);
         }
         const std::string hp = std::to_string(c.hp), rounds = std::to_string(c.rounds);
@@ -368,9 +520,15 @@ void Frontend::remakePcPanel(int p, int x, int y)
             s->seed = 600 + r.y;
         }
     }
+    if (!charSel)   // fe2: the seat's "Select Character" button (as Classic's, in the alcove under the portrait)
+        rStripButton(x + pw / 2 - 90, y + 0xA0, 180, 22, kSelectText, kSelectHelp, [this, p]() { pcPickOpen(p); }, 320 + p);
     Widget* name = rWidget(x + 28, y + 0x130 - 2, pw - 56, 30, &Frontend::drawRLabel, ch == 0 ? std::string(label(0x50)) : Chars::pm_table(ch).name);
     name->user = 0xFFF2E6, name->seed = 43 + p;
     name->fitW = pw - 56 - 24;   // namefit: a long name kept off the arrows (pmpick: a clear gap, 12 each side)
+    if (!charSel) {   // v150fix (B4): the name opens the grid picker (No Player too)
+        setHandlers(name, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);
+        name->help = kPickHelp;
+    }
     for (int d = 0; d < 2; ++d) {   // 0x425B5C / 0x425BAC
         Widget* a = rWidget(d ? x + pw - 30 : x, y + 0x130 - 2, 30, 28, &Frontend::drawRSide);
         a->user = d;
@@ -389,12 +547,21 @@ void Frontend::remakePcPanel4(int p, int x, int y)
     const bool locked = pcReady[p] && !pcCpu[p];
     const int cy = y + (charSel ? kCsPanel4Dy : 0);   // (charcards: the contents centred in the frame)
     const bool extra = Chars::pm_extra(ch) != nullptr;   // pmextra: "Player N - Extra" in yellow
-    Widget* who = rWidget(x + 0x58, cy + 3, 0xC4, 24, &Frontend::drawRLabel,
-                          "Player " + std::to_string(p + 1) + (extra ? " - Extra" : ""));
+    Widget* who = rWidget(x + 0x58, cy + 3, charSel ? 0xC4 : 0x62, 24, &Frontend::drawRLabel,
+                          "Player " + std::to_string(p + 1) + (extra && charSel ? " - Extra" : ""));
     who->user = extra ? 0xE0C020 : 0xFFF2E6, who->seed = 51 + p;
+    if (!charSel) {   // fe2: Select Character in the header's right half (not while Ready)
+        who->fitW = 0x62 - 6;
+        if (!locked)
+            rStripButton(x + 0x58 + 0x62 + 2, cy + 4, 0x62 - 4, 20, kSelectShort, kSelectHelp, [this, p]() { pcPickOpen(p); }, 330 + p);
+    }
     Widget* name = rWidget(x + 0x58 + 26, cy + 0x1C, 0xC4 - 52, 24, &Frontend::drawRLabel, ch == 0 ? std::string(label(0x50)) : Chars::pm_table(ch).name);
     name->user = 0xFFF2E6, name->seed = 55 + p;
     name->fitW = 0xC4 - 52 - 24;   // namefit: a long name kept off the arrows (pmpick: a clear gap, 12 each side)
+    if (!charSel && !(pcReady[p] && !pcCpu[p])) {   // v150fix (B4): the name opens the grid picker
+        setHandlers(name, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);
+        name->help = kPickHelp;
+    }
     for (int d = 0; d < 2; ++d) {
         Widget* a = rWidget(d ? x + 0x58 + 0xC4 - 26 : x + 0x58, cy + 0x1C, 26, 24, &Frontend::drawRSide);
         a->user = d;
@@ -435,7 +602,12 @@ void Frontend::remakePcPanel4(int p, int x, int y)
             s->seed = 640 + r.y;
         }
         Widget* pic = rWidget(x + 4, cy + 4, 0x52, 0x50, &Frontend::drawRSprite);
-        pic->id = int16_t(pcPortraitId(ch, false));
+        pic->id = int16_t(pcPortraitId(ch, false, p));
+        if (!charSel) {   // v150fix (B4): the portrait opens the grid picker
+            setHandlers(pic, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);
+            pic->help = kPickHelp;
+            pic->nav = true;
+        }
         pic->user = 1;
     }
     Widget* frame = rWidget(x, y, 0x120, 0xB0, &Frontend::drawRFrame);   // (added last: drawn first, under the rest)
@@ -450,6 +622,7 @@ void Frontend::charSelectOpen(int players)
 {
     walking_ = false;
     charSel = true;
+    pcPick_ = -1;
     charSelPlayers = std::clamp(players, 1, 4);
     pcSeats = charSelPlayers >= 3 ? 4 : 2;
     for (int p = 0; p < 4; ++p) {
@@ -457,6 +630,12 @@ void Frontend::charSelectOpen(int players)
         if (p < charSelPlayers && pcChars[p] <= 0)
             pcChars[p] = p + 1;   // (Rogan, G, Rogan 2, G 2)
     }
+    const std::vector<int> order = csOrder();   // charsel5: a pick no longer offered (its mod Off, a locked one): the seat's default
+    for (int p = 0; p < charSelPlayers; ++p)
+        if (std::find(order.begin(), order.end(), pcChars[p]) == order.end())
+            pcChars[p] = p + 1;
+    csSeat_ = 0, csScroll_ = 0;   // charsel5: player 1 picks first, on their pick's tab
+    csShow(pcChars[0]);
     screenPcMode();
 }
 
@@ -465,6 +644,7 @@ void Frontend::charSelectOpen(int players)
 void Frontend::pcModeOpen(int players, const bool cpu[4], uint32_t seed)
 {
     charSel = false;
+    pcPick_ = -1;   // (v150fix B4: the tombstones first)
     pcSeats = players >= 3 ? 4 : 2;
     if (pcSeats == 4) {
         static const int kDefault[4] = {1, 2, 3, 4};   // Rogan, G, Rogan 2, G 2 (the 4P mode's bodies, docs/coop4.md)
@@ -540,9 +720,19 @@ void Frontend::pcModePanel4(Widget* cell, int p)
     frame->user = kColour[p];
     Widget* who = widgetNew();
     addChild(cell, who);
-    setRect(who, 0x58, 4 + cy, 0xC4, 0);
+    setRect(who, 0x58, 4 + cy, charSel ? 0xC4 : 0x62, 0);
     const bool extra = Chars::pm_extra(ch) != nullptr;   // pmextra: "Player N - Extra" in yellow
-    setText(who, "Player " + std::to_string(p + 1) + (extra ? " - Extra" : ""), 0x20020);
+    // (fe2: with Select in the header's right half, "Player N" alone: an Extra Character's yellow still says it)
+    setText(who, "Player " + std::to_string(p + 1) + (extra && charSel ? " - Extra" : ""), 0x20020);
+    if (!charSel) {   // fe2: "Select" in the header's right half (as Ready / CPU below; the quarter has no room for
+        Widget* sel = widgetNew();   // "Select Character"); grey while Ready
+        addChild(cell, sel);
+        setRect(sel, 0x58 + 0x62, 4, 0x62, 0);
+        setText(sel, kSelectShort, pcReady[p] && !pcCpu[p] ? 0xA0020 : 0x20020);
+        sel->help = kSelectHelp;
+        if (!(pcReady[p] && !pcCpu[p]))
+            setHandlers(sel, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitText);
+    }
     if (extra)
         who->draw = &Frontend::drawTextLit;
     if (ch != 0) {
@@ -550,8 +740,12 @@ void Frontend::pcModePanel4(Widget* cell, int p)
         Widget* pic = widgetNew();
         addChild(cell, pic);
         setRect(pic, 4, 4 + cy, 0x52, 0x50);
-        setImage(pic, pcPortraitId(ch, false), -1, 0x100020);
+        setImage(pic, pcPortraitId(ch, false, p), -1, 0x100020);
         pic->draw = &Frontend::drawHalfImage;
+        if (!charSel) {   // v150fix (B4): the portrait opens the grid picker
+            setHandlers(pic, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitRect);
+            pic->help = kPickHelp;
+        }
         auto row = [&](int y, int labelId, const std::string* text, int valueLabel) {
             if (charSel)
                 return;   // charsel: no ratings (the arcade's rules)
@@ -566,6 +760,7 @@ void Frontend::pcModePanel4(Widget* cell, int p)
                 setText(v, *text, 0x20004);
             else
                 setLabel(v, valueLabel, 0x20004);
+            pcFitStat(l, labelId, text ? *text : std::string(label(valueLabel)), 0x10C);
         };
         const std::string hp = std::to_string(c.hp), rounds = std::to_string(c.rounds);
         row(0x4E, 0x51, &hp, 0);
@@ -601,6 +796,10 @@ void Frontend::pcModePanel4(Widget* cell, int p)
         setLabel(name, 0x50, 0x20020);   // No Player
     else
         pcNameText(name, ch, 0xC4 - 52);
+    if (!charSel) {   // v150fix (B4): the name opens the grid picker
+        setHandlers(name, [this, p](Widget&) { pcPickOpen(p); }, &Frontend::hitText);
+        name->help = kPickHelp;
+    }
     const bool locked = pcReady[p] && !pcCpu[p];
     Widget* prev = widgetNew();
     addChild(cell, prev);

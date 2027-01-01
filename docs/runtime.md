@@ -124,6 +124,14 @@ template. Damage variants of part models (`..._dam00a`) are loaded with their ba
 
 ## Sound (R3)
 
+**The two sources** (Options > Audio: **Music Source**, **Sound Effects Source**, voices with the effects; launcher.ini
+`musicsource=` / `sfxsource=`, 0 Auto, 1 Arcade, 2 PC; an older file's `sound=` sets both; `--sound` sets both). Auto
+and Arcade are the arcade sound board; Auto takes the menu's song from the CD file. With the board on, `Audio::cue`
+sends each code to its source's side only: a song code to the Music Source, every other code to the Sound Effects
+Source, a stop (music off, every sample off) to both. What the PC files lack plays from the board. With both on PC and
+a full PC copy the board is off. The Jukebox and a menu's board song use `Audio::boardCue` (the sources ignored).
+Checked by `unit.sound_sources` (the nine pairs, with and without a PC copy).
+
 `Runtime::sound_cue` (the arcade's 0x154D0 boundary) hands the arcade's sound-board code to `game::Audio`
 (src/game/audio.*), which maps it to the PC cue (src/game/cue_map.inc, made by `tools/cue_pairs.py`; formats.md §30)
 and does what the PC's `sound_cue` does with its cue table: bank samples from `SOUND\GAMESNDS.RBH`, one-shots from

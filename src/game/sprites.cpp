@@ -95,7 +95,8 @@ int Runtime::hud_side_of(uint32_t sprite, int x, int w)
         return 0;
     if (x + w <= 31)
         return 1;
-    if (x >= 31)
+    // (player 2's CONTINUE? / GAME OVER start two cells left of the middle, its digit right of it: apart in widescreen)
+    if (x >= 31 || ((sprite == 0x113 || sprite == 0xA5) && x == 29))
         return 2;
     return 0;
 }
@@ -656,7 +657,18 @@ void Runtime::hud_ammo_draw(uint32_t task)
     port::Game<A>::hud_ammo_draw(task);
 }
 
-// 0x94CC0 hud_player_full_draw, 0x94F40 hud_sprite107_blink, 0x94FD0 hud_sprite107_draw: the port's (hud_state.cpp)
+// 0x94F40 hud_sprite107_blink, 0x94FD0 hud_sprite107_draw: the port's (hud_state.cpp)
+
+// 0x94CC0 hud_player_full_draw: the port's, then the burn-out frames' own cells (a torch going out as a cut-scene
+// starts: its frames sit a cell left of the lit ones the original clears; the cell left over is empty in the arcade's
+// tiles, but our pictures by sprite (the PC's, a HUD mod's) kept the whole lamp on the screen)
+void Runtime::hud_player_full_draw(uint32_t task)
+{
+    port::Game<A>::hud_player_full_draw(task);
+    const int p = mem.at<int8_t>(task + 0x20);
+    for (int i = 0; i < 5; ++i)
+        pc_cells_clear(0x1000000, p == 0 ? 6 + 4 * i : 0x34 - 4 * i, 0x2A, 1, 1);
+}
 
 // 0x94670 hud_player_start_draw, 0x94490 hud_popup_update, 0x945D0 hud_player_notice_show: the port's
 // (src/port/hud_state.cpp, proofs-5)

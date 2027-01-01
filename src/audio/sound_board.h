@@ -22,6 +22,8 @@ public:
     // (8 MB, little-endian words); or both big-endian (MAME's region export; told apart by the reset PC). Resets the board.
     bool load(const std::vector<uint8_t>& program, const std::vector<uint8_t>& samples, std::string& err);
     void reset();
+    // Music Volume (GitHub #120): the gain of the song's voices (the sound program's music tracks) before the mix; 1.0 = untouched
+    void setMusicGain(float g);
     // a game sound command (0xA0xxyy / 0xBExxyy): 3 bytes, high first, into the SCSP's MIDI input at the MIDI rate
     void command(uint32_t code);
     // frames stereo samples at 44.1 kHz, added to out (interleaved) times gain; runs the board for that long

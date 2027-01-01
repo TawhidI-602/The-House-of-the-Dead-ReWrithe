@@ -288,6 +288,8 @@ template <class P> void Game<P>::body_free_parts(uint32_t obj)
         mem_free(mem.u32(obj + 0xE0));
         mem_free(mem.u32(obj + 0x114));
         mem_free(mem.u32(obj + 0x118));
+        if (freeBlendTo)   // (Survival Mode: the original's lost +0xE4 block; game.h freeBlendTo)
+            mem_free(mem.u32(obj + 0xE4));
         mem.set32(body_slot_addr(int32_t(mem.at<int8_t>(obj + 0x2E6))), 0);   // (G::player_bodies + 4 x slot; Survival: 16.. its own)
     }
 }

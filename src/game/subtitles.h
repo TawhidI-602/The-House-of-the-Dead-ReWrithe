@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+namespace hotd::render { class TtfText; }
+
 namespace hotd::subs {
 
 enum Mode { kOff = 0, kOriginal = 1, kCustom = 2 };
@@ -53,6 +55,13 @@ const std::string& fileInUse();        // "" none
 // parses one file's text into entries (event * 2 + line - 1); bad lines are listed in errors (line numbers)
 std::map<int, Entry> parse(const std::string& text, std::vector<std::string>* errors = nullptr);
 
+// subfont (docs/modding/fonts.md "Subtitle font"): the highest On mod's [font] subtitles = <file> ("" none). The
+// captions are then drawn in it (Original at every size too), each character it lacks from `fallback`'s fonts (the
+// language's / data\fonts): fontChain gives that chain (fallback itself when no mod font is set or it cannot load)
+void setModFont(const std::string& file);
+bool modFontOn();
+const std::string& modFontFile();   // ("" none)
+const render::TtfText* fontChain(const render::TtfText* fallback);
 // HOTD_TRACE_SUBS=1: each caption's id, frame and text printed as the game shows / clears it
 bool trace();
 

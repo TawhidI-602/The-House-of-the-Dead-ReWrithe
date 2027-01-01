@@ -32,7 +32,9 @@ extern int hotd_scsp_fix;
 extern int hotd_stack_mul[2];   // (fix 32) the scale of a 68000-written stack entry, entries 0-31 / 32-63
 static bool hotd_stack_cpu[64];  // the entry was last written by the 68000 (not by its slot)
 extern int hotd_scsp_solo;  // (testing, HOTD_SCSP_SOLO) -1, or the one sample (SA) that reaches the direct mix
-static u32 hotd_sc = 0;     // the chip's sample counter (EG clocking, timer ticks)
+extern int hotd_music_gain;     // (GitHub #120) 16.16 gain of the slots in hotd_slot_music; 65536 = off
+extern bool hotd_slot_music[32];  // the slot's voice belongs to the song (set by the sound board at key on)
+u32 hotd_sc = 0;    // the chip's sample counter (EG clocking, timer ticks); 0 at the board's reset (sound_board.cpp)
 static int hotd_att[32];     // the attack's attenuation per slot, 0 (loudest) .. 0x3FF, 6 dB per 0x40
 // key-rate scaling: added to the 5-bit rates; KRS 0xF = off
 static int hotd_kes(int krs, int oct) { return krs == 0xf ? 0 : std::clamp(krs + ((oct ^ 8) - 8), 0, 15); }
@@ -169,6 +171,14 @@ DEFINE_DEVICE_TYPE(SCSP, scsp_device]==])
         [==[	if (!STWINH(slot))
 	{
 		hotd_stack_cpu[m_BUFPTR & 63] = false;]==])
+
+        # Music Volume on the arcade board (GitHub #120): the slots the sound program plays for the song (hotd_slot_music,
+        # set by the board at key on) get a gain on their output before it enters the DSP send and the direct mix.
+        # 65536 (1.0) = no change at all, not even a multiply
+        _hotd_scsp_edit([==[s32 sample = UpdateSlot(slot);]==]
+        [==[s32 sample = UpdateSlot(slot);
+				if (hotd_music_gain != 65536 && hotd_slot_music[sl])
+					sample = s32((s64(sample) * hotd_music_gain) >> 16);]==])
 
         # bossmusic (testing, HOTD_SCSP_SOLO=<hex SA>): only the slots playing that sample reach the direct mix
         _hotd_scsp_edit([==[smpl += (sample * m_LPANTABLE[Enc]) >> SHIFT;

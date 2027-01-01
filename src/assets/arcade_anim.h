@@ -13,6 +13,11 @@
 
 namespace hotd {
 
+// The cut Disiprin (52) and Baba (66) never got the mark the finished zombies' ankles have (joints 12 and 16, the skeleton
+// node's flag bit 0: in a mirrored motion the foot takes the body's turn): without it their feet point up in the zombies'
+// stance, hits and walks. Set by whoever poses them (this class; game/survival.cpp for the game's own tables)
+constexpr bool unmarkedAnkle(int type, int joint) { return (type == 52 || type == 66) && (joint == 12 || joint == 16); }
+
 // Rotation (row-major 3x3, applied as rot * v) and translation: v' = rot * v + pos.
 struct Xform {
     float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -52,6 +57,9 @@ public:
     int motionCount() const { return int(motions_.size()); }
     int motionFrames(int m) const { return motions_[m].frames; }
     int motionJoints(int m) const { return motions_[m].joints; }   // 0 if unknown (the last motion)
+    // a frame record as the tables hold it (f 1-based; motionJoints(m) > 0): the root x, y, z and 3 angles per joint
+    const float* frameRoot(int motion, int frame) const { return root(motion, frame); }
+    const int16_t* frameAngles(int motion, int frame) const { return angles(motion, frame); }
 
     // The developers' names from the program ROM (maincpu 0xC8A60 / 0xC8BE0; THOTD.EXE has the same tables):
     // "BO_hyum" for creature type 35 (the Chariot), "MO_z_walk_g" for motion 0x289 ... Empty if out of range.

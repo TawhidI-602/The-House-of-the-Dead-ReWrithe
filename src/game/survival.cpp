@@ -1,6 +1,15 @@
 // Survival Mode (ours): see survival.h and docs/survival.md
 #include "game/survival.h"
 
+#include "game/cut_gore.h"
+#include "game/survival_check.h"
+#include "game/mrg_moves.h"
+#include "game/survival_dogs.h"
+#include "game/own_shadow.h"
+#include "game/survival_looks.h"
+#include "game/survival_room.h"
+#include "game/survival_walkers.h"
+
 #include "game/audio.h"
 #include "game/lang.h"
 #include "game/ragdoll.h"
@@ -25,6 +34,7 @@ using G = A::G;
 using F = A::F;
 
 namespace {
+constexpr float kRunnerScale = 0.75f;           // survplay: a runner's step per frame (25 % slower)
 constexpr uint32_t kTaskUnlink = 0x15110;     // task_unlink: the task is freed on its turn (runtime.cpp)
 constexpr uint32_t kRank = 0x51F492;          // difficulty_level's rank (0..15): the creatures' aggression
 constexpr int kFirstBreak = 90;               // the break before round 1 (the arena's name)
@@ -37,8 +47,38 @@ constexpr uint32_t kBodyTable = 0x7E0000;     // Survival's body slots 16.. (out
 // point kDogCircle in front of the camera
 constexpr uint32_t kDogSrc[3] = {0xE13F0, 0xE1430, 0xE1470};
 constexpr uint32_t kDogRecs = 0x7E1000, kDogRecSize = 0x50, kDogRing = 32;
-constexpr float kDogCircle = 40.0f;
+constexpr float kDogCircle = 48.0f;
+constexpr float kDogFar = 130.0f, kDogApart = 16.0f;   // (the dogs' distance at least; between two waiting ones)
+constexpr float kSlugFar = 82.0f;   // (125 until user 2026-12-28: "they spawn too far away")
+constexpr uint32_t kBatRecs = 0x7E1F00;   // survival2: the bats' records (after the monkeys' ring)
+constexpr uint32_t kAxeRecs = 0x7E2400;   // survival2: the axe throwers' records (after the bats' ring)
+// Harris (types 47 / 71 / 77): the story's kind 32 kit 4, the iron-ball swinger (Chapter 3 event 0): he walks in swinging,
+// stops kSwingStop from the camera and throws the ball, which shots knock back. Records after the axe throwers' ring
+constexpr uint32_t kSwingRecs = 0x7E2900, kSwingRing = 32;
+constexpr uint32_t kMurrerRecs = 0x7E3300;
+constexpr uint64_t kNewborn = 60;              // (frames a creature just made may be missing from the game's own count)
+constexpr int kRoundText = 120;                // (frames the round's name shows)
+constexpr float kHarrisLife = 1.0f;            // (of his type's hit points: the balls are in the way; against the axe round)
+constexpr float kSwingPace = 0.2f;             // (the walk's pace, units a frame)
+constexpr float kSwingFocus = 11.0f;           // (the camera's look point over his feet: his chest)
+constexpr float kSwingApart = 24.0f;           // (two swinging: a body and the ball's swing between them)
+constexpr float kSwingSeenX = 180.0f, kSwingSeenY = 110.0f;   // (his chest within these of the middle of the picture: he may throw)
+// the slugs and the falling Ebitans (user 2026-12-25: they were nearly without danger): all but at once, a frame or two
+// apart (the same warning, distance and camera; docs/survival.md "Special rounds balance")
+constexpr int kRushGap = 1, kRushSpread = 2;
+constexpr int kBallArea = 4;                  // the ball and chain of Chapter 4's room (every arena's: gIronBallArea)
+constexpr uint32_t kMonkeyRecs = 0x7E1A00, kMonkeyRing = 16, kBatRing = 16, kAxeRing = 16;   // survspecial: the monkeys' records (after the dogs' ring, same page)
+constexpr float kMurrerStop = 30.0f;           // the slug round's Murrers: their crawl ends this far from the camera (they lunge and leap from there)
+constexpr float kMurrerArea = 200.0f;          // .. the ground around the camera they drop back onto (the story's molb_area)
+constexpr uint32_t kMurrerRecSize = 0x60, kMurrerRing = 32;   // .. their records (after the swingers' ring)
+constexpr float kMurrerLook = 55.0f;           // .. the camera's look point: this far toward the arena's middle, 6 over the floor
+constexpr float kMonkeyHome = 70.0f;           // survspecial: a monkey's jump ends this far from the camera (it walks the rest, bites within 25)
+constexpr float kMonkeyFar = 105.0f;           // .. and begins at least this far out, ahead (user 2026-12-27: none beside a player)
 constexpr uint64_t kDogStall = 3600;           // a dog alive this long (60 s) is ended (the round never stalls)
+constexpr float kBatFar = 150.0f;            // (user 2026-12-24: the bats come from straight ahead and far off, as Chapter 2's)
+constexpr int kBatAtOnce = 8;
+constexpr float kAxeFar = 120.0f;            // (the axe throwers' distance from the camera, at least)
+constexpr float kAxeApart = 26.0f;           // (two of them never stand nearer to each other)
 constexpr float kNear = 110.0f;              // a spawn place at least this far from the camera
 constexpr float kRoom = 450.0f;              // earlier sections' spawn places this near the camera are the arena's too
 constexpr int kLeadInCap = 30000;             // the lead-in's longest run (frames) before the arena is taken as it is
@@ -62,19 +102,37 @@ int baseLife(int type)
     case 45: return 200; case 51: return 150; case 58: return 220; case 53: return 210; case 61: return 90;
     case 62: return 150; case 63: return 220; case 65: return 200; case 72: return 200; case 73: return 150;
     case 83: return 150; case 84: return 220; case 86: return 90; case 89: return 200;
+    case 47: return 180; case 71: return 180; case 77: return 250;
     case 41: case 42: case 43: case 46: return 1;   // the small ones: one hit (kind000_enemy_spawn)
     default: return 120;
     }
 }
 // the motion-list action of a type's records (types 29 / 30 / 32 / 58 / 63 / 84: action 1)
 int baseAction(int type) { return type == 29 || type == 30 || type == 32 || type == 58 || type == 63 || type == 84 ? 1 : 0; }
+// a place `dist` from the camera, `deg` to the side of the arena's middle way (from the camera toward its spawn places)
+template <class Points> void aheadOf(const Runtime& rt, const Points& points, float dist, float deg, float& x, float& z)
+{
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    float mx = 0, mz = 0;
+    for (const auto& q : points)
+        mx += q.pos[0] / float(points.size()), mz += q.pos[2] / float(points.size());
+    // (testing, the arrival checks' mutants: HOTD_SURVIVAL_MUTANT=near: they appear close; side: well to the side; behind: out of sight)
+    if (const char* m = survivalEnv("MUTANT")) {
+        dist *= std::strcmp(m, "near") ? 1.0f : 0.35f;
+        deg += std::strcmp(m, "side") ? 0.0f : 70.0f;
+        deg += std::strcmp(m, "behind") ? 0.0f : 180.0f;
+    }
+    const float fx = mx - cx, fz = mz - cz, f = std::max(1.0f, std::sqrt(fx * fx + fz * fz)), a = deg / 57.29578f;
+    x = cx + (fx * std::cos(a) - fz * std::sin(a)) / f * dist;
+    z = cz + (fz * std::cos(a) + fx * std::sin(a)) / f * dist;
+}
 } // namespace
 
-const std::vector<SurvivalArena>& survivalArenas()
+static std::vector<SurvivalArena> builtinArenas()
 {
-    // the arenas (docs/survival.md "Arenas"): the start event and which creature wait of its lead-in; the types: the
-    // chapter's standard creatures (kind 0 records), the weaker ones first (the early waves take from the front)
-    static const std::vector<SurvivalArena> k = {
+    // the arenas (docs/survival.md "Arenas"): the start event and which creature wait of its lead-in; the types: every
+    // walking humanoid creature (survival_walkers.h), the weaker ones first (the early waves take from the front)
+    std::vector<SurvivalArena> k = {
         // (picked from the lead-in's logged waits, HOTD_SURVIVAL_WAIT, and pictures of each: docs/survival.md)
         // arenas (user 2026-11-05: "the chapter locations are weird, especially Chapter 2: not open enough"): every
         // creature wait of the four chapters (all routes) pictured and measured (the walkable floor at the camera's
@@ -82,7 +140,7 @@ const std::vector<SurvivalArena>& survivalArenas()
         // entrances on its floor, each with a clear walk to the camera (docs/survival.md "Arenas")
         // (the courtyard keeps the original's own places, no doors: the user 2026-11-05, "they spawn super far now, it was
         // perfect last time": the arenas pass's doors there were 700-1100 units away, the mansion gate and the far side)
-        {"courtyard", "Chapter 1: the courtyard", 0, 1, 0, {11, 28, 24, 16, 57, 29, 30}, {}, {}},
+        {"courtyard", "Chapter 1: the courtyard", 0, 1, 0, survivalWalkers(), {}, {}},
         // (Chapters 2-4 removed, user 2026-11-05: "get rid of chapter 2-4 locations, they don't work"; the tried ones,
         // the green bedroom / dining hall, the laboratory / furnace bridge and the octagon hall with their door lists,
         // are in git history (2188e467) and docs/survival.md "Arenas")
@@ -95,19 +153,75 @@ const std::vector<SurvivalArena>& survivalArenas()
         // fix140b (user 2026-11-10, v1.4.0: "creatures spawn too far away"): the far end was 253-264 units from the
         // camera, a 19-21 s walk to the player (the courtyard's places: 110 units, 4.3 s); now three places on the
         // platform's floor 124-128 units out (about 5 s), each a clear walk to the camera (0 wall triangles crossed)
-        {"platform", "Chapter 3: the platform", 2, 1, 0, {28, 61, 62, 29, 53, 72},
-         {{{425, -282, 678}}, {{470, -282, 688}}, {{530, -282, 672}}}, {}, 7, -1, 0, {}},
+        {"platform", "Chapter 3: the platform", 2, 1, 0, survivalWalkers(),
+         {{{425, -282, 678}}, {{470, -282, 688}}, {{530, -282, 672}}}, {}, 7, -1, 0,
+         // (user 2026-12-24: the story's view of this stop looks up at the overhead rail: a level one from the same eye;
+         // up only while something is up there to shoot, as the falling round's)
+         {466.5f, -266.9f, 561.4f, 475.0f, -266.9f, 680.0f}},
         // Chapter 4's roof, the Magician's fight (event 4: the wait after he comes, kind 20, is taken; he is not
         // there): the camera on the roof (its floor x -1021..-561, z 2274..2559 at y 0) facing the doorway he blasted
         // open out of Curien's laboratory (x -906..-676 at z 2253..2274); the creatures come out of it, from the
         // laboratory's floor just inside
         // fix140b (user 2026-11-10, v1.4.0: "creatures spawn too far away"): inside the doorway was 242-245 units
         // from the camera (a 19 s walk); now on the roof's floor before it, 125-126 units out (as the courtyard's 110)
-        {"roof", "Chapter 4: the Magician's roof", 3, 4, 0, {11, 53, 72},
+        {"roof", "Chapter 4: the balcony terrace", 3, 4, 0, survivalWalkers(),
          {{{-848, 0, 2357}}, {{-792, 0, 2345}}, {{-736, 0, 2357}}}, {}, 20, -1, 0,
          {-791.9f, 15.0f, 2470.0f, -791.9f, 25.0f, 2264.0f}},
+        // Chapter 2's dining hall (survch2, user 2026-12-17: "at least one map per chapter ... a good one for chapter 2");
+        // Chapter 2's own hall, its other route's event 12 (the 3rd creature wait, the story's own music): the hall is
+        // x 460..690, z -15..85 (the Ragdoll mod's walls) with the long table in it (its collision object: x 480..642,
+        // z 16..51), an aisle 30-35 wide each side of it, a doorway at its west end and the stained-glass wall at its east
+        // end. A fixed view (the roof's way) from the north aisle's east end looking west down the aisle, the table on one
+        // side. survch2b (user: "make sure they can't walk through the table"): the creatures walk straight lines to the
+        // game's attack places in front of the camera and ignore the table (a first view along the table had those places
+        // on it: 21996 samples inside its box); the camera and every spawn are in the north aisle, so each walk and each
+        // attack place is on the aisle's floor (z 51..85, y -122)
+        // arena2b (user 2026-12-17: "I expected the player in the middle, where the zombies can walk from the left side
+        // of the table or the right side or both"): the camera in the middle of the east end (z 34, the table's and the
+        // hall's middle) looking west along the table, an aisle each side of it. The walls and the table do not stop a
+        // creature (straight lines), so each creature of a lane (the south aisle, z -15..16, to the player's left; the
+        // north aisle, z 51..85, to the right) first walks the aisle to its east end (the lane's via place, past the
+        // table's end x 642) and only then straight to the player, kept on the aisle's floor band on the way. The rounds'
+        // sides: left, right or both (survival.cpp spawnOne)
+        {"dining", "Chapter 2: the dining hall", 1, 12, 2, survivalWalkers(),
+         {{{490, -122, 2}}, {{515, -122, -3}}, {{540, -122, 4}}, {{556, -122, 0}},
+          {{490, -122, 66}}, {{515, -122, 71}}, {{540, -122, 64}}, {{556, -122, 68}}}, {}, -1, -1, 0,
+         {676.0f, -105.0f, 34.0f, 480.0f, -115.0f, 34.0f},
+         {{656, 2, -12, 12}, {656, 2, -12, 12}, {656, 2, -12, 12}, {656, 2, -12, 12},
+          {656, 66, 55, 81}, {656, 66, 55, 81}, {656, 66, 55, 81}, {656, 66, 55, 81}}},
     };
     return k;
+}
+
+std::vector<SurvivalArena>& survivalArenaStore()
+{
+    // survmenu: in chapter order (the table above is in the order they were made), each with the name its chapter's page shows
+    static std::vector<SurvivalArena> k = []() {
+        std::vector<SurvivalArena> v = builtinArenas();
+        std::stable_sort(v.begin(), v.end(), [](const SurvivalArena& a, const SurvivalArena& b) { return a.chapter < b.chapter; });
+        for (SurvivalArena& a : v)   // (the walkers' tilt per arena, as hard as its own types made it: the balance runs)
+        {
+            const bool court = !std::strcmp(a.key, "courtyard"), roof = !std::strcmp(a.key, "roof");
+            a.heavy = court ? -2 : roof ? 4 : 1;
+            a.oneHitWeight = roof ? 2 : 8;
+        }
+        for (SurvivalArena& a : v)
+            a.shortName = !std::strcmp(a.key, "courtyard") ? "The courtyard" : !std::strcmp(a.key, "dining") ? "The dining hall"
+                          : !std::strcmp(a.key, "platform") ? "The platform" : "The balcony terrace";
+        return v;
+    }();
+    return k;
+}
+const std::vector<SurvivalArena>& survivalArenas() { return survivalArenaStore(); }
+
+std::vector<int> survivalArenasOfChapter(int chapter)
+{
+    std::vector<int> r;
+    const auto& a = survivalArenaStore();
+    for (size_t i = 0; i < a.size(); ++i)
+        if (chapter == 0 ? a[i].custom : (!a[i].custom && a[i].chapter == chapter - 1))
+            r.push_back(int(i));
+    return r;
 }
 
 int survivalArenaParse(const std::string& v)
@@ -138,11 +252,15 @@ const std::vector<SurvivalCut>& survivalCuts()
         {52, "Disiprin", 2, 0, 160},
         {12, "Debu", 5, 0, 220},
         {56, "Neozom", 6, 0, 120},
-        {10, "Syndy", 7, 29, 180, 1},
+        {10, "Syndy", 7, 29, 180, 1, 32},   // (user 2026-12-30: "theres a buff ccraeture who uses a sledgehammer. maybe you can learn from him")
         {66, "Baba", 3, 29, 140},
+        {kMrgType, "MrG", 2, kMrgDonor, 320},   // (game/mrg_moves.h: Simon's mind, his own moves)
+        {kLubinType, "Lubin", 2, 0, 200},       // (no walker: an agile one, kind 70, as Drake: spawnAgile)
     };
     return k;
 }
+
+constexpr uint32_t kSyndyType = 10;
 
 // the cut creatures' borrowed tables and damage rows (written into the program ROM image, set back by
 // Runtime::survival_restore): Survival's start (and the other modes' placed cut creatures)
@@ -153,25 +271,42 @@ void survivalCutTables(Runtime& rt)
     // where Disiprin's, Debu's and Neozom's are set like any standard creature's)
     for (const SurvivalCut& c : survivalCuts())
         if (c.donor != 0)
-            for (const uint32_t table : {G::enemy_motion_lists, G::enemy_attacks, G::enemy_attack_choice, G::enemy_death_motions}) {
+            for (const uint32_t table : {G::enemy_motion_lists, G::enemy_attacks, G::enemy_attack_choice, G::enemy_death_motions, G::enemy_hit_motions}) {
                 const uint32_t at = table + 4 * uint32_t(c.type);
                 rt.survivalPatches_.push_back({at, rt.mem.u32(at)});
-                rt.mem.set32(at, rt.mem.u32(table + 4 * uint32_t(c.donor)));
+                const bool fight = table != G::enemy_death_motions;   // (how it stands, walks, strikes and takes a hit)
+                static const bool his = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "syndyaxe");   // (testing: Cyril's axe blows, as before)
+                rt.mem.set32(at, rt.mem.u32(table + 4 * uint32_t(fight && c.fights && !his ? c.fights : c.donor)));
             }
-    // their floor shadows (user 2026-11-05: "the hammer lady's shadow is just a squished-down Y level of her"): part_draw's
-    // shadow pass (0x36240, flags2 bit 1) draws, under the shadow projection (stored matrix 3), the model of the part's
-    // role from the type's shadow table (0x14BA80: the low-polygon dark `_DD` / `*kage` copies), or, where the type has
-    // no table, the part's own textured model squashed onto the floor. Syndy's word is 0 (as the cut MrG's and the
-    // Hangedman's / Hermit's types), so she cast a flat copy of herself; every creature that shares her 17-role tree
-    // (Sam, Neil, Gilmore, ...) has the zombies' table 0x14A730 (ff_*_DD), which her donor's word gives her: the same
-    // shadow, by her own pose, as the others (docs/survival.md "Cut creatures")
+    // Gilmore's hammer set has no blow for a creature without arms (choice 6 of the rows 6 and 7, an empty record: he stops acting
+    // before, enemy_main): Syndy goes on, and stood in motion 0 with it. She throws herself at the player as with one arm (3)
+    if (static const bool none = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "syndyarmless"); !none) {   // (testing: as before)
+        const uint32_t set = rt.mem.u32(rt.mem.u32(G::enemy_attacks + 4 * 32) + 4 * 1), from = set + 3 * 24, to = set + 6 * 24;
+        if (rt.mem.u32(to) == 0)
+            for (uint32_t k = 0; k < 24; k += 4) {
+                rt.survivalPatches_.push_back({to + k, rt.mem.u32(to + k)});
+                rt.mem.set32(to + k, rt.mem.u32(from + k));
+            }
+    }
+    // Syndy falls as Disiprin does, one of the game's five falls at random (her donor's word; user 2026-12-28), fitted to her
+    // (game/syndy_fall.h). Testing: HOTD_SURVIVAL_MUTANT=syndyfall, a fall that is none of them; HOTD_SURVIVAL_SYNDY_FALL=n, that one
+    if (static const bool wrong = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "syndyfall"); wrong)
+        rt.mem.set32(G::enemy_death_motions + 4 * kSyndyType, 562);
+    if (const char* f = survivalEnv("SYNDY_FALL"))
+        rt.mem.set32(G::enemy_death_motions + 4 * kSyndyType, uint32_t(std::atoi(f)));
+    cutShadowModels(rt);   // their floor shadows (game/own_shadow.h)
+    // their ankles' mark (assets/arcade_anim.h unmarkedAnkle)
     for (const SurvivalCut& c : survivalCuts()) {
-        constexpr uint32_t kShadowModels = 0x14BA80;
-        const uint32_t at = kShadowModels + 4 * uint32_t(c.type), donor = kShadowModels + 4 * uint32_t(c.donor);
-        if (c.donor != 0 && rt.mem.u32(at) == 0 && rt.mem.u32(donor) != 0) {
-            rt.survivalPatches_.push_back({at, rt.mem.u32(at)});
-            rt.mem.set32(at, rt.mem.u32(donor));
-        }
+        std::function<void(uint32_t, int)> node = [&](uint32_t a, int depth) {
+            if (!rt.mem.mapped(a + 0x18) || depth > 16) return;
+            if (const uint32_t flag = rt.mem.u32(a + 0x10); unmarkedAnkle(c.type, int(rt.mem.u32(a + 0x14))) && (flag & 1) == 0) {
+                rt.survivalPatches_.push_back({a + 0x10, flag});
+                rt.mem.set32(a + 0x10, flag | 1u);
+            }
+            for (uint32_t i = 0, n = std::min(rt.mem.u32(a + 0x18), 16u); i < n; ++i) node(rt.mem.u32(a + 0x1C + 4 * i), depth + 1);
+        };
+        
+        if (const uint32_t root = rt.mem.u32(G::creature_type_headers + 4 * uint32_t(c.type)); root != 0) node(root, 0);
     }
     // their damage (user 2026-11-03: Syndy, the tall woman with the mallet, could not be hurt; Baba's body "glitched out"
     // when shot; docs/survival.md "Cut creatures"). The per-type part tables (part_hit, damage.cpp) for the two:
@@ -200,6 +335,153 @@ void survivalCutTables(Runtime& rt)
             patch(at, rt.mem.u32(at) | 0x00FF0000u);
             patch(at + 4, rt.mem.u32(at + 4) & 0xFFFFFF00u);
         }
+    }
+    mrgTables(rt);
+    cutGoreTables(rt);   // arms, hands and heads that come off
+}
+
+// survplay (user 2026-12-17: "the runners are too fast, nerf them"): a runner's dash (sub-state 2) moves the creature by its
+// dash motion's own steps (the motion lists' speed word is 0: the walk is the animation's), so there is no speed to
+// change: each frame the step a runner made (its place since the last frame, in x and z) is kept kRunnerScale of, the
+// rest taken back. Only a plain step (under 5 units: not a jump, a lane's steering or a push) and only the runners'
+// sub-state 2 of the standard creatures (routine enemy_main)
+void SurvivalMode::slowRunners(Runtime& rt)
+{
+    for (Mine& m : mine) {
+        if (m.serial == 0 || m.dog || rt.mem.u32(m.task + 8) != m.serial) {
+            m.haveLast = false;
+            continue;
+        }
+        port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+        if (m.haveLast && e.routine == A::F::enemy_main && e.substate == 2) {
+            const float dx = e.pos[0] - m.last[0], dz = e.pos[2] - m.last[1];
+            if (dx * dx + dz * dz < 25.0f) {
+                e.pos[0] = m.last[0] + dx * kRunnerScale;
+                e.pos[2] = m.last[1] + dz * kRunnerScale;
+            }
+        }
+        m.last[0] = e.pos[0], m.last[1] = e.pos[2], m.haveLast = true;
+    }
+}
+
+// the axe throwers (user 2026-12-27: "make the creatures immune", the answer: always): only their axes can be shot
+bool SurvivalMode::immune(const Runtime& rt, uint32_t obj) const
+{
+    if (!active() || !axes())
+        return false;
+    // (testing: HOTD_SURVIVAL_MUTANT=axehurt, the immunity check's mutant)
+    static const bool hurt = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "axehurt");
+    for (const Mine& m : mine)
+        if (m.type == 29 && m.task == obj && m.serial != 0 && rt.mem.u32(obj + 8) == m.serial)
+            return !hurt;
+    return false;
+}
+
+// .. and in the axe and slug rounds the camera stays on the middle of the arena: every creature gives it the same look
+// point. The axe throwers: at chest height, while they stand and throw and while they walk off (user 2026-12-27: "dont
+// move the camera when they walk away"). The Murrers keep no look point of their own (without one the camera turned away
+// from them, to the world's origin): low and near, ahead
+void SurvivalMode::holdLook(Runtime& rt)
+{
+    // (testing: the camera checks' mutants: HOTD_SURVIVAL_MUTANT=axecam, it follows the throwers; nolook, no look point
+    // for the Murrers)
+    static const bool follow = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "axecam");
+    static const bool nolook = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "nolook");
+    if (slugs() && nolook)
+        return;
+    float focus[3] = {0, 0, 0};
+    for (const Point& q : points)
+        for (int k = 0; k < 3; ++k)
+            focus[k] += q.pos[k] / float(points.size());
+    if (slugs()) {
+        const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+        const float dx = focus[0] - cx, dz = focus[2] - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
+        focus[0] = cx + dx / d * kMurrerLook, focus[2] = cz + dz / d * kMurrerLook;
+        focus[1] = rt.mem.f32(G::floor_y) + 6.0f;
+    } else {
+        focus[1] += kSwingFocus;
+    }
+    const int kind = slugs() ? 6 : 29;
+    for (const Mine& m : mine) {
+        if (m.serial == 0 || m.type != kind || m.gone || rt.mem.u32(m.task + 8) != m.serial)
+            continue;
+        const port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+        if (axes() && e.life <= 0)
+            continue;
+        const float his[3] = {e.pos[0], e.pos[1] + kSwingFocus, e.pos[2]};
+        cameraOn(rt, m.task, axes() && follow ? his : focus);
+    }
+}
+
+// Harris (the iron-ball swinger): Survival moves him. In a room of its own his kit walks on its heading's step and his
+// throws and the hits push him about: over minutes he walked off the picture and on for good (seen: 64000 units away,
+// the round never over). So while he walks (in, or again after a hit) he goes straight to his place at the walk's pace,
+// and while he swings and throws he stays where he stopped. Without his ball (a standard creature) he is the game's again
+void SurvivalMode::holdSwingers(Runtime& rt)
+{
+    // with several, the camera follows one: the one throwing, else the one whose throw comes first. He may not throw
+    // until he is on the picture (he threw from off it: a hit nobody could stop)
+    uint32_t lead = 0;
+    int soonest = INT32_MAX;
+    for (const Mine& m : mine) {
+        if (m.serial == 0 || !survivalSwinger(m.type) || rt.mem.u32(m.task + 8) != m.serial)
+            continue;
+        const port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+        if (e.life <= 0)
+            continue;
+        const int due = e.routine == F::iron_ball_attack || e.routine == F::iron_ball_pull_back ? -1
+                        : e.routine == F::iron_ball_swing_wait ? std::max(0, rt.mem.at<int32_t>(m.task + 0x2EC))
+                                                               : INT32_MAX;
+        if (due < soonest)
+            soonest = due, lead = m.task;
+    }
+    for (Mine& m : mine) {
+        if (m.serial == 0 || !survivalSwinger(m.type) || rt.mem.u32(m.task + 8) != m.serial)
+            continue;
+        port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+        const bool alive = e.life > 0;
+        const bool walking = alive && e.routine == F::kind32_walk;
+        const float goalX = m.aim[0], goalZ = m.aim[1];
+        const bool throwing = alive && (e.routine == F::iron_ball_swing_wait || e.routine == F::iron_ball_attack || e.routine == F::iron_ball_pull_back);
+        const int now = walking ? 1 : throwing ? 2 : 0;
+        // the point the camera looks at for an attack place's holder (+0x2D4: the game's standard creatures keep it, this
+        // kit does not): without it the camera turned up and away and stayed there, the man below the picture and
+        // nothing to shoot (seen: the platform, 87 lives lost to one)
+        if (alive) {
+            const port::a::Enemy& seen = lead != 0 ? rt.mem.at<port::a::Enemy>(lead) : e;
+            const float focus[3] = {seen.pos[0], seen.pos[1] + kSwingFocus, seen.pos[2]};
+            cameraOn(rt, m.task, focus);
+        }
+        // the swing wait's count (+0x2EC, its step +0x66) kept short of the throw while he is off the picture
+        if (alive && e.routine == F::iron_ball_swing_wait) {
+            // (by his view position in the game's memory, the arcade's zoom: the drawn camera is not in the rollback's
+            // snapshot, and judged by it two PCs parted online)
+            const float ahead = e.view_pos[2];
+            const bool seenNow = ahead > 1.0f && std::abs(e.view_pos[0]) * 496.0f <= kSwingSeenX * ahead &&
+                                 std::abs(e.view_pos[1] + kSwingFocus) * 496.0f <= kSwingSeenY * ahead;
+            if (!seenNow) {
+                rt.mem.set32(m.task + 0x2EC, uint32_t(std::max(2, int(rt.mem.at<int32_t>(m.task + 0x2EC)) + 1)));
+                rt.mem.at<int16_t>(m.task + 0x66) = 0;
+            }
+        }
+        // at his place: the kit's own turn to swinging (its record's distance, +0x14, read every frame of the walk)
+        // (by where Survival holds him, not by where his own walk step has just put him: a step of more than 1 along x and z
+        // together never read as there, and he walked at his place for good without ever throwing)
+        if (walking && m.held == 1 && std::abs(m.aim[0] - m.hold[0]) + std::abs(m.aim[1] - m.hold[1]) < 1.0f)
+            rt.mem.set32(rt.mem.u32(m.task + 0x368) + 0x14, std::bit_cast<uint32_t>(10000.0f));
+        if (now != 0 && now == m.held) {
+            const float dx = goalX - m.hold[0], dz = goalZ - m.hold[1], d = std::sqrt(dx * dx + dz * dz);
+            if (walking && d > 0.0f) {
+                const float step = std::min(d, kSwingPace);
+                m.hold[0] += dx / d * step, m.hold[1] += dz / d * step;
+            }
+            e.pos[0] = m.hold[0], e.pos[2] = m.hold[1];
+        } else {
+            m.hold[0] = e.pos[0], m.hold[1] = e.pos[2];
+        }
+        if (walking)   // (facing where he goes)
+            e.ang[1] = int32_t(std::lround(-std::atan2(goalX - e.pos[0], goalZ - e.pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF;
+        m.held = now;
     }
 }
 
@@ -255,9 +537,13 @@ uint64_t SurvivalMode::digest() const
         mix(e.freeAt);
     }
     two(dogWave, dogRounds);   // (survdogs: the dogs' rounds, their stream, Max Ammo)
+    two(fallGap, fallDropped);
+    two(fallGroup, fallRounds);
     two(dogSpawned, dogKilled);
     two(dogStalled, refills);
     mix(dogRng_);
+    mix(kindRng_);
+    mix(uint64_t(axesShot));
     for (const Mine& m : mine)
         mix(uint64_t(m.dog));
     return h;
@@ -289,6 +575,8 @@ void SurvivalMode::begin(int arenaIndex)
     // survdogs: the first dogs' round 7 or 8, from a stream of its own ("DOGS" over the seed: the same seed, the same
     // rounds; the director's draws untouched). Testing: HOTD_SURVIVAL_DOG_WAVE=n the first one at round n
     dogRng_ = seed ^ 0x444F4753u;
+    kindRng_ = seed ^ 0x4B494E44u;   // ("KIND")
+    lastKind = -1;
     dogWave = dogNext();
     if (const char* d = survivalEnv("DOG_WAVE"); d && std::atoi(d) >= 1)
         dogWave = std::atoi(d);
@@ -324,9 +612,10 @@ void SurvivalMode::startGame(Runtime& rt, int players)
         rt.mem.set32(kBodyTable + i, 0);
     rt.extraBodyTable = kBodyTable;
     rt.extraBodySlots = std::max(0, maxAlive + 8 - 14);   // (+8: corpses, the uncaptured, the players' own)
+    rt.freeBlendTo = true;   // survcrash: no pose block lost per body (game.h freeBlendTo: the heap ran out at round ~25)
     // survdogs: the dogs' record copies (outside the original map, as the body table; in the snapshots: mem's regions)
     if (!rt.mem.mapped(kDogRecs))
-        rt.mem.map(kDogRecs, kDogRecSize * kDogRing);
+        rt.mem.map(kDogRecs, kDogRecSize * (kDogRing + kMonkeyRing + kBatRing + kAxeRing + kSwingRing) + kMurrerRecSize * kMurrerRing + 0x400);
     for (uint32_t i = 0; i < kDogRecSize * kDogRing; i += 4)
         rt.mem.set32(kDogRecs + i, 0);
     // from the event's section 0 (its BGTB / GGCOL: the room's draw zone and colours), as Boss Mode starts (bossbug)
@@ -472,6 +761,7 @@ bool SurvivalMode::eventFrame(Runtime& rt)
             points.clear();
             for (const auto& d : ar.doors) {
                 Point q{};
+                q.lane = ar.lanes.empty() ? -1 : int(points.size());
                 q.pos[0] = d[0], q.pos[1] = d[1], q.pos[2] = d[2];
                 // the game's heading: 0x10000 a turn, 0 = +z, a quarter turn = -x (the records' own: ENTB3's +0x2C)
                 q.ang[1] = int32_t(std::lround(-std::atan2(cx - d[0], cz - d[2]) / 6.2831853 * 65536.0)) & 0xFFFF;
@@ -585,6 +875,15 @@ bool SurvivalMode::eventFrame(Runtime& rt)
         if (rt.mem.u32(G::camera_drive_flag) != 7)
             rt.mem.set32(G::camera_drive_flag, 3);
     }
+    if (phase == Wave)
+        steerLanes(rt);   // (arena2b: the dining hall's lanes; the other arenas have none)
+    if (phase == Wave)
+        slowRunners(rt);
+    if (phase == Wave)
+        holdSwingers(rt);
+    if (phase == Wave && (axes() || slugs()))
+        holdLook(rt);
+    holdFallers(rt);
     // developer (arenas: judging an arena by numbers, scratch arenas.py): HOTD_SURVIVAL_DUMP=<file> writes, 30 frames
     // into the first break (the camera settled, the view drawn), the camera's place and view matrix, the spawn points
     // and the stage's walls / floors near the camera (the Ragdoll mod's, the view builds them with --render); then
@@ -597,6 +896,8 @@ bool SurvivalMode::eventFrame(Runtime& rt)
             for (const float v : rt.camera)
                 std::fprintf(df, " %g", v);
             std::fprintf(df, "\n");
+            for (uint32_t s = 0; s < 6; ++s)   // (arena2b: the attack places, camera + offset)
+                std::fprintf(df, "slot %u %g %g\n", s, rt.mem.f32(G::attack_slots + s * 0x14 + 8), rt.mem.f32(G::attack_slots + s * 0x14 + 16));
             for (const Point& p : points)
                 std::fprintf(df, "pt %g %g %g %d %d %d\n", p.pos[0], p.pos[1], p.pos[2], p.ang[1], p.kind, p.type);
             const RagdollWalls* w = rt.ragdollWorld ? rt.ragdollWorld() : nullptr;
@@ -729,15 +1030,34 @@ bool SurvivalMode::eventFrame(Runtime& rt)
         }
     // a round (Call of Duty Zombies: the creatures come one by one, a few at once, the gap shrinking each round; rounds
     // 1-3 gentle: 2, 3, 4 at once)
-    const int cap = std::min(maxAlive, special == 1 ? 4 + wave : wave <= 3 ? 1 + wave : 2 + wave);
-    if (dogs()) {
+    const int cap = std::min(maxAlive, slugs() ? 3 + players_ : special == 1 ? 4 + wave : wave <= 3 ? 1 + wave : 2 + wave);
+    // (survival2: a monkey shot in the air is not bounced off a room box the arena has not: game/survival_room.h. In every round: the
+    // cut Lubin falls by the same code, and a hit in the head or chest put him at the world's middle, 1167 units away)
+    if (static const bool shut = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "lubinroom"); monkeys() || !shut)
+        survivalOpenRoom(rt.mem);
+    if (dogs() || monkeys() || bats() || axes() || harrisRound() || fallRound()) {
         // survdogs: the dogs come in twos and threes, a few at once (2 + the round's number among the dogs' rounds +
         // the players, at most 8: the original's 14 body slots, where its pack list looks), a gap of 0.6-1.6 s
-        const int dogCap = std::min({maxAlive, 8, 2 + dogRounds + players_});
-        if (toSpawn > 0 && --spawnTimer <= 0 && alive < dogCap && !points.empty()) {
-            spawnDog(rt);
+        // (survival2: the axe throwers: fewer at once, two in the first round with one player, at most 5)
+        const int dogCap = fallRound() ? kFallGroup : harrisRound() ? std::min({maxAlive, 7, (players_ > 2 ? 7 : 4) + (dogRounds > 1 ? 1 : 0)}) : axes() ? std::min(maxAlive, players_ > 1 ? 6 : 4) : bats() ? std::min(maxAlive, kBatAtOnce) : std::min({maxAlive, 8, 2 + dogRounds + players_});
+        int busy = alive;
+        if (fallRound())   // (a place is free once its one is shot or has hit)
+            busy = int(std::count_if(mine.begin(), mine.end(), [&](const Mine& m) { return fallerLives(rt, m); }));
+        if (toSpawn > 0 && (fallRound() ? fallGap == 0 : --spawnTimer <= 0) && busy < dogCap - (axes() ? 1 : 0) && !points.empty()) {
+            if (monkeys()) spawnMonkey(rt); else if (bats()) spawnBat(rt); else if (axes()) { const int left = toSpawn; spawnThrower(rt); if (toSpawn > 0) spawnThrower(rt); axeWaits = toSpawn == left; } else if (harrisRound()) spawnHarris(rt); else if (fallRound()) spawnFaller(rt); else spawnDog(rt);
             spawnTimer = std::max(20, 50 - 5 * dogRounds) + rand(60);
+            if (axes())   // (the next pair while the last one walks off; both places still taken: soon again)
+                spawnTimer = axeWaits ? 10 : std::max(120, 210 - 30 * dogRounds) + rand(40);
+            if (bats())   // (several in the air at once)
+                spawnTimer = 20 + rand(25);
+            if (harrisRound() && players_ > 2)   // (three or four: they come together)
+                spawnTimer = 10 + rand(20);
+            if (fallRound())
+                spawnTimer = kRushGap + rand(kRushSpread);
         }
+        for (const Mine& m : mine)   // (survival2: a running-in dog must not stand looking around: game/survival_dogs.h)
+            if (m.dog && m.serial != 0 && rt.mem.u32(m.task + 8) == m.serial)
+                survivalDogRunIn(rt.mem, m.task);
         // a dog that never came in (stuck in an entrance or circling for good: the camera never moves here) is ended
         // after 60 s by the game's own death (its hit points 0), so the round never stalls
         for (const Mine& m : mine)
@@ -752,23 +1072,31 @@ bool SurvivalMode::eventFrame(Runtime& rt)
                 }
             }
     } else if (toSpawn > 0 && --spawnTimer <= 0 && alive < cap && (!points.empty() || !entries.empty())) {
-        spawnOne(rt);
-        spawnTimer = std::max(12, int(80.0 * std::pow(0.93, double(wave - 1)))) + rand(20);
+        if (slugs()) spawnSlug(rt); else spawnOne(rt);
+        spawnTimer = slugs() ? 20 + rand(20) : std::max(12, int(80.0 * std::pow(0.93, double(wave - 1)))) + rand(20);
     }
-    if (toSpawn == 0 && alive == 0) {
+    // (one made just now is not in the game's count yet: without this the round was over as its last one appeared, which
+    // then came down in the shop with the camera on it: user 2026-12-27. Testing: HOTD_SURVIVAL_MUTANT=earlyclear)
+    static const bool early = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "earlyclear");
+    const bool newborn = !early && std::any_of(mine.begin(), mine.end(), [&](const Mine& m) {
+        return m.serial != 0 && rt.frameCount - m.born < kNewborn && rt.mem.u32(m.task + 8) == m.serial && rt.mem.at<port::a::Enemy>(m.task).life > 0;
+    });
+    if (toSpawn == 0 && alive == 0 && !newborn) {
         // the round is cleared: no free life (survival2). survdogs (user 2026-11-10, "Only dog rounds"): Max Ammo after
         // a dogs' round and no other (the runners' / brutes' rounds gave it until then): every weapon each player in
         // play holds, its magazine and reserve full; the game's own item pick-up sound (as a buy's)
         std::string s = lang::fmt("ROUND {n} CLEARED", {{"n", std::to_string(wave)}});
-        if (dogs()) {
+        if (specialRound()) {
             for (int p = 0; p < rt.seat_count() && p < 4; ++p)
                 if (rt.mem.at<port::a::Player>(rt.player_rec(p)).state == 5) {
                     rt.weapons.refill(rt, p, -1);
                     ++refills;
                 }
             s += "  " + lang::tr("MAX AMMO");
+            if (survivalEnv("CHECK"))
+                survivalCheckCleared(*this, rt);
             rt.sound_cue(0xA01351);
-            dogKilled += waveTotal;   // (every dog of the round dead: shot, or the stall guard's, counted apart)
+            dogKilled += dogs() ? waveTotal : 0;   // (every dog of the round dead: shot, or the stall guard's, counted apart)
         }
         // the weapons are kept after a round (the user, 2026-11-04): what each seat holds now, checked at the next start
         for (int p = 0; p < 4; ++p) {
@@ -789,6 +1117,14 @@ bool SurvivalMode::eventFrame(Runtime& rt)
         if (const char* pts = survivalEnv("POINTS"))   // testing (the shop's pictures): seat p has n x (4 - p) / 4 points
             for (int p = 0; p < 4; ++p)
                 seat[p].points = std::max(0, std::atoi(pts)) * (4 - p) / 4;
+        if (rt.log && !survivalArenas()[size_t(arena)].lanes.empty())
+            rt.log("survival: round " + std::to_string(wave) + " sides " + std::to_string(sideWave[0]) + "/" + std::to_string(sideWave[1]));
+        if (rt.log) {
+            std::string tc;
+            for (const auto& [ty, n] : waveTypes)
+                tc += " " + std::to_string(ty) + ":" + std::to_string(n);
+            rt.log("survival: round " + std::to_string(wave) + " types" + tc);
+        }
         if (rt.log)
             rt.log("survival: round " + std::to_string(wave) + " cleared at frame " + std::to_string(rt.frameCount) + " (peak " +
                    std::to_string(peakAlive) + ")");
@@ -855,17 +1191,45 @@ void SurvivalMode::startWave(Runtime& rt)
         count = count * 3 / 4;
     else if (special == 2)
         count = std::max(4, count / 2);
-    // survdogs: the dogs' round (it takes the place of a runners' / brutes' one on the same round): 6 dogs for one
-    // player the first time, 2 more each time after, + half for each other player (fast: far fewer than a round's
-    // creatures), at most 40; the next one 7 or 8 rounds on
+    // survdogs: the dogs' round (it takes the place of a runners' / brutes' one on the same round): 10 to 15 of
+    // them (specialCount); the next one 7 or 8 rounds on
     if (wave >= dogWave) {   // (>=: HOTD_SURVIVAL_START_WAVE may start past it)
-        special = kDogs;
         ++dogRounds;
-        count = std::min(40, int((6.0 + 2.0 * (dogRounds - 1)) * (1.0 + 0.5 * double(std::clamp(players_, 1, 4) - 1)) + 0.5));
+        // (survival2: the dogs, the slugs, the monkeys, the bats, the axe throwers, at random from the seed, never the same twice in a row;
+        // testing: HOTD_SURVIVAL_SPECIAL_KIND=n: in turn from n)
+        static const int turn0 = survivalEnv("SPECIAL_KIND") ? std::atoi(survivalEnv("SPECIAL_KIND")) : -1;
+        const int turn = turn0 >= 0 ? (dogRounds - 1 + turn0) % kKinds : nextKind(kindRng_, lastKind, kKinds);
+        lastKind = turn;
+        special = turn == 0 ? kDogs : turn == 1 ? kSlug : turn == 2 ? kMonkey : turn == 3 ? kBat : turn == 4 ? kAxe : turn == 5 ? kHarris : kFalling;
+        // (user 2026-12-24: the bats the top of 10-15; the monkeys 6 to 8, one more every other step of the others' count)
+        count = bats() ? 15 : specialCount(dogRounds, players_);
+        fallRounds += fallRound() ? 1 : 0;
+        if (axes())   // (user 2026-12-28: "a little too long": always the fewest, and the pairs come closer after each other)
+            count = 10;
+        if (axes())
+            count &= ~1;   // (they come in pairs)
+        if (monkeys())
+            count = std::min(8, 6 + (count - 10) / 2);
+        if (const char* n = monkeys() ? survivalEnv("MONKEYS") : nullptr)   // (testing: the count check's mutant)
+            count = std::max(1, std::atoi(n));
         dogWave = wave + dogNext();
     }
     waveTotal = toSpawn = count;
+    plan.clear();
+    if (special < kDogs)
+        for (int i = 0; i < count; ++i) {
+            Planned q{0, false};
+            q.type = pickType(rt, q.cut);
+            plan.push_back(q);
+        }
+    sideWave[0] = sideWave[1] = 0;
+    waveTypes.clear();
     spawnTimer = 30;
+    fallDropped = fallGroup = 0;
+    // (the round's name first, the camera going up meanwhile, then the first one: user 2026-12-27. Testing:
+    // HOTD_SURVIVAL_MUTANT=falltext, as before: under the text)
+    static const bool under = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "falltext");
+    fallGap = !fallRound() ? 0 : under ? 60 : kRoundText + 5;
     phase = Wave;
     WaveStat st;
     st.wave = wave, st.count = waveTotal, st.start = rt.frameCount, st.special = special;
@@ -877,7 +1241,7 @@ void SurvivalMode::startWave(Runtime& rt)
         rt.mem.at<uint16_t>(kRank) = floor;
     std::string s = lang::fmt("ROUND {n}", {{"n", std::to_string(wave)}});
     if (special != 0)
-        s += "  " + lang::tr(special == 1 ? "RUNNERS" : special == 2 ? "BRUTES" : "DOGS");
+        s += "  " + lang::tr(special == 1 ? "RUNNERS" : special == 2 ? "BRUTES" : dogs() ? "DOG ROUND" : slugs() ? "SLUG ROUND" : monkeys() ? "LITTLE CREATURES ROUND" : bats() ? "BAT ROUND" : axes() ? "AXE ROUND" : harrisRound() ? "HARRIS ROUND" : "FALLING EBITAN ROUND");
     // the weapons held at the last clear are still held (the test's kept= check: bought ones may have been added)
     for (int p = 0; p < 4; ++p) {
         unsigned now = 0;
@@ -902,7 +1266,8 @@ void SurvivalMode::startWave(Runtime& rt)
             for (int w = 1; w < kWeapons; ++w)
                 rt.weapons.give(rt, p, w);
     }
-    say(s, 120);
+    say(s, kRoundText);
+    rt.survival_areas();   // (survplay: the special rounds of the small ones: their texture areas and looks)
     // survrevive: the seats that went out are back with the round's banner (half their points, the start lives)
     for (int p = 0; p < rt.seat_count() && p < 4; ++p)
         if (seat[p].out)
@@ -911,8 +1276,15 @@ void SurvivalMode::startWave(Runtime& rt)
         rt.audio->playExtra(survivalSoundDir(), kSurvivalSfx[2], -1, 1.0f, 1.0f);
     if (rt.log)
         rt.log("survival: round " + std::to_string(wave) + " (" + std::to_string(waveTotal) + " creatures" +
-               (special == 1 ? ", runners" : special == 2 ? ", brutes" : dogs() ? ", dogs" : "") + ") at frame " + std::to_string(rt.frameCount) +
-               (dogs() ? ", the next dogs' round " + std::to_string(dogWave) : std::string()));
+               (special == 1 ? ", runners" : special == 2 ? ", brutes" : dogs() ? ", special: dogs" : slugs() ? ", special: slugs" : monkeys() ? ", special: monkeys" : bats() ? ", special: bats" : axes() ? ", special: axes" : harrisRound() ? ", special: Harris" : fallRound() ? ", special: falling Ebitans" : "") + ") at frame " + std::to_string(rt.frameCount) +
+               (specialRound() ? ", the next special round " + std::to_string(dogWave) : std::string()));
+}
+
+// a special round's enemies, whatever their kind (user 2026-12-24: "10-15 enemies similar to dog rounds in cod zombies"): 10 for
+// one player the first time, one more each special round after and for each other player, never over 15
+int SurvivalMode::specialCount(int nth, int players)
+{
+    return std::min(15, 10 + std::max(0, nth - 1) + std::clamp(players, 1, 4) - 1);
 }
 
 // the creatures of a round (Call of Duty Zombies' curve, World at War / Black Ops, from round 10 24 x 0.15 x round),
@@ -949,15 +1321,29 @@ int SurvivalMode::pickType(const Runtime& rt, bool& cut)
     }
     const std::vector<int>& t = survivalArenas()[size_t(arena)].types;
     const int all = int(t.size());
+    const bool walkers = t == survivalWalkers();   // (a custom arena's own list: every type as often)
+    const int heavy = survivalArenas()[size_t(arena)].heavy, one = survivalArenas()[size_t(arena)].oneHitWeight;
+    // one of t[lo] .. t[lo + n - 1], by the walkers' weights
+    const auto from = [&](int lo, int n) {
+        if (!walkers)
+            return t[size_t(lo + rand(n))];
+        int sum = 0;
+        for (int i = lo; i < lo + n; ++i)
+            sum += survivalWalkerWeight(t[size_t(i)], heavy, one);
+        int r = rand(sum), i = lo;
+        while (r >= survivalWalkerWeight(t[size_t(i)], heavy, one))
+            r -= survivalWalkerWeight(t[size_t(i++)], heavy, one);
+        return t[size_t(i)];
+    };
     if (special == 1)   // the runners: the lighter front half of the list
-        return t[size_t(rand(std::max(2, all / 2)))];
+        return from(0, std::max(2, all / 2));
     if (special == 2) {   // the brutes: the heavier back half (and the cut creatures among them)
         if (cutCreatures && !rt.cutMeshesMissing() && rand(100) < 20) {
             cut = true;
             const auto& c = survivalCuts();
             return c[size_t(rand(int(c.size())))].type;
         }
-        return t[size_t(all / 2 + rand(all - all / 2))];
+        return from(all / 2, all - all / 2);
     }
     if (cutCreatures && !rt.cutMeshesMissing() && wave >= 2 && rand(100) < std::min(5 + 2 * wave, 25)) {
         cut = true;
@@ -965,8 +1351,9 @@ int SurvivalMode::pickType(const Runtime& rt, bool& cut)
         return c[size_t(rand(int(c.size())))].type;
     }
     // the early rounds from the front of the list (the weaker types), then all of it
-    const int n = std::clamp(1 + wave, 2, all);
-    return t[size_t(rand(n))];
+    // (walkers: 5 types in round 1, two more a round: all of them from round 13)
+    const int n = walkers ? std::clamp(3 + 2 * wave, 2, all) : std::clamp(1 + wave, 2, all);
+    return from(0, n);
 }
 
 bool SurvivalMode::spawnEntry(Runtime& rt, int life)
@@ -989,6 +1376,7 @@ bool SurvivalMode::spawnEntry(Runtime& rt, int life)
         // (kind 7: the slide's frames at +0x10 of its part, then the jump off; the next copy 60 frames after)
         e.freeAt = rt.frameCount + uint64_t(std::min<uint32_t>(rt.mem.u32(e.rec + 0x24 + 0x10), 600)) + 60;
         mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, e.type, false});
+        ++waveTypes[e.type];
         --toSpawn;
         ++spawned;
         ++entrySpawned;
@@ -1003,7 +1391,9 @@ bool SurvivalMode::spawnEntry(Runtime& rt, int life)
 // on the line to the dog. Its hit points: the story's 1 (every hit kills) in the first dogs' round, then 40 more a time
 void SurvivalMode::spawnDog(Runtime& rt)
 {
-    const Point& p = points[size_t(rand(int(points.size())))];
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    const bool lanes = !ar.lanes.empty() && ar.lanes.size() == points.size();
+    const Point& p = points[size_t(pickPoint())];
     const uint32_t src = kDogSrc[rand(3)];
     const uint32_t rec = kDogRecs + kDogRecSize * (uint32_t(dogSpawned) % kDogRing);
     if (rt.mem.mapped(src) && rt.mem.u32(src) == 97) {
@@ -1016,16 +1406,30 @@ void SurvivalMode::spawnDog(Runtime& rt)
         rt.mem.set32(rec + 0x24, 0x18000200u);
     }
     float pos[3] = {p.pos[0], p.pos[1], p.pos[2]};
-    pos[0] += float(rand(41) - 20);
-    pos[2] += float(rand(41) - 20);
+    // (survplay, user 2026-12-17: "the dogs just spawn on top of you": the dining hall's dogs came in at their lane's via
+    // place, 37 units from the camera. Now at the lane's spawn points as every creature, 150 units out at the table's far
+    // end; their circling point is 40 units from the camera toward the lane's via place (clear of the table), so a dog
+    // runs the aisle's length straight to it, as the story's dogs run 37 units in from their camera stop)
+    float via[2] = {0, 0};
+    if (lanes) {
+        const SurvivalArena::Lane& l = ar.lanes[size_t(p.lane)];
+        via[0] = l.viaX, via[1] = l.viaZ;
+        pos[0] += float(rand(13) - 6);
+        pos[2] += float(rand(13) - 6);
+    } else {   // (user 2026-12-24: far off and in view, not at the spawn places around the camera: time to see them come)
+        aheadOf(rt, points, kDogFar + float(rand(21)), float(rand(31) - 15), pos[0], pos[2]);
+    }
     const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
-    const float dx = pos[0] - cx, dz = pos[2] - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
+    // (the line the circling point is on: to the dog, in a lane its via place)
+    const float dx = (lanes ? via[0] : pos[0]) - cx, dz = (lanes ? via[1] : pos[2]) - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
     for (int i = 0; i < 3; ++i)
         rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
     rt.mem.set32(rec + 0x14, 0);
-    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(cx - pos[0], cz - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
     rt.mem.set32(rec + 0x1C, 0);
-    const float circle[3] = {cx + dx / d * kDogCircle, pos[1], cz + dz / d * kDogCircle};
+    // (each a little to its own side of the line: three waiting dogs stand side by side, not in one heap; a lane has no room)
+    const float apart = lanes ? 0.0f : float(dogSpawned % 3 - 1) * kDogApart;
+    const float circle[3] = {cx + dx / d * kDogCircle - dz / d * apart, pos[1], cz + dz / d * kDogCircle + dx / d * apart};
+    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2((lanes ? circle[0] : cx) - pos[0], (lanes ? circle[2] : cz) - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
     for (int i = 0; i < 3; ++i)
         rt.mem.set32(rec + 0x34 + 4 * uint32_t(i), std::bit_cast<uint32_t>(circle[i]));
     static const int lifeForce = survivalEnv("DOG_LIFE") ? std::atoi(survivalEnv("DOG_LIFE")) : 0;   // (testing)
@@ -1033,9 +1437,317 @@ void SurvivalMode::spawnDog(Runtime& rt)
     const uint32_t t = rt.survival_spawn_record(rec, life);
     const int type = rt.mem.at<uint8_t>(rec + 0x24);
     mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, type, false, true});
+    ++waveTypes[type];
     --toSpawn;
     ++spawned;
     ++dogSpawned;
+}
+
+// the slug round (user 2026-12-27: "i wanted the slugs from chapter 1 and 2. the maggots"): the story's Murrers (creature
+// type 6, BO_molb), its own kind 35 as Chapters 1-2 make them: after its delay one crawls along a spline through two
+// points (here from a spawn point toward the camera, in the dining hall down its lane's aisle) to kMurrerStop in front of
+// it, lunges and leaps at a player, drops back and comes again; one shot kills it (80 points)
+void SurvivalMode::spawnSlug(Runtime& rt)
+{
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    const bool lanes = !ar.lanes.empty() && ar.lanes.size() == points.size();
+    const Point& p = points[size_t(pickPoint())];
+    float pos[3] = {p.pos[0] + float(rand(13) - 6), p.pos[1], p.pos[2] + float(rand(13) - 6)};
+    if (!lanes)   // (user 2026-12-24: from far off and in view, across the picture)
+        aheadOf(rt, points, kSlugFar + float(rand(21)), float(rand(37) - 18), pos[0], pos[2]);
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    const float vx = lanes ? ar.lanes[size_t(p.lane)].viaX : pos[0], vz = lanes ? ar.lanes[size_t(p.lane)].viaZ : pos[2];
+    const float dx = vx - cx, dz = vz - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
+    const float end[2] = {cx + dx / d * kMurrerStop, cz + dz / d * kMurrerStop};
+    const float mid[2] = {lanes ? vx : (pos[0] + end[0]) * 0.5f, lanes ? vz : (pos[2] + end[1]) * 0.5f};
+    if (spawned == 0) {   // (as the story's kind 33, Murrer reset: the ground they drop back onto and regroup on: xmax, xmin, zmax, zmin)
+        const float area[4] = {cx + kMurrerArea, cx - kMurrerArea, cz + kMurrerArea, cz - kMurrerArea};
+        for (int i = 0; i < 4; ++i)
+            rt.mem.set32(G::molb_area + 4 * uint32_t(i), std::bit_cast<uint32_t>(area[i]));
+        rt.mem.set32(G::molb_leaping, 0);
+        rt.mem.set32(G::molb_lunge_target, 0);
+    }
+    const uint32_t rec = kMurrerRecs + kMurrerRecSize * (uint32_t(spawned) % kMurrerRing), own = rec + 0x24;
+    for (uint32_t i = 0; i < kMurrerRecSize; i += 4)
+        rt.mem.set32(rec + i, 0);
+    rt.mem.set32(rec, 35);
+    rt.mem.set32(rec + 4, p.flags & ~(1u << 19));
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
+    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(cx - pos[0], cz - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
+    rt.mem.at<int16_t>(own + 0x1A) = int16_t(1 + rand(40));   // (the story's record: the delay, then the two points)
+    rt.mem.set32(own + 0x1C, std::bit_cast<uint32_t>(mid[0]));
+    rt.mem.set32(own + 0x24, std::bit_cast<uint32_t>(mid[1]));
+    rt.mem.set32(own + 0x28, std::bit_cast<uint32_t>(end[0]));
+    rt.mem.set32(own + 0x30, std::bit_cast<uint32_t>(end[1]));
+    const uint32_t t = rt.survival_spawn_record(rec, 1);
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, 6, false, true});
+    ++waveTypes[6];
+    --toSpawn;
+    ++spawned;
+}
+
+// survival2 (user 2026-12-22): a bat, the story's own kind 68 (as the story makes it: a record whose own part is the wait
+// before the dive and the action 3). User 2026-12-24: it appears straight ahead and far off and flies at a player at once
+// (the wait a few frames: no circling close by), bites once and flies on; one shot drops it (80 points). The arenas have
+// no room box: the air is free
+void SurvivalMode::spawnBat(Runtime& rt)
+{
+    const Point& p = points[size_t(pickPoint())];
+    float x = 0, z = 0;
+    aheadOf(rt, points, kBatFar - float(rand(16)), float(rand(21) - 10), x, z);
+    const float pos[3] = {x, p.pos[1] + float(16 + rand(17)), z};
+    const uint32_t rec = kBatRecs + kDogRecSize * (uint32_t(batSpawned) % kBatRing);
+    for (uint32_t i = 0; i < 0x40; i += 4)
+        rt.mem.set32(rec + i, 0);
+    rt.mem.set32(rec, 68);
+    rt.mem.set32(rec + 4, p.flags & ~(1u << 19));
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
+    rt.mem.at<uint16_t>(rec + 0x24) = uint16_t(1 + rand(3));                                       // (the wait before the dive)
+    rt.mem.at<uint16_t>(rec + 0x26) = 3;                                                          // (the action)
+    const uint32_t t = rt.survival_spawn_record(rec, 1);
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, 68, false, true});
+    ++waveTypes[68];
+    --toSpawn;
+    ++spawned;
+    ++batSpawned;
+}
+
+// survival2 (user 2026-12-22): an axe thrower, the story's own kind 32 kit 2 with Cyril (type 29), made as the story makes
+// him (the own part of Chapter 1's record at 0xE2030): he stands on the line from the camera to a spawn point, throws an
+// axe from each hand (each can be shot out of the air: kAxePoints) and walks off
+void SurvivalMode::spawnThrower(Runtime& rt)
+{
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    const bool lanes = !ar.lanes.empty() && ar.lanes.size() == points.size();
+    const Point& p = points[size_t(pickPoint())];
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    // (user 2026-12-24: far ahead, never close or at the side, and two at once: one a little left, the other a little
+    // right; in the dining hall one over each aisle)
+    const float turn = (axeSpawned % 2 ? 1.0f : -1.0f) * float(lanes ? 18 : 8 + rand(5));
+    float x = 0, z = 0;
+    aheadOf(rt, points, kAxeFar + float(rand(11)), turn, x, z);
+    // (user 2026-12-28: "sometimes they spawn on top of each other": not where one of the pair before still is; the
+    // director tries again shortly. Testing: HOTD_SURVIVAL_MUTANT=axeheap)
+    static const bool heap = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "axeheap");
+    for (const Mine& m : mine)
+        if (!heap && m.type == 29 && m.serial != 0 && rt.mem.u32(m.task + 8) == m.serial) {
+            const port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+            if (std::hypot(e.pos[0] - x, e.pos[2] - z) < kAxeApart)
+                return;
+        }
+    float pos[3] = {x, p.pos[1], z};
+    const float dx = x - cx, dz = z - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
+    const float side = turn;   // (which side of the view he stands on: he walks off that way)
+    const uint32_t rec = kAxeRecs + kDogRecSize * (uint32_t(axeSpawned) % kAxeRing);
+    for (uint32_t i = 0; i < kDogRecSize; i += 4)
+        rt.mem.set32(rec + i, 0);
+    rt.mem.set32(rec, 32);
+    rt.mem.set32(rec + 4, p.flags & ~(1u << 19));
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
+    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(cx - pos[0], cz - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
+    rt.mem.at<uint8_t>(rec + 0x24) = 2;                                                   // (the kit: stands and throws)
+    rt.mem.at<uint16_t>(rec + 0x28) = 29;                                                 // (Cyril)
+    rt.mem.at<uint16_t>(rec + 0x2A) = uint16_t(30 + rand(90));                            // (the wait before the first axe)
+    rt.mem.at<uint16_t>(rec + 0x2C) = uint16_t(std::max(40, 150 - 20 * dogRounds) + rand(40));   // (before the second)
+    rt.mem.at<uint16_t>(rec + 0x30) = 0x80;                                               // (then walks off)
+    // (the walk off's spline: two points to the side he stands on, so he is gone in a few seconds)
+    const float away = side < 0.0f ? -1.0f : 1.0f;
+    const float walk[6] = {pos[0] - away * dz / d * 30.0f, pos[1], pos[2] + away * dx / d * 30.0f,
+                           pos[0] - away * dz / d * 70.0f, pos[1], pos[2] + away * dx / d * 70.0f};
+    for (int i = 0; i < 6; ++i)
+        rt.mem.set32(rec + 0x38 + 4 * uint32_t(i), std::bit_cast<uint32_t>(walk[i]));
+    const int life = std::clamp(int(float(baseLife(29)) * roundHealth(wave) * 0.7f + 0.5f), 1, 30000);
+    const uint32_t t = rt.survival_spawn_record(rec, life);
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, 29, false, true});
+    ++waveTypes[29];
+    --toSpawn;
+    ++spawned;
+    ++axeSpawned;
+}
+
+// survspecial: a monkey, the story's own kind 70 (the agile Saruzou, types 1 and 38, Kage): as the story makes it (ENTBE on a
+// kind 70 record: Runtime::survival_spawn_record) with the set-up 6 (it jumps from the place to a home point, then walks to the
+// player, leaps at him and bites, jumps back, and again: the story's own AI, states 2 / 4 / 5 / 10 / 3; no wall moves, the AI
+// flags +0x2E5 bit 3 only, the arenas have no room box). The home point is kMonkeyHome from the camera on the line to the place
+// (in the dining hall the lane's via place); its hit points the creatures' (baseLife x the round)
+void SurvivalMode::spawnMonkey(Runtime& rt) { spawnAgile(rt, 0, 0); }
+
+// one of the agile ones (type 0: a monkey), whatever its type: the game's kind 70 has a mind for each (Lubin, type 39, is left out of its spawns
+// but not of its code: he fights with his claws as Drake does with his knives)
+void SurvivalMode::spawnAgile(Runtime& rt, int type, int life)
+{
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    const bool lanes = !ar.lanes.empty() && ar.lanes.size() == points.size();
+    const Point& p = points[size_t(pickPoint())];
+    float pos[3] = {p.pos[0] + float(rand(13) - 6), p.pos[1], p.pos[2] + float(rand(13) - 6)};
+    // (user 2026-12-27: none appears right beside a player: far ahead on the picture, never at the spawn places around the
+    // camera. Testing: HOTD_SURVIVAL_MUTANT=beside, the rule's mutant)
+    static const bool beside = survivalEnv("MUTANT") && !std::strcmp(survivalEnv("MUTANT"), "beside");
+    if (beside)
+        aheadOf(rt, points, 24.0f, rand(2) ? 80.0f : -80.0f, pos[0], pos[2]);
+    else   // (the dining hall: over one aisle or the other; its lanes' via places are beside the player)
+        aheadOf(rt, points, kMonkeyFar + float(rand(16)), lanes ? float(monkeySpawned % 2 ? 16 : -16) : float(rand(31) - 15), pos[0], pos[2]);
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    const float vx = pos[0], vz = pos[2];
+    const float dx = vx - cx, dz = vz - cz, d = std::max(1.0f, std::sqrt(dx * dx + dz * dz));
+    const float home[3] = {beside ? pos[0] : cx + dx / d * kMonkeyHome, pos[1], beside ? pos[2] : cz + dz / d * kMonkeyHome};
+    const uint32_t rec = kMonkeyRecs + kDogRecSize * (uint32_t(monkeySpawned) % kMonkeyRing);
+    for (uint32_t i = 0; i < 0x40; i += 4)
+        rt.mem.set32(rec + i, 0);
+    static const int forceType = survivalEnv("MONKEY_TYPE") ? std::atoi(survivalEnv("MONKEY_TYPE")) : 0;   // (testing: every monkey that type)
+    if (type == 0) {
+        type = forceType > 0 ? forceType : rand(3) == 0 ? 38 : 1;   // (Saruzou two in three, Kage the rest)
+        life = std::clamp(int(float(baseLife(type)) * roundHealth(wave) * (type == 38 ? 1.0f : 0.8f) + 0.5f), 1, 30000);
+    }
+    const float hz = std::sqrt((pos[0] - home[0]) * (pos[0] - home[0]) + (pos[2] - home[2]) * (pos[2] - home[2]));
+    const int frames = std::clamp(int(hz / 2.2f), 30, 90);   // (a jump of the story's own set-up 6: 36 frames over its short hops)
+    rt.mem.set32(rec, 70);
+    rt.mem.set32(rec + 4, p.flags & ~(1u << 19));
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
+    rt.mem.set32(rec + 0x14, 0);
+    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(home[0] - pos[0], home[2] - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
+    rt.mem.set32(rec + 0x1C, 0);
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 0x24 + 4 * uint32_t(i), std::bit_cast<uint32_t>(home[i]));   // (the home point: set-up 6's jump target)
+    rt.mem.at<uint16_t>(rec + 0x30) = 0;                    // the wait before the jump (+0x2F4)
+    rt.mem.at<uint16_t>(rec + 0x32) = uint16_t(frames);     // the jump's frames (+0x2F8)
+    rt.mem.at<uint8_t>(rec + 0x34) = uint8_t(type);
+    rt.mem.at<uint8_t>(rec + 0x35) = 6;                     // the set-up: jump to the home point
+    rt.mem.at<uint8_t>(rec + 0x36) = 0x08;                  // AI flags: approach the player (state 2), no wall moves
+    rt.mem.at<uint8_t>(rec + 0x37) = uint8_t(2 + monkeySpawned % 2);   // the creature slot (+0x31C: its state in kind70_slot_state)
+    const uint32_t t = rt.survival_spawn_record(rec, life);
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, type, false, true});
+    ++waveTypes[type];
+    --toSpawn;
+    ++spawned;
+    ++monkeySpawned;
+}
+
+// arena2b: the spawn point of the next creature. An arena with lanes (the dining hall): both aisles in every round (user
+// 2026-12-17: "a wave where all zombies spawn one side is wrong"): the first creature of a round takes a side at random,
+// the second the other one, then at random except that the side 2 behind the other gets the next (never more than 2/3 of
+// a round on one side); the special rounds and the dogs' too. The left is the side of the player's left hand looking
+// down the table
+int SurvivalMode::pickPoint()
+{
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    if (ar.lanes.empty() || ar.lanes.size() != points.size())
+        return rand(int(points.size()));
+    const auto sideOf = [&](size_t i) { return ar.lanes[i].viaZ < ar.view[2] ? 0 : 1; };
+    int side = rand(2);
+    if (sideWave[0] + sideWave[1] == 1)
+        side = sideWave[0] == 1 ? 1 : 0;
+    else if (sideWave[0] - sideWave[1] >= 2)
+        side = 1;
+    else if (sideWave[1] - sideWave[0] >= 2)
+        side = 0;
+    std::vector<int> ok;
+    for (size_t i = 0; i < points.size(); ++i)
+        if (sideOf(i) == side)
+            ok.push_back(int(i));
+    if (ok.empty())
+        return rand(int(points.size()));
+    const int i = ok[size_t(rand(int(ok.size())))];
+    ++sideWave[side];
+    ++sideSpawned[side];
+    return i;
+}
+
+// arena2b: a creature of a lane walks straight lines (the table and the walls do not stop it), so until it reaches its
+// lane's via place (the aisle's east end, past the table's end) it is turned toward that place and held on the aisle's
+// floor band; from there on it walks to the player as the game has it, kept east of the table's end
+void SurvivalMode::steerLanes(Runtime& rt)
+{
+    const SurvivalArena& ar = survivalArenas()[size_t(arena)];
+    if (ar.lanes.empty())
+        return;
+    for (Mine& m : mine) {
+        if (m.lane < 0 || m.serial == 0 || rt.mem.u32(m.task + 8) != m.serial)
+            continue;
+        port::a::Enemy& e = rt.mem.at<port::a::Enemy>(m.task);
+        const SurvivalArena::Lane& l = ar.lanes[size_t(m.lane)];
+        if (!m.viaDone && e.pos[0] >= l.viaX - 6.0f)
+            m.viaDone = true;
+        if (!m.viaDone) {
+            const float z = std::clamp(e.pos[2], l.zLo, l.zHi);
+            if (z != e.pos[2])
+                e.pos[2] = z, ++laneClamps;
+            e.ang[1] = int32_t(std::lround(-std::atan2(l.viaX - e.pos[0], l.viaZ - e.pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF;
+        } else if (e.pos[0] < l.viaX - 10.0f) {
+            e.pos[0] = l.viaX - 10.0f, ++laneClamps;
+        }
+    }
+}
+
+void SurvivalMode::spawnSwinger(Runtime& rt, const Point& p, const float pos[3], int type, int life)
+{
+    const uint32_t rec = kSwingRecs + kDogRecSize * (uint32_t(swingSpawned) % kSwingRing);
+    for (uint32_t i = 0; i < kDogRecSize; i += 4)
+        rt.mem.set32(rec + i, 0);
+    rt.mem.set32(rec, 32);
+    rt.mem.set32(rec + 4, p.flags & ~(1u << 19));
+    for (int i = 0; i < 3; ++i)
+        rt.mem.set32(rec + 8 + 4 * uint32_t(i), std::bit_cast<uint32_t>(pos[i]));
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    // he walks to a place of his own in the middle of the view (from the camera toward the spawn places' centre), so he
+    // throws from in sight and apart from the others: of the places here, one the farthest from theirs (a body and the
+    // ball's swing apart: kSwingApart), at random among those. A lane's are in its own aisle (22-46 aside), farther off: he walks
+    // straight there from his door, not by the lane's via place (20 before the camera: off the picture). {to the side, from the camera}
+    static const float kPlaces[7][2] = {{-18, 54}, {0, 54}, {18, 54}, {-9, 66}, {9, 66}, {-23, 68}, {23, 68}};
+    static const float kLanePlaces[4][2] = {{26, 90}, {32, 102}, {25, 112}, {34, 122}};
+    float mx = 0, mz = 0;
+    for (const Point& q : points)
+        mx += q.pos[0] / float(points.size()), mz += q.pos[2] / float(points.size());
+    const float fx = mx - cx, fz = mz - cz, f = std::max(1.0f, std::sqrt(fx * fx + fz * fz));
+    float mirror = 1.0f;
+    if (p.lane >= 0) {
+        const SurvivalArena::Lane& l = survivalArenas()[size_t(arena)].lanes[size_t(p.lane)];
+        mirror = -fz * (l.viaX - cx) + fx * (l.viaZ - cz) < 0 ? -1.0f : 1.0f;
+    }
+    float tx = 0, tz = 0, best = -1.0f;
+    int ties = 0;
+    for (int k = 0, n = p.lane >= 0 ? 4 : 7; k < n; ++k) {
+        const float* at = p.lane >= 0 ? kLanePlaces[k] : kPlaces[k];
+        const float side = at[0] * mirror, x = cx + fx / f * at[1] - fz / f * side, z = cz + fz / f * at[1] + fx / f * side;
+        float apart = kSwingApart;
+        for (const Mine& m : mine)
+            if (m.serial != 0 && survivalSwinger(m.type) && rt.mem.u32(m.task + 8) == m.serial && rt.mem.at<port::a::Enemy>(m.task).life > 0)
+                apart = std::min(apart, std::sqrt((m.aim[0] - x) * (m.aim[0] - x) + (m.aim[1] - z) * (m.aim[1] - z)));
+        if (apart > best + 0.5f)
+            best = apart, ties = 0;
+        if (apart >= best - 0.5f && rand(++ties) == 0)
+            tx = x, tz = z;
+    }
+    rt.mem.set32(rec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(tx - pos[0], tz - pos[2]) / 6.2831853 * 65536.0)) & 0xFFFF));
+    rt.mem.at<uint8_t>(rec + 0x24) = 4;                    // (the kit: the iron ball)
+    rt.mem.at<uint16_t>(rec + 0x28) = uint16_t(type);
+    rt.mem.at<uint16_t>(rec + 0x2A) = 1;                   // (the swing before the first throw)
+    rt.mem.at<uint16_t>(rec + 0x2C) = players_ == 2 ? 20 : 1;   // (.. before the next ones; two players, longer)
+    rt.mem.at<uint16_t>(rec + 0x2E) = 1;
+    rt.mem.at<uint16_t>(rec + 0x30) = 0x103;               // (walks forward; turns to swinging near the camera:)
+    // (.. nearer than this, +0x14: 0 until holdSwingers finds him at his place)
+    const uint32_t t = rt.survival_spawn_record(rec, life);
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, type, false, false});   // (no lane: straight to his place)
+    mine.back().aim[0] = tx, mine.back().aim[1] = tz;
+    ++waveTypes[type];
+    --toSpawn;
+    ++spawned;
+    ++swingSpawned;
+}
+
+void SurvivalMode::spawnHarris(Runtime& rt)
+{
+    const Point& p = points[size_t(pickPoint())];
+    const int spread = survivalArenas()[size_t(arena)].doors.empty() ? 20 : 8;
+    const float pos[3] = {p.pos[0] + float(rand(2 * spread + 1) - spread), p.pos[1], p.pos[2] + float(rand(2 * spread + 1) - spread)};
+    static const int kTypes[3] = {47, 71, 77};
+    const int type = kTypes[rand(3)];
+    const int life = std::clamp(int(float(baseLife(type)) * roundHealth(wave) * kHarrisLife + 0.5f), 1, 30000);
+    spawnSwinger(rt, p, pos, type, life);
 }
 
 void SurvivalMode::spawnOne(Runtime& rt)
@@ -1043,12 +1755,19 @@ void SurvivalMode::spawnOne(Runtime& rt)
     // survmaps: the arena's entry records first (entryShare %), or when it has no other places
     const SurvivalArena& ar = survivalArenas()[size_t(arena)];
     if (!entries.empty() && (points.empty() || rand(100) < ar.entryShare)) {
-        if (spawnEntry(rt, 2) || points.empty())
+        const bool came = spawnEntry(rt, 2);
+        if (came && !plan.empty())
+            plan.pop_back();
+        if (came || points.empty())
             return;   // (none free and no other places: the next try after the gap)
     }
-    const Point& p = points[size_t(rand(int(points.size())))];
-    bool cut = false;
-    const int type = pickType(rt, cut);
+    const Point& p = points[size_t(pickPoint())];
+    // the round's plan (startWave)
+    if (plan.empty())
+        return;
+    const bool cut = plan.back().cut;
+    const int type = plan.back().type;
+    plan.pop_back();
     int life = baseLife(type);
     if (cut)
         for (const SurvivalCut& c : survivalCuts())
@@ -1067,18 +1786,46 @@ void SurvivalMode::spawnOne(Runtime& rt)
     // walk_variant 1, so it dashes again after each stop: enemy_ai's walkOn): none in rounds 1-3, then a growing share
     // (at most 60 %); in the runners' round every one, with the AI at once. survfix2: 6 / 8 % a round (were 8 / 10:
     // with the counts and the hit points, the lives lost tripled from round 6 to 7)
-    const bool runner = special == 1 || (wave >= 4 && rand(100) < std::min(6 * (wave - 3), 60));
-    if (special == 1 || (wave >= 4 && rand(100) < std::min(8 * (wave - 3), 70)))
+    const bool runner = (special == 1 || (wave >= 4 && rand(100) < std::min(6 * (wave - 3), 60)));
+    if ((special == 1 || (wave >= 4 && rand(100) < std::min(8 * (wave - 3), 70))))
         flags |= 1u << 22;   // AI at once (enemy_take_ai_at_once): no waiting before it comes
     int cutAction = 0;   // (hordepub: a cut creature's own set-up, SurvivalCut::action)
     for (const SurvivalCut& c : survivalCuts())
         if (cut && c.type == type) cutAction = c.action;
+    if (cut && type == kLubinType) {
+        spawnAgile(rt, type, life);
+        mine.back().cut = true;
+        ++cutSpawned;
+        if (!stats.empty())
+            ++stats.back().cut;
+        return;
+    }
+    if (!cut && survivalSwinger(type)) {
+        spawnSwinger(rt, p, pos, type, life);
+        return;
+    }
+    // every one walks in (kind 0): no creature leaps or flies at the player in a normal round (user 2026-12-24: Ebitan A's
+    // leap as the story's kind 11 looked like the falling round's ones flying level)
     const uint32_t t = rt.survival_spawn(0, flags, pos, p.ang, type, cut ? cutAction : baseAction(type), life,
                                       wave >= 3 ? 0 : uint32_t(rand(3)), runner ? 2u : 0u);
-    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, type, cut});
+    mine.push_back({t, rt.mem.u32(t + 8), rt.frameCount, type, cut, false, p.lane});
+    ++waveTypes[type];
     --toSpawn;
     ++spawned;
     fastSpawned += runner ? 1 : 0;
+    // the one-hit ones come as a small group (survivalGroup): the others of it are more of the round
+    for (int i = 1; i < survivalGroup(type) && alive + i < maxAlive; ++i) {
+        const float q[3] = {p.pos[0] + float(rand(2 * spread + 1) - spread), p.pos[1], p.pos[2] + float(rand(2 * spread + 1) - spread)};
+        const uint32_t g = rt.survival_spawn(0, flags, q, p.ang, type, baseAction(type), 1, uint32_t(rand(3)), runner ? 2u : 0u);
+        mine.push_back({g, rt.mem.u32(g + 8), rt.frameCount, type, false, false, p.lane});
+        ++waveTypes[type];
+        ++waveTotal;
+        ++spawned;
+        ++grouped;
+        fastSpawned += runner ? 1 : 0;
+        if (!stats.empty())
+            ++stats.back().count;
+    }
     cutSpawned += cut ? 1 : 0;
     if (cut && !stats.empty())
         ++stats.back().cut;
@@ -1107,11 +1854,43 @@ void SurvivalMode::countMine(Runtime& rt)
     kills = std::max(0, spawned - alive - retiredN);   // (every creature now is Survival's: the ones no longer counted were killed or sent away)
 }
 
+void SurvivalMode::countLeft(const Runtime& rt)
+{
+    if (phase != Wave)
+        return;
+    int n = toSpawn;
+    for (const Planned& q : plan)
+        n += survivalGroup(q.type) - 1;
+    for (Mine& m : mine) {
+        if (m.serial == 0 || rt.mem.u32(m.task + 8) != m.serial)
+            continue;
+        // (some get their hit points from their own set-up: one not yet seen alive still counts; once down, never again)
+        if (rt.mem.at<port::a::Enemy>(m.task).life > 0)
+            m.lived = true;
+        else if (m.lived)
+            m.gone = true;
+        // (a Murrer keeps another word where the hit points are: dead by its routine)
+        if (m.type == 6) {
+            const uint32_t at = rt.mem.at<port::a::Enemy>(m.task).routine;
+            m.gone = m.gone || at == F::kind35_molb_fall || at == F::kind35_molb_dead_wait || at == F::kind35_molb_remove;
+        }
+        n += m.gone ? 0 : 1;
+    }
+    // testing (the check's mutant): the old count
+    if (static const char* const mu = survivalEnv("MUTANT"); mu && !std::strcmp(mu, "left"))
+        n = toSpawn + alive;
+    left = n;
+}
+
 void SurvivalMode::tick(Runtime& rt)
 {
     justFinished = false;
     if (phase == Off)
         return;
+    countLeft(rt);
+    hangFallers(rt);
+    if (static const bool check = survivalEnv("CHECK") != nullptr; check)
+        survivalCheckFrame(*this, rt);
     if (phase == Over) {   // the game over scene's end (game_over: mode 5 done): the host files the score now
         if (rt.gameOverDone && !reported_) {
             reported_ = true;
@@ -1176,7 +1955,7 @@ std::string SurvivalMode::statusLine() const
     if (phase == Break)
         return shopOpen() ? lang::tr("SHOOT AN ITEM TO BUY") : std::string();
     if (phase == Wave)
-        return lang::fmt("LEFT {k}", {{"k", std::to_string(toSpawn + alive)}});
+        return lang::fmt("LEFT {k}", {{"k", std::to_string(left)}});
     return {};
 }
 
@@ -1199,10 +1978,12 @@ std::string SurvivalMode::summary(const Runtime& rt) const
     if (rt.blastsDouble > 0)   // (HOTD_BLAST_DOUBLE: creatures two explosions of one frame both hit)
         std::snprintf(b + std::strlen(b), sizeof b - std::strlen(b), " blastdouble=%d", rt.blastsDouble);
     // survdogs: the dogs' rounds (begun), the dogs made / dead / ended by the stall guard, Max Ammo given (seats), the next
-    std::snprintf(b + std::strlen(b), sizeof b - std::strlen(b), " dogrounds=%d dogs=%d/%d stalled=%d maxammo=%d nextdogs=%d", dogRounds,
+    std::snprintf(b + std::strlen(b), sizeof b - std::strlen(b), " axesshot=%d dogrounds=%d dogs=%d/%d stalled=%d maxammo=%d nextdogs=%d", axesShot, dogRounds,
                   dogSpawned, dogKilled, dogStalled, refills, dogWave);
     if (outN > 0)   // survrevive: the seats that went out / came back (2-4 players)
         std::snprintf(b + std::strlen(b), sizeof b - std::strlen(b), " out=%d back=%d revive=%s", outN, backN, reviveOk ? "ok" : "FAIL");
+    if (arena >= 0 && !survivalArenas()[size_t(arena)].lanes.empty())   // arena2b: the spawns by side (left / right), the lane holds
+        std::snprintf(b + std::strlen(b), sizeof b - std::strlen(b), " sides=%d/%d laneholds=%d", sideSpawned[0], sideSpawned[1], laneClamps);
     std::string ttk = " ttk";   // (the balance runs: per weapon kills / mean frames from the first hit to the death)
     for (int w = 0; w < kWeapons; ++w) {
         char t[48];
@@ -1399,7 +2180,7 @@ void SurvivalMode::seats(Runtime& rt)
     smgOn = any;
     rt.weapons.shopItems.clear();
     if (shopOpen())
-        for (int i = 0; i < kItems; ++i)
+        for (int i = 0; i < kItems; ++i)   // (user 2026-12-22: the shop's guns turn and float as before weaponhud's icons; the corner icon stays)
             rt.weapons.shopItems.push_back({kSigns[i].model, kSigns[i].x, kSigns[i].y + kModelUp + kSigns[i].lift, kSigns[i].scale});
 }
 
@@ -1483,6 +2264,16 @@ void SurvivalMode::hits(Runtime& rt, uint32_t obj, uint32_t seatsHit, int killer
 {
     if (!frozen || phase == Over)
         return;
+    // survival2: an axe shot out of the air: the bonus to the player who shot it (no creature's hit or kill)
+    if (rt.mem.u32(obj) == F::flying_axe_frame) {
+        if (killer >= 0 && killer < 4) {
+            seat[killer].points += kAxePoints, seat[killer].earned += kAxePoints;
+            ++axesShot;
+        }
+        for (int p = 0; p < rt.seat_count(); ++p)
+            rt.mem.at<port::a::Player>(rt.player_rec(p)).score = seat[p].earned;
+        return;
+    }
     // (the balance runs: the time to kill, from the creature's first hit to its death, by the killer's weapon)
     auto first = std::find_if(firstHits.begin(), firstHits.end(), [&](const FirstHit& f) { return f.obj == obj; });
     if (first == firstHits.end()) {
@@ -1612,6 +2403,15 @@ bool Runtime::survival_cue(uint32_t cue)
 // Chapter 4's stage's, which has every area) and the rows of their Gallery look
 void Runtime::survival_areas()
 {
+    cutAreas_ = true;
+    const std::map<int, int> oldLook = actorAreaLook;
+    if (survival.active()) {   // (survspecial: the last special round's looks of the areas 3 / 7 / 8 and the slugs' rows are not kept)
+        for (const int a : {3, 6, 7, 8})
+            actorAreaLook.erase(a);
+        actorAreaRows.erase(1);
+    }
+    if (survival.active() && mem.at<int8_t>(G::chapter) == 0)   // (Chapter 1: area 1 is its own, its dogs and Ebitan C native; only a round of the slugs / small ones sets it)
+        actorAreaLook.erase(1);
     // survdogs: the dogs' rounds' Kenfis (types 0 and 8: Chapter 1's area 1, its look type 0's) in an arena of another
     // chapter the same way
     std::vector<SurvivalCut> list;
@@ -1620,27 +2420,22 @@ void Runtime::survival_areas()
     if (survival.active() && mem.at<int8_t>(G::chapter) != 0)
         for (const int t : {8, 0})   // (the last one gives the area its look: type 0's rows, galleryLook)
             list.push_back({t, "Kenfis", 1, 0, 1});
-    // fix141 (user on v1.4.0: "Survival on Chapter 4's roof: some creatures (the big zombie) have glitched textures"):
-    // the roof is the Magician's room, texture area 12, where the story has no standard creatures; its arena's types
-    // were drawn with area 12's pages (type 72's head and arms someone else's textures). They take the area and the
-    // colour rows Chapter 4's story draws them in (HOTD_TRACE_TYPE_ROWS over --chapter 4 --default-route: types 11 /
-    // 53 in area 4 with these rows, type 72 in area 9), from Chapter 4's stage as the cut creatures' are
-    struct StoryLook {
-        const char* arena;
-        int type, area;
-        const char* rows;
-    };
-    static const StoryLook kStoryLooks[] = {
-        {"roof", 11, 4, "7:81 9:28 11:0 13:26 15:5 17:12 19:104 21:111"},
-        {"roof", 53, 4, "7:81 9:28 11:0 13:26 15:5 17:12 19:104 21:111"},
-        {"roof", 72, 9, "5:39 7:81 9:28 21:107"},
-    };
-    if (survival.active() && survival.arena >= 0 && survival.arena < int(survivalArenas().size()))
-        for (const StoryLook& s : kStoryLooks)
-            if (std::string(s.arena) == survivalArenas()[size_t(survival.arena)].key) {
-                list.push_back({s.type, "story", s.area, 0, 1});
-                actorAreaRows[s.area] = s.rows;
-            }
+    // the slug round's Murrers (type 6: Chapter 1's area 1, the Gallery's rows) in an arena of another chapter
+    if (survival.active() && survival.special == SurvivalMode::kSlug && mem.at<int8_t>(G::chapter) != 0) {
+        list.push_back({6, "Murrer", 1, 0, 1});
+        actorAreaRows[1] = "7:81 9:28";
+    }
+    // the monkeys (Saruzou type 1: area 3, Kage type 38: area 7)
+    // survival2: the bats' wing and dead frames (models 0x54..0x68; the story's area 6, the Gallery's "Devilon" rows)
+    if (survival.active() && survival.special == SurvivalMode::kBat) {
+        actorAreaRows[6] = "5:66 7:81 9:28 11:61 13:12";
+        for (uint32_t m = 0x54; m <= 0x68; ++m)
+            actorAreas[m] = 6;
+    }
+    if (survival.active() && survival.special == SurvivalMode::kMonkey) {
+        list.push_back({1, "Saruzou", 3, 0, 1});
+        list.push_back({38, "Kage", 7, 0, 1});
+    }
     for (const SurvivalCut& c : list) {
         std::function<void(uint32_t, int)> walk = [&](uint32_t part, int depth) {
             if (part == 0 || depth > 16 || !mem.mapped(part))
@@ -1655,8 +2450,69 @@ void Runtime::survival_areas()
         const int32_t n = h ? mem.at<int32_t>(h + 0x18) : 0;
         for (int32_t i = 0; i >= 0 && i < n && n <= 32; ++i)
             walk(mem.u32(h + 0x1C + 4 * uint32_t(i)), 1);
+        // its wounded parts too (user 2026-12-29: Debu's and Neozom's "damage model/textures": they were drawn with whatever
+        // the arena has at their textures' places, Neozom's chest a flat red slab)
+        for (uint32_t cls = 1; cls < 16; ++cls)
+            for (uint32_t step = 0; step < 8; ++step)
+                if (const uint32_t m = mem.u32(G::part_replacement + (uint32_t(c.type) << 9) + (cls << 5) + 4 * step); m > 0x10 && !cutGoreType(c.type))
+                    actorAreas.try_emplace(m, c.area);
         actorAreaLook[c.area] = c.type;
     }
+    if (actorAreaLook != oldLook)
+        ++actorLookGen;
+    // the walkers (survival_looks.h): each type's parts drawn in its own look, whatever types share an area (draw only:
+    // GameView, DrawModel::charLook's way; a part without a body, cut off or flying, by its model)
+    survivalTypeLook.clear();
+    survivalModelLook.clear();
+    port::gIronBallArea = survival.active() ? kBallArea : -1;
+    if (!survival.active() || survival.arena < 0 || survival.arena >= int(survivalArenas().size()))
+        return;
+    const SurvivalArena& ar = survivalArenas()[size_t(survival.arena)];
+    std::vector<int> types = ar.types;
+    for (const int t : {47, 71, 77, 4})   // (Harris and Ebitan B: not among an arena's walkers, rounds of their own)
+        if (std::find(types.begin(), types.end(), t) == types.end())
+            types.push_back(t);
+    for (const int t : types) {
+        bool cut = false;
+        for (const SurvivalCut& c : survivalCuts())
+            cut = cut || c.type == t;
+        const int slot = cut ? 0 : survivalLookSlot(ar.key, t);
+        if (slot == 0)
+            continue;
+        survivalTypeLook[t] = slot;
+        std::function<void(uint32_t, int)> walk = [&](uint32_t part, int depth) {
+            if (part == 0 || depth > 16 || !mem.mapped(part))
+                return;
+            if (const uint32_t m = mem.u32(part); m != 0)
+                survivalModelLook[m] = slot;
+            const int32_t n = mem.at<int32_t>(part + 0x18);
+            for (int32_t i = 0; i >= 0 && i < n && n <= 32; ++i)
+                walk(mem.u32(part + 0x1C + 4 * uint32_t(i)), depth + 1);
+        };
+        const uint32_t h = mem.u32(G::creature_type_headers + 4 * uint32_t(t));
+        const int32_t n = h ? mem.at<int32_t>(h + 0x18) : 0;
+        for (int32_t i = 0; i >= 0 && i < n && n <= 32; ++i)
+            walk(mem.u32(h + 0x1C + 4 * uint32_t(i)), 1);
+        if (survivalSwinger(t)) {   // (the ball 0xAFCF0 and the chain's links 0xAFD40, by texture area: no body draws them)
+            survivalModelLook[uint32_t(mem.at<int16_t>(0xAFCF0 + 2 * kBallArea))] = slot;
+            for (uint32_t i = 0; i <= 10; ++i)
+                survivalModelLook[uint32_t(mem.at<int16_t>(mem.u32(0xAFD40 + 8 * i) + 2 * kBallArea))] = slot;
+        }
+    }
+}
+
+// a drawn model's Survival look (a slot, survival_looks.h): its body's type's, else (no body) the model's; 0 none
+int Runtime::survival_look_of(const DrawModel& d) const
+{
+    if (!survival.active() || survivalTypeLook.empty())
+        return 0;
+    const int type = d.body != 0 && d.body < 0xF0000000u && mem.mapped(d.body + 0xCC) ? mem.at<int16_t>(d.body + 0xCC) : d.keptType;
+    if (type >= 0) {
+        const auto t = survivalTypeLook.find(type);
+        return t == survivalTypeLook.end() ? 0 : t->second;
+    }
+    const auto m = survivalModelLook.find(d.model);
+    return m == survivalModelLook.end() ? 0 : m->second;
 }
 
 void Runtime::survival_restore()
@@ -1664,64 +2520,7 @@ void Runtime::survival_restore()
     for (auto it = survivalPatches_.rbegin(); it != survivalPatches_.rend(); ++it)
         mem.set32(it->first, it->second);
     survivalPatches_.clear();
-}
-
-// ---- the Survival table ----
-
-SurvivalScores::SurvivalScores()
-{
-    static const char* kNames[10] = {"TAWHID", "ROGAN", "G", "THOMAS", "SOPHIE", "CURIEN", "KAGEO", "HERMIT", "CHARIOT", "ZOMBIE"};
-    for (int i = 0; i < 10; ++i) {
-        rows[i].name = kNames[i];
-        rows[i].wave = 12 - i;              // (round 12 .. 3: about where a decent player gets on Normal)
-        rows[i].score = (12 - i) * 2500;
-    }
-}
-
-bool SurvivalScores::load(const std::string& path)
-{
-    std::ifstream f(path);
-    if (!f)
-        return false;
-    std::string line;
-    int n = 0;
-    Row got[10];
-    while (n < 10 && std::getline(f, line)) {
-        std::istringstream s(line);
-        Row r;
-        if (!(s >> r.score >> r.wave >> r.arena))
-            continue;
-        std::getline(s >> std::ws, r.name);
-        got[n++] = r;
-    }
-    for (int i = 0; i < n; ++i)
-        rows[i] = got[i];
-    return n > 0;
-}
-
-bool SurvivalScores::save(const std::string& path) const
-{
-    std::ofstream f(path);
-    if (!f)
-        return false;
-    for (const Row& r : rows)
-        f << r.score << ' ' << r.wave << ' ' << r.arena << ' ' << r.name << '\n';
-    return bool(f);
-}
-
-bool SurvivalScores::isHigh(int score) const { return score > 0 && score > rows[9].score; }
-
-int SurvivalScores::insert(const Row& r)
-{
-    if (!isHigh(r.score))
-        return -1;
-    int at = 9;
-    while (at > 0 && rows[at - 1].score < r.score)
-        --at;
-    for (int i = 9; i > at; --i)
-        rows[i] = rows[i - 1];
-    rows[at] = r;
-    return at;
+    port::gIronBallArea = -1;
 }
 
 } // namespace hotd::game

@@ -1,4 +1,4 @@
-// lang (translations, user 2026-10-26; docs/translating.md): the language files data\lang\<code>.txt (UTF-8,
+// lang (translations, user 2026-10-26; docs/translating.md): the language files languages\<code>.txt (older installs: data\lang) (UTF-8,
 // `key = text` lines, # comments) and the lookup every player-visible text of ours goes through.
 //
 // The key of a text is its English wording (as en.txt, written by --export-lang en, lists them), so the lookup sits
@@ -26,6 +26,12 @@ namespace hotd::lang {
 // the folders that hold data\lang and data\fonts (the package's, the checkout's): set once at start
 void setDataDirs(const std::vector<std::string>& dirs);
 const std::vector<std::string>& dataDirs();
+// modsfolder: the languages\ report for the mods log (one line per file; "PROBLEM" marks a file with something wrong)
+std::vector<std::string> report();
+// modsfolder: the settings folder's languages\ (the last place a language file is looked for; the game folder's languages\ and the old data\lang come first)
+void setUserDir(const std::string& dir);
+// modsfolder: makes languages\custom\ (with a README.md) in the game folder when missing
+void ensureCustomFolder();
 
 struct Info {
     std::string code, name, file;   // "ko", "한국어", its path ("" for built-in English)
@@ -33,7 +39,7 @@ struct Info {
     std::string preview;   // menufb: a line in the language (its "Difficulty, lives, volumes and all settings"; English: that)
     std::string english;   // relmenu: its name in English ("Korean"; lang.english, else known by its code; "": none)
 };
-std::vector<Info> available();      // English first, then data\lang\*.txt (en.txt itself is English)
+std::vector<Info> available();      // English first, then languages\*.txt (en.txt itself is English)
 
 // loads a language ("" / "en": English); false (err): the file is missing or bad (English then)
 bool set(const std::string& code, std::string* err = nullptr);
@@ -47,6 +53,8 @@ std::string displayName(const std::string& code);   // lang.name of that file ("
 // the text in the language (English when the key has no translation); trimmed of spaces for the lookup, the spaces
 // kept around the result
 std::string tr(const std::string& english);
+// a text that is not ours (a player's file name): tr gives it back as it is, whatever pattern it looks like
+void keep(const std::string& text);
 // a pattern with its pieces: fmt("P{n} PAUSED", {{"n", "2"}}): the translation of the pattern with the pieces in
 std::string fmt(const std::string& pattern, const std::vector<std::pair<std::string, std::string>>& args);
 // a cut-scene subtitle's translation (key sub.<event>.<line>); null: none (the game's own line)
@@ -65,6 +73,8 @@ int columns(const std::string& s);  // the text's width on a character grid (Han
 std::vector<std::string> wrapColumns(const std::string& s, int width);
 // lines of s that fit maxW by width() (the caller's measure: a word, or a CJK character, at a time)
 std::vector<std::string> wrapBy(const std::string& s, float maxW, const std::function<float(const std::string&)>& width);
+// wrapBy with the lines evened out (the same line count, the narrowest width that gives it): centred descriptions
+std::vector<std::string> wrapBalanced(const std::string& s, float maxW, const std::function<float(const std::string&)>& width);
 float fontScale();                  // lang.font_scale (1)
 bool upperCase();                   // lang.upper (1: the Remake style capitalises Latin letters as for English)
 bool rtl();                         // (rtl) the language reads right to left: its menus right-aligned, mirrored rows

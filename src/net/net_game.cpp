@@ -208,8 +208,8 @@ bool NetArgs::parse(const std::string& a, const std::function<std::string()>& ne
         const std::string v = next();
         int c0 = 0, c1 = 0;
         const int got = std::sscanf(v.c_str(), "%d,%d", &c0, &c1);
-        if (got < 1 || c0 < 0 || c0 > kPmCharMax || c1 < 0 || c1 > kPmCharMax)
-            err = "--net-pc-char: expected <1-19>[,<1-19>] (0: the default)";
+        if (got < 1 || c0 < 0 || !netChar(c0) || c1 < 0 || !netChar(c1))
+            err = "--net-pc-char: expected <1-57>[,<1-57>] (0: the default)";
         else
             pcChar[0] = c0, pcChar[1] = got == 2 ? c1 : 0;
     }
@@ -666,6 +666,7 @@ int NetGame::poll(Settings& settings, std::string& err, int waitMs)
 {
     natPoll();
     const int r = session_.handshake(settings, err, waitMs);
+    charPresets();   // (charmaker: the presets in the waiting room too)
     if (r < 0 && punchJoin_ && !session_.hostAnswered() && err.rfind("No answer", 0) == 0)
         err = "Couldn't connect: your networks block direct connections (strict / carrier-grade NAT). Try UPnP / port "
               "forwarding, or let the other player host.";
@@ -745,7 +746,7 @@ int NetGame::seatChar(int s) const
         return session_.rosterReceived ? session_.roster[s].pcChar : -1;
     if (!args_.pcMode && !args_.charPick && !charPickOn_)   // (charsel: an arcade game with Character Select picks)
         return -1;
-    auto pick = [s](int c) { return c >= 1 && c <= kPmCharMax ? c : s + 1; };   // 0: the seat's default Rogan / G / Rogan 2 / G 2
+    auto pick = [s](int c) { return c >= 1 && netChar(c) ? c : s + 1; };   // 0: the seat's default Rogan / G / Rogan 2 / G 2
     if (multi_) {
         const int o = owner_[s] >= 0 ? owner_[s] : s;   // (a PC's second seat: that PC's second pick)
         if (o == 0)
@@ -1429,9 +1430,9 @@ Input NetGame::picked(Input in) const
 {
     if (!settings_.pcMode && settings_.pmChar[0] == 0)   // (an arcade game without Character Select picks: the inputs as before)
         return in;
-    auto put = [](uint8_t& f, int c) {
-        if ((f & Input::kStart) && c >= 1 && c <= kPmCharMax)
-            f = uint8_t((f & ~Input::kChar) | c << Input::kCharShift);
+    auto put = [](uint16_t& f, int c) {
+        if ((f & Input::kStart) && c >= 1 && netChar(c))
+            f = uint16_t((f & ~Input::kChar) | c << Input::kCharShift);
     };
     put(in.flags, args_.pcChar[0]);
     put(in.flags2, args_.pcChar[1]);   // (this PC's second seat: the host's P3, a two-seat joiner's second)
@@ -1466,9 +1467,9 @@ void NetGame::applyInputs(game::Runtime& rt, const Input in[kMaxPlayers])
     // own pick in a running game. From the frame's inputs and the game's state, so alike on every PC and in a replay
     if (rt.pcmode || rt.charpick)   // (charsel: an arcade game's Character Select picks too)
         for (int s = 0; s < (four ? 4 : 2); ++s) {
-            const uint8_t f = s < 2 ? in[s].flags : in[s - 2].flags2;
+            const uint16_t f = s < 2 ? in[s].flags : in[s - 2].flags2;
             const int c = (f & Input::kChar) >> Input::kCharShift;
-            if ((f & Input::kStart) && c >= 1 && c <= kPmCharMax && rt.mem.u32(rt.player_rec(s)) == 9)
+            if ((f & Input::kStart) && c >= 1 && netChar(c) && rt.mem.u32(rt.player_rec(s)) == 9)
                 rt.pm_char[s] = c;
         }
     // Survival Mode (protocol 22): an input without its start carries the trigger held (the automatic weapons) and the
@@ -1476,7 +1477,7 @@ void NetGame::applyInputs(game::Runtime& rt, const Input in[kMaxPlayers])
     // (main: the wheel, the number keys, a pad's shoulders, the light guns): in the frame's inputs, so alike on every PC
     if (rt.survival.active())
         for (int s = 0; s < (four ? 4 : 2); ++s) {
-            const uint8_t f = s < 2 ? in[s].flags : in[s - 2].flags2;
+            const uint16_t f = s < 2 ? in[s].flags : in[s - 2].flags2;
             game::Runtime::GunInput& g = rt.gun[s];
             const bool extras = !(f & Input::kStart);
             g.held = extras && (f & Input::kHeld);   // (the sender leaves it off with a reload, as the local game)
@@ -1515,7 +1516,7 @@ void NetGame::playLate(game::Runtime& rt, const std::vector<uint32_t>& heard, co
         int& n = left[c];
         if (n > 0) { --n; continue; }
         ++lateCues_;
-        if (rt.audio) rt.audio->cue(c);
+        if (rt.audio) rt.audio->gameCue(c);
     }
 }
 
@@ -1597,20 +1598,27 @@ void NetGame::settle(game::Runtime& rt, int timeoutMs)
 }
 
 // the input log a joining PC replays (docs/netplay.md "Joining a running game"): "HL" u32 frames, u16 restarts and
-// their frames (u32, the frames run before each restart), then runs: u16 count + the two players' inputs (9 bytes
+// their frames (u32, the frames run before each restart), then runs: u16 count + the two players' inputs (9 bytes; "WL" / "W4" when a
+// character past 31 is in them: 10, the flags two
 // each). The 4-seat game: "H4", each PC's input 18 bytes (its two seats). The decoder checks every count, flag and float.
 std::vector<uint8_t> NetGame::encodeLog(uint32_t frames) const
 {
     const bool four = settings_.seats == 4;
-    std::vector<uint8_t> v = {'H', uint8_t(four ? '4' : 'L')};
+    bool wide = false;
+    for (uint32_t f = 0; f < frames; ++f)
+        for (const Input& in : history_[f])
+            wide = wide || in.flags > 0xFF || in.flags2 > 0xFF;
+    std::vector<uint8_t> v = {uint8_t(wide ? 'W' : 'H'), uint8_t(four ? '4' : 'L')};
     auto p32 = [&v](uint32_t x) { for (int i = 0; i < 4; ++i) v.push_back(uint8_t(x >> (8 * i))); };
-    auto pin = [&v, &p32, four](const Input& in) {
-        v.push_back(in.flags);
+    auto pin = [&v, &p32, four, wide](const Input& in) {
+        v.push_back(uint8_t(in.flags));
+        if (wide) v.push_back(uint8_t(in.flags >> 8));
         uint32_t x, y;
         std::memcpy(&x, &in.x, 4), std::memcpy(&y, &in.y, 4);
         p32(x), p32(y);
         if (four) {
-            v.push_back(in.flags2);
+            v.push_back(uint8_t(in.flags2));
+            if (wide) v.push_back(uint8_t(in.flags2 >> 8));
             std::memcpy(&x, &in.x2, 4), std::memcpy(&y, &in.y2, 4);
             p32(x), p32(y);
         }
@@ -1771,6 +1779,45 @@ void NetGame::pumpAll(int waitMs)
     if (multi_ && session_.isHost())
         for (int s = 1; s <= 3; ++s)
             seat(s).pump(0);
+    charPresets();
+}
+
+void NetGame::charPresets()
+{
+    const bool host = session_.isHost();
+    auto all = [&](const std::function<void(Session&)>& f) {   // (every PC: the host's seat sessions, or the one link)
+        if (multi_ && host) {
+            for (int s = 1; s <= 3; ++s)
+                if (seatLive(s) && seat(s).peerConnected()) f(seat(s));
+        } else if (session_.peerConnected())
+            f(session_);
+    };
+    // this PC's own (once a second once a PC is connected: the waiting room and the game; a few small packets)
+    if (const double t = nowS(); t - charPresetAt_ >= 1.0) {
+        const int mine[2] = {localPlayer(), secondSeat()};
+        for (int k = 0; k < 2; ++k)
+            if (args_.hasCharPreset[k] && mine[k] >= 0 && mine[k] < 4)
+                all([&](Session& s) { s.sendCharPreset(uint8_t(mine[k]), args_.charPreset[k].data(), args_.charPreset[k].size()); charPresetAt_ = t; });
+    }
+    // the received ones: a seat this PC does not play; the host: only the sending PC's own seats, then passed on
+    auto take = [&](Session& from, int pcFirst) {
+        for (const Session::CharPreset& c : from.charPresets) {
+            if (mySeat(c.seat))
+                continue;
+            if (host && pcFirst >= 0 && c.seat != pcFirst && c.seat != pair_[pcFirst] && !(pcFirst == 1 && !multi_ && c.seat == 3))
+                continue;   // (a PC may only speak for its own seats)
+            if (onCharPreset) onCharPreset(c.seat, c.bytes.data(), c.bytes.size());
+            if (host && multi_)
+                for (int s = 1; s <= 3; ++s)
+                    if (s != pcFirst && seatLive(s) && seat(s).peerConnected() && owner_[s] < 0) seat(s).sendCharPreset(c.seat, c.bytes.data(), c.bytes.size());
+        }
+        from.charPresets.clear();
+    };
+    if (multi_ && host) {
+        for (int s = 1; s <= 3; ++s)
+            if (seat_[s - 1]) take(seat(s), s);
+    } else
+        take(session_, host ? 1 : -1);
 }
 
 bool NetGame::anyDesync(uint32_t& frame, uint32_t& mine, uint32_t& theirs) const
@@ -1865,7 +1912,7 @@ void NetGame::relay()
             Input x;
             if (!seat(s).remoteInput(f, x)) ok = false;
             else {
-                setSeat(full, s, Input{uint8_t(x.flags), x.x, x.y});
+                setSeat(full, s, Input{x.flags, x.x, x.y});
                 if (pair_[s]) setSeat(full, pair_[s], Input{x.flags2, x.x2, x.y2});   // (its PC's second seat)
             }
         }
@@ -2066,7 +2113,7 @@ NetGame::Step NetGame::stepMulti(game::Runtime& rt, const std::function<Input()>
     const uint32_t due = frame_ + session_.delay();
     if (int64_t(due) > submitted_) {
         Input s = picked(sample());
-        Input own{uint8_t(s.flags), s.x, s.y};   // this PC's seat, and its second one's in the second fields
+        Input own{s.flags, s.x, s.y};   // this PC's seat, and its second one's in the second fields
         if (secondSeat() > 0)
             own.flags2 = s.flags2, own.x2 = s.x2, own.y2 = s.y2;
         if (host) {
@@ -2154,6 +2201,9 @@ std::string NetGame::finish(game::Runtime& rt, int lingerMs)
         double gotAt = -1;
         while (nowS() - t0 < lingerMs / 1000.0) {
             pumpAll(5);
+            // a PC a frame or two ahead still needs the frames whose last inputs came after this PC settled: without them
+            // it sat in its own settle for the whole linger and its BYE came too late ("nobye" here)
+            relay();
             bool all = true;
             for (int k = 1; k <= 3; ++k) {
                 uint32_t pf; uint64_t ph;

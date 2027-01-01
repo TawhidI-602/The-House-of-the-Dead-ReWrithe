@@ -465,7 +465,7 @@ template <class P> void Game<P>::chariot_armoured_hits(uint32_t obj)
         sound_cue(0xA0120A);
     };
     auto hand_hit = [&] {
-        mem.at<int16_t>(G::hit_damage) = 40;
+        mem.at<int16_t>(G::hit_damage) = int16_t(shot_scaled(40));
         chariot_hit_glow_spawn(hb);
         of<int16_t>(obj, 0x66) = 0;
         of<int16_t>(obj, 0x60) = 19;
@@ -1187,7 +1187,7 @@ template <class P> void Game<P>::chariot_part_damage_walk(uint32_t part)
                 if ((v & 0xFF) == 0)
                     mem.set32(chariot::hit_class, uint32_t(int32_t(mem.at<int8_t>(chariot::class_effect + uint32_t(cls)))));
                 mem.at<uint16_t>(G::hit_damage) =
-                    uint16_t(mem.at<uint16_t>(G::hit_damage) + mem.at<uint16_t>(chariot::class_damage + 16 * uint32_t(cls)));
+                    uint16_t(mem.at<uint16_t>(G::hit_damage) + shot_scaled(mem.at<uint16_t>(chariot::class_damage + 16 * uint32_t(cls))));
                 blood_burst_spawn(part);
             }
     }
@@ -1274,7 +1274,9 @@ template <class P> void Game<P>::chariot_part_damage(uint32_t obj)
     }
     for (uint32_t i = 0; i < 18; ++i) {
         const uint32_t p = mem.u32(chariot::parts + 4 * i);
-        if (mem.at<uint8_t>(p + 0x79) == 0)
+        // (Shot Damage below 100%: a bare part stays a target. The hits a Chariot can take are its plates: with less
+        // damage a hit, they ran out with life left and he could not be killed)
+        if (mem.at<uint8_t>(p + 0x79) == 0 && shot_scaled(100) >= 100)
             mem.set32(p + 0x74, 0);
     }
 }

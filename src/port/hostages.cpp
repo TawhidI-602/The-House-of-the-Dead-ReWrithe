@@ -7,6 +7,7 @@
 // the end routine (hostage_end_wait when the record's +0x70 bit 14 is set, else hostage_end_remove), +0x2E7 the
 // attack slot. draw_flags bit 7 = facing the camera (turned toward it), bit 6 = rides the object at +0x18 (its y).
 // Arcade forms only.
+#include "port/civ_voice.h"
 #include "port/game.h"
 
 namespace hotd::port {
@@ -173,7 +174,7 @@ template <class P> void Game<P>::hostage_s00_frame(uint32_t obj)
         body_draw(obj);
     } else {
         if (mem.at<int32_t>(G::hostage_grey_prev) != 0 && grey == 0)
-            sound_cue(0xA01331);
+            civ_cue(obj, civ::kHelp, 0xA01331);
         hostage_struck(obj);
         enemy_frame_end(obj);
         attacker_list_add(obj);
@@ -268,7 +269,7 @@ template <class P> void Game<P>::hostage_s04_message(uint32_t obj)
     body_init(obj, mem.at<int32_t>(G::hit_type), 0xD4);
     of<int16_t>(obj, 0x5C) = 4;
     of<uint32_t>(obj, 0) = F::hostage_s04_wait;
-    sound_cue(hostage_is_female(obj) != 0 ? 0xA01328 : 0xA0133B);
+    civ_cue(obj, civ::kHelp, hostage_is_female(obj) != 0 ? 0xA01328 : 0xA0133B);
 }
 
 // 0x56960: shot / struck; freed: turns toward the camera (hokan_l 0xE5 / hokan_r 0xE6 by its side), hostage_s04_rescue
@@ -314,6 +315,7 @@ template <class P> void Game<P>::hostage_s04_rescue(uint32_t obj)
         const uint32_t t = task_create(F::voice_message_task, 0x3C8);
         task_clear_work(t);
         of<int16_t>(t, 0x70) = 12;
+        civ_message(t, obj);
         set_motion_blend(obj, 0xEB, 0, 2);
         body_role_model_set(obj, 6, 0x71C);
         of<int16_t>(obj, 0x60) = 2;
@@ -388,7 +390,7 @@ template <class P> void Game<P>::hostage_s05_frame(uint32_t obj)
         break;
     case 1:
         if (walk_to(obj, 30.0f, 290.0f, 0x800, 1.0f) != 0) {
-            sound_cue(0xA0132A);
+            civ_cue(obj, civ::kThanks, 0xA0132A);
             of<int16_t>(obj, 0x60) = 2;
         }
         break;
@@ -443,7 +445,7 @@ template <class P> void Game<P>::hostage_s06_wait(uint32_t obj)
     if (hostage_captor_gone(obj) != 0) {
         set_motion_blend(obj, 0x120, 0, 2);
         of<uint8_t>(obj, 0x3C4) = uint8_t(of<uint8_t>(obj, 0x3C4) | 0x80);
-        sound_cue(0xA0132A);
+        civ_cue(obj, civ::kThanks, 0xA0132A);
         of<uint32_t>(obj, 0) = F::hostage_s06_thank;
         return;
     }
@@ -537,7 +539,7 @@ template <class P> void Game<P>::hostage_thank_and_leave(uint32_t obj)
 {
     hostage_count_rescue();
     hostage_rescuer_score(obj, 400);
-    sound_cue(hostage_is_female(obj) != 0 ? 0xA0132A : 0xA01332);
+    civ_cue(obj, civ::kThanks, hostage_is_female(obj) != 0 ? 0xA0132A : 0xA01332);
     const int32_t st = of<int16_t>(obj, 0x5C);
     uint32_t next = F::hostage_s12_leave;
     if (st == 0) {
@@ -582,6 +584,7 @@ template <class P> void Game<P>::hostage_s01_run_steps(uint32_t obj)
         const uint32_t t = task_create(F::voice_message_task, 0x3C8);
         task_clear_work(t);
         of<int16_t>(t, 0x70) = 2;
+        civ_message(t, obj);
         hostage_slot_free_inline(obj);
         set_motion_at_frame(obj, 0xF7, 16, 4);
         of<int32_t>(obj, 0xE8) = 0x600;
@@ -774,7 +777,7 @@ template <class P> void Game<P>::hostage_s03_rescue(uint32_t obj)
         if (d < 15.0f) {
             set_motion_blend(obj, 0xEB, 0, 2);
             body_role_model_set(obj, 6, 0x313);
-            sound_cue(0xA01418);
+            civ_cue(obj, civ::kGift, 0xA01418);
             of<int16_t>(obj, 0x60) = 2;
         }
         break;

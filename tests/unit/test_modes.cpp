@@ -8,12 +8,16 @@
 #include "game/survival.h"
 #include "game/typing.h"
 #include "game/weapons.h"
+#include "game/game_boundary.h"
+#include "port/mem.h"
+#include "port/tgp.h"
 #include "game/lang.h"
 
 #include <algorithm>
 #include <cmath>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace fs = std::filesystem;
@@ -34,6 +38,7 @@ struct Access {
         auto& x = t.targets_[obj];
         x.text = text;
     }
+    static void skipPunct(game::Typing& t, uint32_t obj) { t.skipPunct(t.targets_[obj]); }
     static uint32_t next(game::SurvivalMode& s) { return s.next(); }
     static uint32_t& rng(game::SurvivalMode& s) { return s.rng_; }
     static uint32_t next(game::Weapons& w) { return w.next(); }
@@ -132,6 +137,74 @@ TEST(typing, picker_rules)
     std::string w;
     CHECK(!Access::pick(v, lists, 3, 8, 500, w));
     CHECK(!w.empty());
+}
+
+// Type Spaces (user 2026-12-17): off (the default) a space in a prompt is passed over by itself and the space bar is no key;
+// on, the spaces are typed. The key loop in Typing::before() is: ignoredKey(key) -> skip, else keyMatches(text[typed]) ->
+// ++typed, skipPunct(); this walks that loop for a phrase
+TEST(typing, type_spaces_option)
+{
+    game::Typing t;
+    if (!loadTyping(t)) return;
+    t.start(2);
+    const auto run = [&](const std::string& phrase, const std::string& keys, size_t& misses) {
+        Access::addTarget(t, 1, phrase);
+        auto& x = Access::targets(t).at(1);
+        x.typed = 0;
+        Access::skipPunct(t, 1);   // (the prompt shown: a leading skip)
+        misses = 0;
+        for (const char k : keys) {
+            if (t.ignoredKey(uint8_t(k))) continue;   // the space bar: no key, no miss
+            if (x.typed >= x.text.size()) break;
+            if (!t.keyMatches(x.text[x.typed], uint8_t(k), false)) { ++misses; continue; }
+            ++x.typed;
+            Access::skipPunct(t, 1);
+        }
+        return x.typed >= x.text.size();
+    };
+    size_t misses = 0;
+    // Off: the default
+    CHECK(!t.typeSpaces);
+    CHECK(run("zip it up", "zipitup", misses) && misses == 0);   // no space key at all
+    CHECK(run("zip it up", "zip it up", misses) && misses == 0);   // a space bar press is no error
+    CHECK(run("zip it up", "zi  p  itup", misses) && misses == 0);
+    CHECK_EQ(t.keyCount("zip it up"), size_t(7));
+    CHECK_EQ(t.keyCount("zip it up", 4), size_t(4));
+    CHECK(t.ignoredKey(' ') && !t.ignoredKey('z'));
+    CHECK(Access::targets(t).at(1).typed == 9);   // (the cursor stands past the last letter)
+    // On: the spaces are typed
+    t.typeSpaces = true;
+    CHECK(!t.ignoredKey(' '));
+    CHECK(!run("zip it up", "zipitup", misses));   // "zipi": the 4th key must be a space: misses, never completes
+    CHECK(misses > 0);
+    CHECK(run("zip it up", "zip it up", misses) && misses == 0);
+    CHECK_EQ(t.keyCount("zip it up"), size_t(9));
+}
+
+// Word Randomizer (user 2026-12-17): Off the game starts with the fixed default seed, so every play draws the same words;
+// On each game starts with Typing::freshSeed(): another sequence, the same lists and pick() rules
+TEST(typing, word_randomizer_seeds)
+{
+    const auto words = [&](uint64_t seed) {
+        game::Typing t;
+        loadTyping(t);
+        t.start(2, seed);
+        std::vector<std::string> out;
+        for (uint32_t i = 1; i <= 40; ++i) {
+            std::string s;
+            if (Access::pick(t, {"words"}, 0, 0, i, s)) out.push_back(s);
+            Access::targets(t).erase(i);   // (one at a time: no first-letter clash)
+        }
+        return out;
+    };
+    game::Typing probe;
+    if (!loadTyping(probe)) return;
+    const std::vector<std::string> a = words(0x70D0), b = words(0x70D0);   // Off: two plays, the default seed
+    CHECK(a.size() == 40 && a == b);
+    const uint64_t s1 = game::Typing::freshSeed(), s2 = game::Typing::freshSeed();   // On: two plays, fresh seeds
+    CHECK(s1 != s2 && s1 != 0 && s2 != 0);
+    CHECK(words(s1) != words(s2));
+    CHECK(words(s1) == words(s1));   // (a logged seed replays the game)
 }
 
 TEST(typing, judge_case_and_shift_grace)
@@ -317,6 +390,33 @@ TEST(survival, seeded_and_tables)
     }
     CHECK_EQ(game::survivalArenaParse("nowhere"), -1);
     CHECK_EQ(game::survivalArenaParse(""), 0);
+    // survmenu: the built-in arenas in chapter order, one per chapter page; custom arenas from an arena mod's mod.ini
+    for (size_t i = 1; i < ar.size(); ++i) CHECK(ar[i - 1].chapter <= ar[i].chapter);
+    for (int c = 1; c <= 4; ++c) CHECK_EQ(int(game::survivalArenasOfChapter(c).size()), 1);
+    CHECK(game::survivalArenasOfChapter(0).empty());
+    {
+        const fs::path d = fs::temp_directory_path() / "hotd_arena_test";
+        fs::create_directories(d / "good"), fs::create_directories(d / "bad");
+        std::ofstream(d / "good" / "mod.ini") << "[mod]\nname = Good\ntype = arena\n[arena]\nchapter = 3\nevent = 1\ntypes = 28, 61\n"
+                                                 "door = 1, 2, 3\ndoor = 4, 5, 6\n";
+        std::ofstream(d / "bad" / "mod.ini") << "[mod]\ntype = arena\n[arena]\nchapter = 9\nevent = 1\n";
+        const size_t builtin = ar.size();
+        const std::string said = game::survivalSetCustomArenas({(d / "good").string(), (d / "bad").string()});
+        CHECK(said.find("bad") != std::string::npos);
+        CHECK_EQ(int(game::survivalArenas().size()), int(builtin) + 1);
+        const auto mine = game::survivalArenasOfChapter(0);
+        CHECK_EQ(int(mine.size()), 1);
+        if (mine.size() == 1) {
+            const auto& c = game::survivalArenas()[size_t(mine[0])];
+            CHECK(c.custom && std::string(c.key) == "good" && std::string(c.name) == "Good" && c.chapter == 2 && c.event == 1);
+            CHECK(c.doors.size() == 2 && c.types.size() == 2 && c.lanes.empty());
+        }
+        CHECK_EQ(game::survivalArenaParse("good"), int(builtin));
+        game::survivalSetCustomArenas({});
+        CHECK_EQ(int(game::survivalArenas().size()), int(builtin));
+        std::error_code ec;
+        fs::remove_all(d, ec);
+    }
     // the shop: every item priced, a weapon's price its table's
     for (int it = 0; it < game::SurvivalMode::kItems; ++it) CHECK_MSG(a.price(it) > 0, std::to_string(it));
     CHECK_EQ(a.price(-1), 0);
@@ -411,4 +511,113 @@ TEST(evdev, packets)
     q.evdevEvent(9, kSyn, kReport, 0);
     CHECK_EQ(q.assigned.seat, 1);
     CHECK_EQ(q.assigning(), -1);
+}
+
+// v150fix (B1, user 2026-12-21: "switching modes the gun icon still stays"): Survival -> exit -> Arcade. The window's
+// one Hud outlives the games; each game a new Runtime (Host::load). After the exit no weapon state is live and no
+// weapon icon is drawn in the next game, at any of its frames
+namespace {
+struct ModeWorld {
+    port::Mem mem;
+    std::vector<uint32_t> copro = std::vector<uint32_t>(0x8000, 0);
+    std::unique_ptr<port::Tgp> tgp;
+    std::unique_ptr<game::Runtime> rt;
+    ModeWorld()
+    {
+        mem.map(port::Mem::kRam, port::Mem::kRamSize);
+        tgp = std::make_unique<port::Tgp>(copro.data(), copro.size());
+        rt = std::make_unique<game::Runtime>(mem, *tgp);
+    }
+};
+int iconsDrawn(const game::Hud& hud, const game::Runtime& rt)
+{
+    std::vector<game::DrawModel> out;
+    hud.appendWeaponIcons(rt, out);
+    return int(out.size());
+}
+}
+
+TEST(weapons, survival_exit_then_arcade_no_leak)
+{
+    game::Hud hud;
+    {   // the Survival game: weapons on, icons stamped late in it (2P: seats 0 and 1)
+        ModeWorld surv;
+        game::Runtime& r = *surv.rt;
+        r.weapons.begin(r, game::Weapons::Survival);
+        r.weapons.live = true;
+        r.frameCount = 5000;
+        for (int p = 0; p < 2; ++p)
+            hud.weaponIcon[p] = {5000, true, game::kPistol, -200.0f, -150.0f, 24.0f};
+        CHECK_EQ(iconsDrawn(hud, r), 2);   // (the check can see icons: drawn in Survival)
+        CHECK(r.weaponHooks);
+        // pause > Exit
+        game::gameBoundary(&r, hud);
+        CHECK_EQ(int(r.weapons.mode), int(game::Weapons::Off));
+        CHECK(!r.weapons.live);
+        CHECK(!r.weaponHooks);
+        for (int p = 0; p < 4; ++p) CHECK(!hud.weaponIcon[p].on);
+    }
+    {   // the Arcade game: a new Runtime, the game start's boundary, then every frame of its first 6000
+        ModeWorld arc;
+        game::Runtime& r = *arc.rt;
+        game::gameBoundary(nullptr, hud);
+        CHECK_EQ(int(r.weapons.mode), int(game::Weapons::Off));
+        CHECK(!r.weapons.live);
+        CHECK(!r.weaponHooks);
+        int drawn = 0;
+        for (uint64_t f = 0; f < 6000; ++f) {
+            r.frameCount = f;
+            drawn += iconsDrawn(hud, r);
+        }
+        CHECK_EQ(drawn, 0);
+    }
+}
+
+// user 2026-12-27: the shop's items spin again (as v1.4.1), starting from the on-its-side view
+TEST(weapons, shop_items_turn)
+{
+    ModeWorld w;
+    game::Runtime& r = *w.rt;
+    r.weapons.begin(r, game::Weapons::Survival);
+    r.weapons.live = true;
+    r.mem.at<int16_t>(port::a::G::game_mode) = 4;
+    for (uint32_t model : {0xF1000719u, 0x1C6Cu, 0x312u, 0x3B5u})
+        r.weapons.shopItems.push_back({model, 0.0f, 0.0f, 1.0f});
+    auto at = [&](uint64_t frame) {
+        r.frameCount = frame;
+        std::vector<game::DrawModel> out;
+        r.weapons.overlay(r, out);
+        return out;
+    };
+    const auto a = at(0), b = at(52);   // (0.03 rad a frame: about a quarter turn)
+    CHECK_EQ(int(a.size()), 4);
+    CHECK_EQ(int(b.size()), 4);
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        float diff = 0;
+        for (int k = 0; k < 9; ++k)
+            diff = std::max(diff, std::abs(a[i].m[k] - b[i].m[k]));
+        CHECK(diff > 0.5f);
+    }
+}
+
+TEST(weapons, icon_from_last_game_is_stale)
+{
+    // the HUD's own guard (no boundary call): an icon stamped at the last game's frame 5000 is never shown in a game whose
+    // frameCount restarted at 0; one stamped this frame or 1 / 2 frames ago is
+    game::Hud hud;
+    ModeWorld w;
+    game::Runtime& r = *w.rt;
+    hud.weaponIcon[1] = {5000, true, game::kPistol, 0.0f, 0.0f, 24.0f};
+    int drawn = 0;
+    for (uint64_t f = 0; f < 4998; ++f) {
+        r.frameCount = f;
+        drawn += iconsDrawn(hud, r);
+    }
+    CHECK_EQ(drawn, 0);
+    for (uint64_t f : {5000ull, 5001ull, 5002ull}) {
+        r.frameCount = f;
+        CHECK_EQ(iconsDrawn(hud, r), 1);
+    }
+    r.frameCount = 5003;
+    CHECK_EQ(iconsDrawn(hud, r), 0);
 }

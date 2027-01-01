@@ -8,8 +8,15 @@
 // 0xC7FD0[m]); a frame record is the root x, y, z (floats) and three 16-bit angles per joint, padded to a word:
 // 4 x ((48 J + 0x7F) >> 5) bytes, J = the type's joint count 0xC73C0[type].
 #include "game/runtime.h"
+#include "game/hurt_sound.h"
 
 #include "assets/arcade_loader.h"
+#include "assets/rig.h"
+#include "game/gallery.h"
+#include "game/zombieplay.h"
+#include "game/modchars.h"
+#include "game/packparts.h"
+#include "game/zombie_looks.h"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +97,7 @@ static uint32_t angleGap(uint16_t a, uint16_t b)
 // keeps the matrix before the multiply; the view squashes it onto the floor with shadow_setup's projection)
 void Runtime::skin_draw(uint32_t obj)
 {
+    if (zombielooks::hidesBelly(zombielooks::config(), mem.at<int16_t>(obj + 0xCC), mem.u32(obj + 8))) return;
     SkinDraw sd{mem.at<int16_t>(obj + 0xCC), {}, {}};
     std::memcpy(sd.a, mem.ptr(obj + 0x184), sizeof sd.a);
     std::memcpy(sd.b, mem.ptr(obj + 0x1B4), sizeof sd.b);
@@ -514,6 +522,14 @@ const std::map<uint32_t, uint32_t>& Runtime::coop4_part_map(int from, int to)
     std::vector<int> all;
     for (int32_t i = 0; ok && i < n; ++i)
         walk(mem.u32(ha + 0x1C + 4 * uint32_t(i)), mem.u32(hb + 0x1C + 4 * uint32_t(i)), 1, -1, all);
+    if (!ok) {   // zombieplay: a playable creature's body (another part tree): the parts by class (game/zombieplay.cpp)
+        out.clear(), joints.clear();
+        ok = zp::classMap(*this, from, to, out, joints);
+        if (ok) {
+            fit = {};
+            return out;
+        }
+    }
     if (!ok)
         fit = {};
     if (log && !fit.legs.empty())
@@ -548,13 +564,22 @@ uint32_t Runtime::coop4_copy_model(const std::map<uint32_t, uint32_t>& map, int 
         // model of the joint, drawn in her texture area 2), whichever hand the hook swapped in (the gun hand, the empty
         // hand 0x36B); the gun goes on as a second draw (actor_gun_model). Arcade models only (the PC's zombie Sophie is
         // Sophie's model)
-        if (to == 67 && !pcType(67))
+        if ((to == 67 || zp::isRosterType(to)) && !pcType(to))   // (zombieplay: the roster too)
             if (auto it = map.find(mem.u32(d.part)); it != map.end())
                 return it->second;
         return d.model;
     }
     if (auto it = map.find(d.model); it != map.end())
         return it->second;
+    // syndyhand (user 12-27: "playing as her there is a human hand"): a hand the draw hook swapped in (a gun hand, a
+    // reload or torch hand; also of a cut-scene body that is no player, e.g. Sophie's) is no hand of a playable
+    // creature: its own hand of that joint
+    if (!d.shadow && d.joint >= 0 && d.joint < 31 && zp::isRosterType(to) && !pcType(to)) {
+        const int cls = mem.at<int8_t>(kPartRoles + uint32_t(from) * 0xF8 + uint32_t(d.joint) * 8 + 3);
+        if (cls == 6 || cls == 7)
+            if (auto it = map.find(mem.u32(d.part)); it != map.end())
+                return it->second;
+    }
     if (d.joint < 0 || d.joint >= 31 || mem.at<int8_t>(kPartRoles + uint32_t(from) * 0xF8 + uint32_t(d.joint) * 8 + 3) != 1)
         return d.model;   // (a hand's gun, a prop: the same model for every type)
     const auto jm = coop4JointMaps_.find((uint64_t(uint32_t(from)) << 32) | uint32_t(to));
@@ -569,7 +594,7 @@ uint32_t Runtime::coop4_copy_model(const std::map<uint32_t, uint32_t>& map, int 
 uint32_t Runtime::actor_gun_model(int from, int to, const DrawModel& d)
 {
     auto player = [](int t) { return t == 2 || (t >= 13 && t <= 15); };
-    if (to != 67 || pcType(67) || d.shadow || !player(from) || d.joint < 0 || d.joint >= 31 || d.model != kPlayerGunHand ||
+    if ((to != 67 && !zp::isRosterType(to)) || pcType(to) || d.shadow || !player(from) || d.joint < 0 || d.joint >= 31 || d.model != kPlayerGunHand ||
         mem.at<int8_t>(kPartRoles + uint32_t(from) * 0xF8 + uint32_t(d.joint) * 8 + 3) != 6)
         return 0;
     return kGunOnlyKey;
@@ -645,6 +670,7 @@ int Runtime::player_scene_now() const
     return scene;
 }
 
+namespace { void apMul(const float* a, const float* b, float* o); }   // (below)
 void Runtime::coop4_scene_bodies()
 {
     static const bool twoBodies = std::getenv("HOTD_COOP4_TWO_BODIES") != nullptr;   // testing: the two-body picture (before / after shots)
@@ -731,7 +757,7 @@ void Runtime::coop4_scene_bodies()
         const int fromType = mem.at<int16_t>(body[src] + 0xCC), toType = coop4_scene_type(fromType, s);
         if (toType < 0)
             continue;
-        const std::map<uint32_t, uint32_t>& map = coop4_part_map(fromType, toType);
+        const std::map<uint32_t, uint32_t>& map = coop4_seat_map(s, fromType, toType);
         if (map.empty())
             continue;
         // the offset in camera space: across the picture (player 3 out on player 1's side, player 4 on player 2's) and
@@ -747,17 +773,20 @@ void Runtime::coop4_scene_bodies()
                           int(drawn[0]), int(drawn[1]), at[0][0], at[0][1], at[0][2], at[1][0], at[1][1], at[1][2], off[0], off[1], off[2]);
             log(buf);
         }
-        if ((actorView || actorPm) && actorSwap[2 + s] >= 0) {
+        if (((actorView || actorPm) && actorSwap[2 + s] >= 0) || (toType == 2 && rigSeat[2 + s] < 0)) {   // (Rogan: his coat)
             // actors2 (the cut-scene viewer's pick for this seat): the actor's pose, Rogan's coat, Sophie's strip
             std::vector<DrawModel> dOut;
             std::vector<SkinDraw> sOut;
+            dressCustom_ = actorCustom[2 + s];   // (charmaker: a custom character's parts, shape, colors)
             actor_dress(body[src], fromType, toType, map, nDraw, nSkin, dOut, sOut);
+            dressCustom_ = nullptr;
             for (DrawModel& c : dOut) {
                 for (int k = 0; k < 3; ++k)
                     c.m[9 + k] += off[k];
                 drawList.push_back(c);
             }
             for (SkinDraw& c : sOut) {
+                c.copySeat = int8_t(2 + s);
                 for (int k = 0; k < 3; ++k)
                     c.a[9 + k] += off[k], c.b[9 + k] += off[k];
                 skinDraws.push_back(c);
@@ -771,19 +800,30 @@ void Runtime::coop4_scene_bodies()
             if (isRoganCoat(d, mem.u32(d.part)))   // Rogan's coat (body_part_draw_hook): his own
                 continue;
             DrawModel c = d;
+            if (rigSeat[2 + s] >= 0) {   // (a rig mod's character: the copied body as it is, the rig over it: game/rigswap.cpp)
+                c.copySeat = int8_t(2 + s), c.hotd1Look = false;
+                for (int k = 0; k < 3; ++k)
+                    c.m[9 + k] += off[k];
+                drawList.push_back(c);
+                continue;
+            }
             c.model = coop4_copy_model(map, fromType, toType, d);
+            c.hotd1Look = true;   // (as actor_dress)
             const uint32_t gunModel = actor_gun_model(fromType, toType, d);   // (rellook)
             for (int k = 0; k < 3; ++k)
                 c.m[9 + k] += off[k];
+            DrawModel gun = c;
+            if (float fix[12]; d.joint >= 0 && d.joint < 31 && mem.at<int8_t>(kPartRoles + uint32_t(fromType) * 0xF8 + uint32_t(d.joint) * 8 + 3) == 6 && c.model != d.model && actorPartFix(fromType, toType, 6, fix))
+                apMul(c.m, fix, c.m);
             drawList.push_back(c);
             if (gunModel != 0)
-                c.model = gunModel, drawList.push_back(c);
+                gun.model = gunModel, drawList.push_back(gun);
         }
         for (size_t i = 0; i < nSkin; ++i) {
             if (skinDraws[i].body != body[src])
                 continue;
             SkinDraw c = skinDraws[i];
-            c.type = toType;
+            c.type = toType, c.copySeat = int8_t(2 + s);
             for (int k = 0; k < 3; ++k)
                 c.a[9 + k] += off[k], c.b[9 + k] += off[k];
             skinDraws.push_back(c);
@@ -846,6 +886,22 @@ void apJoint(const float off[3], const uint16_t a[3], float* o)
 // matrix goes on the right of the drawn part's; false: none
 bool Runtime::actorPartFix(int from, int to, int cls, float* fix)
 {
+    // The right hand of a creature on a person's motions (user 2026-12-28: "the hand is broken or flipped"): every person's
+    // right hand model is built a quarter turn off the arm, along -y (the mirrored left hand of the researchers, Sophie's
+    // and the women's turned by exactly this: fit error 0.000), the creatures' along the arm, as every left hand is
+    if (cls == 6 && !personHand(to) && personHand(from)) {
+        static const bool off = std::getenv("HOTD_NO_HAND_FIX") != nullptr;   // (testing)
+        const float quarter[12] = {0, -1, 0, 0, 0, 1, -1, 0, 0, 0, 0, 0};
+        std::memcpy(fix, quarter, sizeof quarter);
+        return !off;
+    }
+    // the Magician's left hand is built half a turn about the arm from a person's (user 2027-01-01: "facing the wrong direction"): the
+    // back of the hand lay against his side, the thumb claw outward
+    if (cls == 7 && to == 76 && personHand(from)) {
+        const float half[12] = {1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0};
+        std::memcpy(fix, half, sizeof half);
+        return true;
+    }
     if (!(to == 60 || to == 78) || from == 60 || from == 78)
         return false;
     const float zero[3] = {0, 0, 0};
@@ -866,9 +922,15 @@ bool Runtime::actorPartFix(int from, int to, int cls, float* fix)
     return false;
 }
 
+// a body whose right hand model lies along -y: Rogan, G, Sophie (alive and zombie), Dr. Curien, the researchers
+bool Runtime::personHand(int type)
+{
+    return rig::personRightHand(type);
+}
+
 bool Runtime::actorFemale(int type)
 {
-    return type == 34 || type == 67 || type == 23 || type == 25 || type == 26 || type == 27;   // Sophie, zombie Sophie, the researchers on the woman's body (onn*)
+    return type == 34 || type == 67 || type == 10 || type == 23 || type == 25 || type == 26 || type == 27;   // Sophie, zombie Sophie, the researchers on the woman's body (onn*)
 }
 
 // the woman's / man's version of a motion: the game's own pair (player_body: scenes 07 / 10 / 11's jump down, MO_p_tobio_a
@@ -1020,25 +1082,48 @@ void Runtime::actor_dress(uint32_t body, int from, int to, const std::map<uint32
         return d.joint >= 0 && d.joint < 31 ? int(mem.at<int8_t>(kPartRoles + uint32_t(from) * 0xF8 + uint32_t(d.joint) * 8 + 3)) : -1;
     };
     const size_t firstOut = dOut.size();      // (this body's draws in dOut start here)
+    std::vector<size_t> turnHand;   // (actorPartFix: the right hands)
     size_t thigh[2] = {SIZE_MAX, SIZE_MAX};   // dOut's class 10 / 11 part draws (Sophie's strip: their new matrices)
     size_t trunk[2] = {SIZE_MAX, SIZE_MAX};   // dOut's class 8 / 9 part draws (pmfix: the actor's belly on Rogan's body)
+    // creator: Rogan's coat goes with the top, Sophie's skirt with the bottom (before: with the body, so a Rogan body wore
+    // the coat over a lab coat, and Rogan's top on another body had none)
+    const int topOf = dressCustom_ ? dressCustom_->part[charmaker::kSlotTop] : to, bottomOf = dressCustom_ ? dressCustom_->part[charmaker::kSlotBottom] : to;
     size_t ownKept = 0;                       // (the body's own part draws drawn as the actor's: HOTD_ACTOR_CHECK)
     uint32_t partOf[2] = {0, 0};              // the class 8 / 9 parts (a belly skin's anchors)
     for (size_t i = 0; i < nDraw && i < drawList.size(); ++i) {
         const DrawModel& d = drawList[i];
         if (d.body != body)
             continue;
-        if (from == 2 && to != 2 && isRoganCoat(d, mem.u32(d.part)))   // Rogan's coat: his own
+        if (from == 2 && topOf != 2 && isRoganCoat(d, mem.u32(d.part)))   // Rogan's coat: his own
             continue;
         DrawModel c = d;
         c.model = coop4_copy_model(map, from, to, d);
+        c.hotd1Look = true;   // (HOTD1's character is HOTD1's, whatever a HOTD2 pack makes of that creature: user 2026-12-28, the Magician)
+        if (dressCustom_) {   // charmaker: the slot's source type's part model (charmaker_draw.cpp)
+            const int src = charmaker_source(from, to, d);
+            if (src != to) {
+                const std::map<uint32_t, uint32_t>& sm = charmaker_part_map(from, src);
+                if (!sm.empty())
+                    c.model = coop4_copy_model(sm, from, src, d);
+            }
+        }
         if (c.model == 0)
             continue;   // (a part the actor has none of: Dr. Curien's toes "space"; model 0 is not a body part)
         posed(d.part, d.m, c.m);
         const int k = cls(d);
-        if (float fix[12]; actorPartFix(from, to, k, fix))   // (Dr. Curien's head / cane hand)
+        // (Dr. Curien's head / cane hand; creator: a custom character's hand is its top's, its head charmaker_head_turn's: his body
+        // laid another's head on its side)
+        if (float fix[12]; !(dressCustom_ && k == 1) && k != 6 && actorPartFix(from, k == 7 ? topOf : to, k, fix))
             apMul(c.m, fix, c.m);
+        if (k == 6 && c.model != d.model) turnHand.push_back(dOut.size());   // (below, once the parts are at their own joints: not what it holds)
         dOut.push_back(c);
+        if (dressCustom_ && k == 9 && !d.shadow && charmaker::needsWaist(topOf, bottomOf))   // creator: the waist filled
+            if (const std::map<uint32_t, uint32_t>& tm = charmaker_part_map(from, topOf); !tm.empty()) {
+                DrawModel w = c;
+                w.model = coop4_copy_model(tm, from, topOf, d);
+                w.charWaist = true;
+                if (w.model != 0) dOut.push_back(w);
+            }
         if (const uint32_t gunModel = actor_gun_model(from, to, d); gunModel != 0) {   // (rellook; a class 6 draw: no index below)
             DrawModel g = c;
             g.model = gunModel;
@@ -1053,7 +1138,7 @@ void Runtime::actor_dress(uint32_t body, int from, int to, const std::map<uint32
             thigh[k - 10] = dOut.size() - 1;
         if (!d.shadow && (k == 8 || k == 9) && d.model == mem.u32(d.part))
             trunk[k - 8] = dOut.size() - 1;
-        if (to == 2 && from != 2 && !pcType(2) && !d.shadow && k == 8 && d.model == mem.u32(d.part)) {
+        if (topOf == 2 && from != 2 && !pcType(2) && !d.shadow && k == 8 && d.model == mem.u32(d.part)) {
             // Rogan's coat on the body he plays (body_part_draw_hook's rule, from that body's motion and frame)
             const int32_t motion = mem.at<int16_t>(body + 0xD0), f = mem.at<int16_t>(body + 0xF4);
             if (motion != 0x168) {
@@ -1066,12 +1151,20 @@ void Runtime::actor_dress(uint32_t body, int from, int to, const std::map<uint32
             }
         }
     }
+    if (dressCustom_) charmaker_lent(from, dOut, firstOut);   // creator: parts this body has none of
+    if (dressCustom_ && dressCustom_->special == charmaker::kNoSpecial) charmaker_fit(body, from, dOut, firstOut);   // creator (each part's own joints; retarget: a playable creature's)
+    else
+    zp::retarget(*this, body, from, to, dOut, firstOut);
+    for (const size_t i : turnHand)
+        if (float fix[12]; i < dOut.size() && actorPartFix(from, topOf, 6, fix))
+            apMul(dOut[i].m, fix, dOut[i].m);
+    // (retarget:) zombieplay: a playable creature's body on its own bone offsets (before the belly / strip are built from the chest and hips)
     // galact (user 2026-10-28: "Curien does not look right, especially with his cane attached"): Dr. Curien keeps his
     // cane arm as in his own scenes (MO_kyu_b, his idle, frame 0: the cane upright in front of him, the Gallery's first
     // look): the cane hand (class 7), its forearm and upper arm re-built from the drawn chest with his idle's angles,
     // whatever the role's motion (only the hand turned, actorPartFix, left the players' hanging / swinging arm holding
     // the cane out sideways or slanting back). From the drawn chest, so mirrored motions (most of G's) too
-    if ((to == 60 || to == 78) && from != 60 && from != 78 && firstOut < dOut.size() && nDraw <= drawList.size())
+    if ((topOf == 60 || topOf == 78) && from != 60 && from != 78 && firstOut < dOut.size() && nDraw <= drawList.size())
         if (CaneArm cane; actor_cane_arm(body, from, drawList.data(), nDraw, cane))
             actor_cane_apply(cane, dOut.data() + firstOut, dOut.size() - firstOut);
     const bool strip = thigh[0] != SIZE_MAX && thigh[1] != SIZE_MAX;
@@ -1084,29 +1177,37 @@ void Runtime::actor_dress(uint32_t body, int from, int to, const std::map<uint32
         if (s.type == kSophieStrip)   // Sophie's own (not on the actor: from == 34, to != 34)
             continue;
         SkinDraw c = s;
-        c.type = to;
+        c.type = topOf;
         posed(partOf[0], s.a, c.a);
         posed(partOf[1], s.b, c.b);
+        // (creator, and a playable creature on its own joints: between the moved chest and hips. The Magician's stayed at the person's,
+        // inside his hips, his waist open: user 2026-12-28)
+        if ((dressCustom_ || zp::isRosterType(to)) && trunk[0] != SIZE_MAX && trunk[1] != SIZE_MAX)
+            std::memcpy(c.a, dOut[trunk[0]].m, sizeof c.a), std::memcpy(c.b, dOut[trunk[1]].m, sizeof c.b);
         sOut.push_back(c);
         belly = true;
     }
     // galfix4: the actor's own hip joints (the belly / strip below are built from the moved parts)
-    actor_fit((uint64_t(uint32_t(from)) << 32) | uint32_t(to), dOut, firstOut, sOut, firstSkin);
-    if (!belly && trunk[0] != SIZE_MAX && trunk[1] != SIZE_MAX && actor_needs_belly(from, to)) {
+    if (!dressCustom_) actor_fit((uint64_t(uint32_t(from)) << 32) | uint32_t(to), dOut, firstOut, sOut, firstSkin);
+    if (dressCustom_)   // charmaker: the body shape and the colors
+        charmaker_finish(body, from, dOut, firstOut, sOut, firstSkin);
+    if (!belly && trunk[0] != SIZE_MAX && trunk[1] != SIZE_MAX && actor_needs_belly(from, topOf)) {
         // pmfix: the actor's own belly on a body without one (Rogan's): from the drawn chest / hips
-        SkinDraw c{to, {}, {}};
+        SkinDraw c{topOf, {}, {}};
         std::memcpy(c.a, dOut[trunk[0]].m, sizeof c.a);
         std::memcpy(c.b, dOut[trunk[1]].m, sizeof c.b);
         c.body = body;
         sOut.push_back(c);
     }
-    if (to == 34 && from != 34 && strip) {   // Sophie's strip on the body she plays
+    if (bottomOf == 34 && (from != 34 || dressCustom_) && strip) {   // Sophie's strip on the body she plays
         SkinDraw c{kSophieStrip, {}, {}};
         std::memcpy(c.a, dOut[thigh[0]].m, sizeof c.a);
         std::memcpy(c.b, dOut[thigh[1]].m, sizeof c.b);
         c.body = body;
         sOut.push_back(c);
     }
+    if (dressCustom_)   // charmaker: the skins in the skin color
+        charmaker_skins(sOut, firstSkin);
     // pmfix render check (HOTD_ACTOR_CHECK=1, with --scene-view / PC Mode runs): every body part of the body is drawn
     // as the actor's (only Rogan's coat, a second draw on his chest, is left out) and an actor with a belly skin gets
     // one (arcade models); "actor check" lines in the log, FAILED ones at once
@@ -1124,11 +1225,11 @@ void Runtime::actor_dress(uint32_t body, int from, int to, const std::map<uint32
             why += " " + std::to_string(want - got) + " of " + std::to_string(want) + " body parts not drawn;";
         bool hasBelly = false;
         for (const SkinDraw& s : sOut)
-            hasBelly = hasBelly || s.type == to;
-        if (!pcType(to) && trunk[0] != SIZE_MAX && trunk[1] != SIZE_MAX && mem.at<int16_t>(kSkinNumbers + 2 * uint32_t(to)) != -1 &&
+            hasBelly = hasBelly || s.type == topOf;   // (creator: a custom character's belly is its top's)
+        if (!pcType(topOf) && trunk[0] != SIZE_MAX && trunk[1] != SIZE_MAX && mem.at<int16_t>(kSkinNumbers + 2 * uint32_t(topOf)) != -1 &&
             !hasBelly)
             why += " no belly skin;";
-        if (to == 34 && from != 34 && !pcType(34) && strip) {
+        if (bottomOf == 34 && (from != 34 || dressCustom_) && !pcType(34) && strip) {
             bool hasStrip = false;
             for (const SkinDraw& s : sOut)
                 hasStrip = hasStrip || s.type == kSophieStrip;
@@ -1279,12 +1380,14 @@ void Runtime::actor_swap(size_t nDraw, size_t nSkin)
         if (to < 0 || body == 0 || (p == 1 && body == bodies[0]))
             continue;
         const int from = mem.at<int16_t>(body + 0xCC);
-        if (from == to)
+        if (from == to && !actorCustom[p])   // (charmaker: a custom character on its own body type still has its parts)
             continue;
-        const std::map<uint32_t, uint32_t>& map = coop4_part_map(from, to);
+        const std::map<uint32_t, uint32_t>& map = actorCustom[p] ? charmaker_part_map(from, to) : coop4_part_map(from, to);   // (charmaker: a Creature body by part class)
         if (map.empty())
             continue;
+        dressCustom_ = actorCustom[p];
         actor_dress(body, from, to, map, nDraw, nSkin, dOut, sOut);
+        dressCustom_ = nullptr;
         swapped[p] = body;
     }
     if (!swapped[0] && !swapped[1])
@@ -1304,6 +1407,61 @@ void Runtime::actor_swap(size_t nDraw, size_t nSkin)
     skinDraws.insert(skinDraws.end(), sOut.begin(), sOut.end());
 }
 
+// skirted women (user 12-28: "if they are wearing skirts then use sophie's animation"): a rig woman drawn over a player's
+// body (Rogan's / G's) plays the motions the game has a woman's version of with that one (actor_pose as Sophie, type 34:
+// the jump down, MO_s_tobio_a, in the arcade's own motions, so no PC version is needed). Draws only
+void Runtime::skirt_pose(size_t nDraw)
+{
+    static const bool trace = std::getenv("HOTD_TRACE_SKIRT") != nullptr;   // (testing: the knees' distance, the check's number)
+    nDraw = std::min(nDraw, drawList.size());
+    for (int p = 0; p < 2; ++p) {
+        uint32_t body = mem.at<port::a::Player>(G::players, uint32_t(p)).body.a;
+        for (size_t i = 0; i < nDraw; ++i)   // (the ending's bodies: its own tasks, as actor_swap finds them)
+            if (const uint32_t b = drawList[i].body; b != 0 && endingBodySeat(mem.u32(b)) == p)
+                body = b;
+        const int r = rigSeat[p];
+        const bool woman = r >= modchars::kMixSeat ? mixSeat[p] && mixSeat[p]->female()
+                                                   : r >= 0 && size_t(r) < modchars::list().size() && modchars::list()[size_t(r)].c.creatorGroup == charmaker::kFemale;
+        if (body == 0 || (!woman && !trace))
+            continue;
+        if (woman) {
+            const std::map<uint32_t, std::array<float, 12>>& pose = actor_pose(body, mem.at<int16_t>(body + 0xCC), 34);
+            for (size_t i = 0; i < nDraw; ++i)
+                if (drawList[i].body == body)
+                    if (const auto it = pose.find(drawList[i].part); it != pose.end()) {
+                        float m[12];
+                        apMul(drawList[i].m, it->second.data(), m);
+                        std::memcpy(drawList[i].m, m, sizeof m);
+                    }
+        }
+        if (trace && log) {
+            const float* knee[2] = {nullptr, nullptr};
+            for (size_t i = 0; i < nDraw; ++i)
+                if (const DrawModel& d = drawList[i]; d.body == body && !d.shadow && d.part != 0) {
+                    const int role = mem.at<int32_t>(d.part + 0x38);
+                    if (role == 5 || role == 9) knee[role == 9] = d.m + 9;
+                }
+            if (knee[0] && knee[1]) {
+                float d2 = 0;
+                for (int k = 0; k < 3; ++k) d2 += (knee[0][k] - knee[1][k]) * (knee[0][k] - knee[1][k]);
+                char line[128];
+                std::snprintf(line, sizeof line, "skirt: player %d motion %X frame %d woman %d knees %.3f", p + 1, mem.at<int16_t>(body + 0xD0), mem.at<int16_t>(body + 0xF4), int(woman), std::sqrt(d2));
+                log(line);
+            }
+        }
+    }
+}
+
+int Runtime::seat_of_body(uint32_t body) const
+{
+    if (body == 0)
+        return -1;
+    for (int p = 0; p < 2; ++p)
+        if (mem.at<port::a::Player>(G::players, p).body.a == body)
+            return p;
+    return mem.mapped(body) ? endingBodySeat(mem.u32(body)) : -1;
+}
+
 void Runtime::actor_reswap()
 {
     if (!actorView || !actorPreValid_)
@@ -1320,9 +1478,54 @@ void Runtime::actor_pm_sync()
         return;
     int want[4] = {-1, -1, -1, -1};
     bool any = false;
-    for (int p = 0; p < 4 && chars_on(); ++p)
-        if (const PmExtra* x = pm_extra(pm_char[p]))
+    own_look = 0;
+    for (int p = 2; p < 4; ++p)
+        if (chars_on() && (charCustom[p] >= 0 || charmaker::library().remote[p]))
+            own_look = uint8_t(own_look | (1u << p));
+    int farAs[4] = {};   // (roster3, online: the HOTD1 character drawn for a rig character this PC has not got)
+    for (int p = 0; p < 4; ++p) {   // charmaker: a seat's custom character: its body type (its parts by actor_dress), its hurt sound
+        actorCustom[p] = chars_on() ? charmaker_seat(p) : nullptr;
+        if (actorCustom[p] && actorCustom[p]->special != charmaker::kNoSpecial)
+            charDrawn_[p] = charmaker::drawn(*actorCustom[p]), actorCustom[p] = &charDrawn_[p];
+        seat_hurt[p] = actorCustom[p] ? charmaker_hurt_cue(*actorCustom[p]) : 0;
+        seat_fall[p] = actorCustom[p] && seat_hurt[p] == port::hurt::kWoman && actorCustom[p]->body == 34 ? port::hurt::kSophieFall : 0;
+        // rigchars (game/modchars.h): a rig mod's character: the seat's base body as it is (the rig is drawn over it by
+        // game/rigswap.cpp), its own cries when the mod has them (else the seat's)
+        rigSeat[p] = -1, mixSeat[p] = nullptr;
+        if (const charmaker::Preset* q = chars_on() ? pack_seat(p) : nullptr) {   // creator: a pack's parts: a rig over the seat's own body (without the pack: that body)
+            if (packparts::usable(*q)) {
+                rigSeat[p] = modchars::kMixSeat + p, mixSeat[p] = q;
+                seat_hurt[p] = charmaker_hurt_cue(*q);
+                seat_fall[p] = modchars::fallOfHurt(seat_hurt[p]);
+            }
+            continue;
+        }
+        const charmaker::Library& l = charmaker::library();
+        // (online, roster3: another player's: the same one of this PC's by its number, else the closest HOTD1 one)
+        int rig = -1;
+        if (chars_on() && l.remote[p]) {
+            if (l.remoteRig[p] && (rig = modchars::byNetId(l.remoteRig[p])) < 0)
+                farAs[p] = l.remoteAs[p];
+        } else if (chars_on() && charCustom[p] >= 0 && size_t(charCustom[p]) < l.list.size())
+            rig = l.list[size_t(charCustom[p])].rigChar;
+        if (rig >= 0) {
+            rigSeat[p] = rig;
+            actorCustom[p] = nullptr;
+            const int voice = modchars::voiceOf(rigSeat[p]);   // (packroster: voice = rogan / g: 1 / 2)
+            seat_hurt[p] = modchars::hasCries(rigSeat[p]) ? modchars::hurtCode(rigSeat[p]) : voice ? uint32_t(voice) : port::hurt::kOwn;
+            seat_fall[p] = modchars::fallCode(rigSeat[p]);
+        }
+    }
+    for (int p = 0; p < 4 && chars_on(); ++p)   // (farAs: drawing and sound only, the logic keeps pm_char)
+        if (const int as = farAs[p]; as != 0 && as != pm_char[p]) {
+            const PmExtra* x = pm_extra(as);
+            want[p] = x ? x->type : pm_table(as).type, any = true;
+            seat_hurt[p] = x || as >= 5 ? extra_hurt_cue(as) : (as & 1) ? port::hurt::kRogan : port::hurt::kG;
+        } else if (const PmExtra* x = pm_extra(pm_char[p]))
             want[p] = x->type, any = true;
+    for (int p = 0; p < 4; ++p)
+        if (actorCustom[p])
+            want[p] = actorCustom[p]->body, any = true;
     if (!any && !actorPm)
         return;
     if (std::equal(want, want + 4, actorSwap) && any == actorPm) {
@@ -1342,13 +1545,29 @@ void Runtime::actor_pm_sync()
 void Runtime::actor_areas_update()
 {
     actorAreas.clear();
+    if (cutAreas_)   // (Survival / Horde: their cut creatures' areas too, whoever is picked: Disiprin and Syndy were drawn with the
+        survival_areas();   // chapter's textures for a player with a character of the roster)
     if (!actorView && !actorPm)
         return;
     // (gallery.cpp galleryLook: where the game draws them. galfix3: the zombie Sophie in area 2 with row 13:92, as the
     // ending's event 6 draws her (area 2: kind111_texture_area; Chapter 4's stage has area 2 too, arcade_loader.cpp))
     static const int kAreas[][2] = {{60, 11}, {78, 12}, {67, 2}};
-    for (int r = 0; r < 4; ++r)
-        for (const auto& ta : kAreas) {
+    for (int r = 0; r < 4; ++r) {
+        // zombieplay: the playable creatures' areas, where the game draws them (the Gallery's look; Syndy, never drawn: area 7)
+        std::vector<std::array<int, 2>> want;
+        for (const auto& ta : kAreas)
+            want.push_back({ta[0], ta[1]});
+        if (zp::isRosterType(actorSwap[r])) {
+            const GalleryLook look = galleryLook(actorSwap[r]);
+            int area = look.area;
+            if (area == 0 && actorSwap[r] == 10)
+                area = 7;
+            if (area > 0) {
+                want.push_back({actorSwap[r], area});
+                actorAreaLook[area] = actorSwap[r];
+            }
+        }
+        for (const auto& ta : want) {
             if (actorSwap[r] != ta[0])
                 continue;
             std::function<void(uint32_t, int)> walk = [&](uint32_t part, int depth) {
@@ -1365,6 +1584,7 @@ void Runtime::actor_areas_update()
             for (int32_t i = 0; i >= 0 && i < n && n <= 32; ++i)
                 walk(mem.u32(h + 0x1C + 4 * uint32_t(i)), 1);
         }
+    }
 }
 
 // charsel: with the PC models the ending's talking heads (Rogan's 0x748 .. 0x757, G's 0x282 .. 0x291: ending.cpp
@@ -1509,6 +1729,12 @@ int Runtime::car_seat_type(int seat)
         const int t = actorSwap[seat];
         return t < 0 || t == own ? -1 : t;
     }
+    // rigqa (QA #4: the in-car close-up showed HOTD1's Rogan / G with HOTD2 characters picked): a rig mod character's
+    // seat gets the seat's own body, its parts marked (DrawModel::carSeat) for the rig to be drawn over them
+    if (rigSeat[seat & 1] >= 0)
+        return own;
+    if (const charmaker::Preset* p = charmaker_seat(seat))   // creator: a custom character sits in the seat's own pose (car_seats_dress)
+        return p->female() ? 34 : own;
     if (!chars_on())
         return -1;
     const int c = pm_seat_char(seat);
@@ -1583,6 +1809,7 @@ void Runtime::car_seats_dress()
         const int type = car_seat_type(s);
         if (type < 0 || type >= 100)
             continue;
+        const charmaker::Preset* custom = actorView || rigSeat[s] >= 0 ? nullptr : charmaker_seat(s);
         const uint32_t header = mem.u32(G::creature_type_headers + 4 * uint32_t(type));
         const int32_t n = header ? mem.at<int32_t>(header + 0x18) : 0;
         if (n <= 0 || n > 32 || mem.u32(kJoints + 4 * uint32_t(type)) != 20)
@@ -1638,16 +1865,18 @@ void Runtime::car_seats_dress()
             if (const uint32_t model = mem.u32(data); model != 0) {
                 DrawModel d = car;
                 d.model = model;
-                if (k == 6 && (type == 2 || (type >= 13 && type <= 15)))   // the players' own hand holds the gun: an
+                if (k == 6 && !custom && (type == 2 || (type >= 13 && type <= 15)))   // the players' own hand holds the gun: an
                     d.model = 0x36B;                                          // empty one (the hook's, MO_p_kousya)
                 apMul(car.m, q, d.m);
-                if (float fix[12]; (k == 1 || (k == 7 && !cane)) && actorPartFix(2, type, k, fix))
+                if (float fix[12]; (k == 1 || k == 6 || (k == 7 && !cane)) && actorPartFix(2, type, k, fix))
                     apMul(d.m, fix, d.m);
                 d.joint = int16_t(role);
+                if (rigSeat[s] >= 0)   // (rigqa: the rig mod character drawn over it)
+                    d.carSeat = int8_t(s);
                 parts.push_back(d);
                 if (k >= 0 && k < 12)
                     at[k] = int(parts.size()) - 1;
-                if (k == 8 && type == 2 && !pcType(2)) {   // Rogan's arcade coat (its first frame; PC models: built in)
+                if (k == 8 && type == 2 && !custom && !pcType(2)) {   // Rogan's arcade coat (its first frame; PC models: built in)
                     d.model = 0xB5;
                     parts.push_back(d);
                 }
@@ -1682,6 +1911,12 @@ void Runtime::car_seats_dress()
             for (int32_t i = 0; i < n; ++i)
                 walk(mem.u32(header + 0x1C + 4 * uint32_t(i)), base, 1);
         }
+        std::vector<SkinDraw> skins;
+        if (custom) {
+            float root[12];
+            apMul(car.m, base, root);
+            charmaker_car(*custom, type, root, parts, skins);
+        }
         if (std::getenv("HOTD_CAR_NOBODY"))   // testing: the car body left out (the legs seen)
             for (DrawModel& d : drawList)
                 if (d.model == 0x94F || d.model == 0x951)
@@ -1696,11 +1931,17 @@ void Runtime::car_seats_dress()
         if (!overlay)
             drawList.erase(drawList.begin() + std::ptrdiff_t(carSeatDraw_[s]));
         drawList.insert(drawList.begin() + std::ptrdiff_t(carSeatDraw_[s]), parts.begin(), parts.end());
+        if (custom) {
+            skinDraws.insert(skinDraws.end(), skins.begin(), skins.end());
+            continue;
+        }
         // the belly skin (arcade models, a type that has one) and Sophie's strip, as her body draws them
         if (!pcType(type) && at[8] >= 0 && at[9] >= 0 && mem.at<int16_t>(kSkinNumbers + 2 * uint32_t(type)) != -1) {
             SkinDraw c{type, {}, {}};
             std::memcpy(c.a, parts[size_t(at[8])].m, sizeof c.a);
             std::memcpy(c.b, parts[size_t(at[9])].m, sizeof c.b);
+            if (rigSeat[s] >= 0)   // (rigqa: the rig covers it when it is drawn over the seat)
+                c.body = kCarSeatBody + uint32_t(s);
             skinDraws.push_back(c);
         }
         if (!pcType(34) && type == 34 && at[10] >= 0 && at[11] >= 0) {
@@ -2054,11 +2295,34 @@ bool Runtime::coop4_scene_variant(int scene)
         // the viewer's actors for players 3 / 4 (section 14 "actors2", now also in the variations): what actor_dress
         // gives a body playing them, kept with the frame (a delayed copy draws an older frame): the woman's / man's jump
         // (actor_pose), Rogan's arcade coat on a body he plays
-        for (int s = 0; s < 2 && (actorView || actorPm); ++s)
+        // (and Rogan picked for the seat, no actor: his coat, which the copy of a body alone leaves out)
+        for (int s = 0; s < 2; ++s)
             for (int i = 0; i < 2; ++i) {
-                if (actorSwap[2 + s] < 0 || !rec.drawn[i])
+                if (!rec.drawn[i])
                     continue;
                 const int from = rec.type[i], to = coop4_scene_type(from, s);
+                if (!((actorView || actorPm) && actorSwap[2 + s] >= 0) && !(to == 2 && rigSeat[2 + s] < 0))
+                    continue;
+                // (a Creator character, a creature of the roster: dressed whole, as players 1 / 2's are. A creature had gaps at the waist
+                // and the knees: its own joints and belly were left out here)
+                if (actorCustom[2 + s] || zp::isRosterType(to)) {
+                    if (to < 0 || i != (seatSpec[s].src >= 0 ? seatSpec[s].src : s) || coop4_seat_map(s, from, to).empty())
+                        continue;
+                    std::vector<DrawModel>& cd = rec.customD[s];
+                    dressCustom_ = actorCustom[2 + s];
+                    actor_dress(body[i], from, to, coop4_seat_map(s, from, to), drawList.size(), skinDraws.size(), cd, rec.customS[s]);
+                    dressCustom_ = nullptr;
+                    for (DrawModel& d : cd) {
+                        cMul(inv, d.m, d.m);
+                        int of = -1;
+                        for (size_t j = 0; j < rec.d[i].size() && of < 0; ++j)
+                            if (rec.d[i][j].part == d.part && rec.d[i][j].shadow == d.shadow) of = int(j);
+                        rec.customOf[s].push_back(of);
+                    }
+                    for (SkinDraw& d : rec.customS[s])
+                        cMul(inv, d.a, d.a), cMul(inv, d.b, d.b);
+                    continue;
+                }
                 if (to < 0 || coop4_part_map(from, to).empty())
                     continue;
                 rec.dressTo[s][i] = to;
@@ -2071,7 +2335,7 @@ bool Runtime::coop4_scene_variant(int scene)
                 };
                 const std::map<uint32_t, std::array<float, 12>>& pose = actor_pose(body[i], from, to);
                 float probe[12];
-                const bool fixParts = actorPartFix(from, to, 1, probe);   // (Dr. Curien: actorPartFix)
+                const bool fixParts = actorPartFix(from, to, 1, probe) || actorPartFix(from, to, 6, probe);   // (Dr. Curien: actorPartFix)
                 if (!pose.empty() || fixParts) {
                     static const std::array<float, 12> kId = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
                     std::vector<std::array<float, 12>>& pc = rec.poseC[s][i];
@@ -2221,7 +2485,7 @@ bool Runtime::coop4_scene_variant(int scene)
         const int fromType = r.type[srcI], toType = fromType == 0 ? -1 : coop4_scene_type(fromType, s);
         if (toType < 0)
             continue;
-        const std::map<uint32_t, uint32_t>& map = coop4_part_map(fromType, toType);
+        const std::map<uint32_t, uint32_t>& map = coop4_seat_map(s, fromType, toType);
         if (map.empty())
             continue;
         Placed& pl = placed[s];
@@ -2465,6 +2729,35 @@ bool Runtime::coop4_scene_variant(int scene)
         const std::vector<DrawModel>& src = pl.r->d[pl.srcI];
         const std::vector<int>& pair = scene4pPair_[pl.srcI];
         const bool paired = pl.mirror && pair.size() == src.size() && scene4pLink_[pl.srcI].size() == src.size();
+        if (const std::vector<DrawModel>& cd = pl.r->customD[ps]; !cd.empty()) {   // a Creator character, a creature: dressed with the frame
+            std::vector<std::array<float, 12>> to(cd.size());   // (each part's own way: mirrored, where its pair's motion takes it)
+            for (size_t j = 0; j < cd.size(); ++j) {
+                std::memcpy(to[j].data(), toCam, sizeof toCam);
+                if (const int of = pl.r->customOf[ps][j]; paired && of >= 0) {
+                    float m[12], back[12];
+                    cMul(src[size_t(pair[size_t(of)])].m, scene4pLink_[pl.srcI][size_t(of)].data(), m);
+                    cInvRigid(src[size_t(of)].m, back);
+                    cMul(m, back, m);
+                    cMul(toCam, m, to[j].data());
+                }
+                DrawModel c = cd[j];
+                cMul(to[j].data(), cd[j].m, c.m);
+                drawList.push_back(c);
+            }
+            for (const SkinDraw& sd : pl.r->customS[ps]) {   // (a skin goes with the two parts it joins)
+                SkinDraw c = sd;
+                c.copySeat = int8_t(2 + ps);
+                auto with = [&](const float* m, float* o) {
+                    const float* t = toCam;
+                    for (size_t j = 0; j < cd.size() && t == toCam; ++j)
+                        if (!cd[j].shadow && std::equal(m, m + 12, cd[j].m)) t = to[j].data();
+                    cMul(t, m, o);
+                };
+                with(sd.a, c.a), with(sd.b, c.b);
+                skinDraws.push_back(c);
+            }
+            continue;
+        }
         // the viewer's actor for this seat (made with the frame): its pose, Rogan's coat
         const bool dressed = pl.r->dressTo[ps][pl.srcI] == pl.toType;
         const std::vector<std::array<float, 12>>& poseC = pl.r->poseC[ps][pl.srcI];
@@ -2477,6 +2770,7 @@ bool Runtime::coop4_scene_variant(int scene)
         };
         const bool ownCoat = dressed && pl.toType == 2 && pl.r->type[pl.srcI] == 2;   // Rogan copied as Rogan: his coat
         const int coatAt = dressed ? pl.r->coatAt[ps][pl.srcI] : -1;
+        const bool rig = !dressed && rigSeat[2 + ps] >= 0;   // (a rig mod's character: the copied body as it is, the rig over it)
         const size_t firstOut = drawList.size();   // (polish28: this copy's draws, for Dr. Curien's cane arm)
         std::vector<size_t> outAt(src.size(), SIZE_MAX);   // (pmfix: each source draw's copy in drawList)
         for (size_t j = 0; j < src.size() + (coatAt >= 0 ? 1 : 0); ++j) {
@@ -2485,8 +2779,12 @@ bool Runtime::coop4_scene_variant(int scene)
             const DrawModel& d = src[sj];
             if (!coat && !ownCoat && isRoganCoat(d, mem.u32(d.part)))   // Rogan's coat: his own
                 continue;
+            if (rig && isRoganCoat(d, mem.u32(d.part)))
+                continue;
             DrawModel c = d;
-            c.model = coat ? pl.r->coatModel[ps][pl.srcI] : coop4_copy_model(*pl.map, pl.r->type[pl.srcI], pl.toType, d);
+            c.model = rig ? d.model : coat ? pl.r->coatModel[ps][pl.srcI] : coop4_copy_model(*pl.map, pl.r->type[pl.srcI], pl.toType, d);
+            c.hotd1Look = !rig;   // (as actor_dress)
+            if (rig) c.copySeat = int8_t(2 + ps);
             if (c.model == 0)
                 continue;   // (a part the actor has none of)
             if (static const bool tr = std::getenv("HOTD_TRACE_SCENE4P") != nullptr; tr && log && !pl.map->count(d.model) && unmappedLogged_.insert(d.model).second)
@@ -2522,8 +2820,11 @@ bool Runtime::coop4_scene_variant(int scene)
             if (!coat)
                 outAt[sj] = drawList.size();
             drawList.push_back(c);
-            if (const uint32_t gunModel = coat ? 0 : actor_gun_model(pl.r->type[pl.srcI], pl.toType, d); gunModel != 0)   // (rellook)
+            if (const uint32_t gunModel = coat || rig ? 0 : actor_gun_model(pl.r->type[pl.srcI], pl.toType, d); gunModel != 0) {   // (rellook; at the person's hand's place, not the turned one's)
+                if (float fix[12], inv[12]; posed && actorPartFix(pl.r->type[pl.srcI], pl.toType, 6, fix))
+                    apInvRigid(fix, inv), apMul(c.m, inv, c.m);
                 c.model = gunModel, drawList.push_back(c);
+            }
         }
         // polish28 (user 10-28: Curien in the P3 / P4 roles "still only gets the old hand fix"): his cane arm re-built
         // from this copy's drawn chest with his idle's joints, as actor_dress does for players 1 / 2
@@ -2536,6 +2837,7 @@ bool Runtime::coop4_scene_variant(int scene)
                 continue;
             SkinDraw c = sd;
             c.type = dressed && sd.type == kSophieStrip ? sd.type : pl.toType;
+            c.copySeat = int8_t(2 + ps);
             float a[12], b[12];
             std::memcpy(a, sd.a, sizeof a);
             std::memcpy(b, sd.b, sizeof b);
@@ -2556,6 +2858,7 @@ bool Runtime::coop4_scene_variant(int scene)
                 if (at[0] < 0 || at[1] < 0 || outAt[size_t(at[0])] == SIZE_MAX || outAt[size_t(at[1])] == SIZE_MAX)
                     return;
                 SkinDraw c{type, {}, {}};
+                c.copySeat = int8_t(2 + ps);
                 std::memcpy(c.a, drawList[outAt[size_t(at[0])]].m, sizeof c.a);
                 std::memcpy(c.b, drawList[outAt[size_t(at[1])]].m, sizeof c.b);
                 skinDraws.push_back(c);

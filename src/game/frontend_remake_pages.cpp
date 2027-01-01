@@ -412,7 +412,7 @@ void Frontend::remakeChapters()
     rGrid_ = true;
     Widget* title = rWidget(0, 12, cw_, 44, &Frontend::drawRLabel, "Chapter Select");
     title->user = int(kRowLit), title->seed = 17;
-    static const char* const kBoss[4] = {"The Chariot", "The Hanged Man", "The Hermit", "The Magician"};
+    static const char* const kBoss[4] = {"The Chariot", "The Hangedman", "The Hermit", "The Magician"};
     const int gap = 14, cardW = std::min(176, (cw_ - 48 - 3 * gap) / 4), x0 = (cw_ - (4 * cardW + 3 * gap)) / 2;
     for (int c = 0; c < 4; ++c) {
         const bool on = chapterEnabled[c] && onChapter;
@@ -459,7 +459,7 @@ void Frontend::remakeBossMode()
     title->user = int(kRowLit), title->seed = 23;
     static const char* const kHelp[5] = {
         "The Chariot (Chapter 1's boss): beat it as fast as you can, the best times go in its table",
-        "The Hanged Man (Chapter 2's boss): beat it as fast as you can, the best times go in its table",
+        "The Hangedman (Chapter 2's boss): beat it as fast as you can, the best times go in its table",
         "The Hermit (Chapter 3's boss): beat it as fast as you can, the best times go in its table",
         "The Magician (Chapter 4's boss): beat it as fast as you can, the best times go in its table",
         "All Bosses: the four bosses one after the other on one clock"};

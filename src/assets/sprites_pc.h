@@ -24,8 +24,11 @@ public:
     // stage 1..4: the colours go through STAGEn.TBL / STAGEn.PAL (the PC's 8-bit palette), as the game draws them
     // bloodColour: PcConfig::blood (display2: the pages of that blood set, as the PC game's TEXTURE.VMC)
     // palette (menuart): another TBL / PAL pair by name ("MENU": the front end's menu.pal) instead of STAGEn
+    // direct (pcgfx3, PC Renderer: Direct3D): no palette at all, the pages' own ARGB1555 colours. THOTD.EXE's Direct3D
+    // driver makes every texture, the 2D's too, in a 16-bit format (0x584390 / 0x5850B0) unless 8-bit palettised ones
+    // are asked for and offered, and its palette load (+0x34 0x585530: stageN / title / menu / brown.pal) then returns
     bool load(const std::string& installDir, std::string& err, int stage = 1, int bloodColour = 0,
-              const std::string& palette = "");
+              const std::string& palette = "", bool direct = false);
     bool loaded() const { return !sprites_.empty(); }
     // draws sprite `id` with its origin at (x, y) of a kWidth x kHeight RGBA canvas
     void draw(std::vector<uint8_t>& canvas, int id, int x, int y) const;
@@ -41,9 +44,17 @@ public:
     std::vector<uint8_t> image(int id) const;
     // the PC's grey look (pcpolish3): while set, the pages through BROWN.TBL / BROWN.PAL (as the textures)
     void setBrown(bool on) { brown_ = on && !brownPages_.empty(); }
+    bool brown() const { return brown_; }
+    // h2hud: a colour of ours (a HUD mod's picture) as the grey look draws the PC's own: its RGB555 through BROWN.TBL /
+    // BROWN.PAL, as the pages are (false, rgba untouched: no brown tables). Opaque-or-soft pixels alike; alpha kept
+    bool brownRgba(uint8_t* rgba, size_t pixels) const;
     // pmfix2: a picture of ours under a sprite ID past the PC's (the PC Mode extras' portraits, made from the models at
     // first launch): w x h RGBA (alpha 0: not drawn), drawn with its top-left at (x + ox, y + oy); kept over load()
-    void addImage(int id, int w, int h, std::vector<uint8_t> rgba, int ox = 0, int oy = 0);
+    // srclook: over = true (a HUD mod's picture): its soft texels composite over what the canvas holds (alpha kept where the
+    // canvas is empty, so a haze over the 3D stays see-through); false: blended into the canvas's colour, drawn opaque (as before)
+    void addImage(int id, int w, int h, std::vector<uint8_t> rgba, int ox = 0, int oy = 0, bool over = false);
+    // hudmods: takes a picture added under `id` away again (the sprite is the PC's own once more)
+    void removeImage(int id) { custom_.erase(id); }
     // the top-left of sprite id's pieces (0, 0 when unknown): where a picture standing in for it goes
     void origin(int id, int& ox, int& oy) const;
     // pchotfix: sprite id has pieces and every one of their pages was read (false: not drawn, or only in part: another
@@ -80,8 +91,9 @@ private:
     std::vector<Sprite> sprites_;
     std::map<int, std::vector<uint8_t>> pages_;   // page number -> 256 x 256 RGBA
     std::map<int, std::vector<uint8_t>> brownPages_;   // the same through BROWN.TBL / BROWN.PAL
+    std::vector<uint8_t> brownTbl_, brownPal_;          // h2hud: BROWN.TBL / BROWN.PAL (brownRgba)
     bool brown_ = false;
-    struct Custom { int w = 0, h = 0, ox = 0, oy = 0; std::vector<uint8_t> rgba; };
+    struct Custom { int w = 0, h = 0, ox = 0, oy = 0; std::vector<uint8_t> rgba; bool over = false; };
     std::map<int, Custom> custom_;
 };
 

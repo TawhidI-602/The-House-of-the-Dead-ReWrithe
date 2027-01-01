@@ -5,13 +5,18 @@
 // Routines not ported yet are virtual "boundaries": the proof harness replays their recorded effects (docs/proof.md).
 #pragma once
 
+#include "port/blood_sizes.h"
+#include "port/shot_balls.h"
 #include "port/coop4.h"
 #include "port/globals.h"
+#include "port/hurt_set.h"
 #include "port/mem.h"
 #include "port/pm_maths.h"
+#include "port/shot_damage.h"
 #include "port/tgp.h"
 #include "port/types.h"
 #include "port/util.h"
+#include "port/zombie_chars.h"
 
 #include <array>
 #include <cmath>
@@ -30,6 +35,9 @@ extern bool (*gHitHold)(int player);
 // it chases waits before its bite / strike (its prompt's rescue timer has not run out): the run-after routines'
 // arrival tests (enemy_actions.cpp). Null outside those ticks
 extern bool (*gPreyHold)(uint32_t obj);
+// (ours, Survival: the iron-ball zombie in an arena whose room has no ball) the texture area whose ball and chain models
+// are drawn; -1: the room's own (the arcade's tables 0xAFCF0 / 0xAFD40 hold them for areas 4, 5, 8 and 9 only)
+extern int gIronBallArea;
 // and (totd8, 2026-11-05: "a boss's strikes between sentences play with no damage: hold the strike animation itself")
 // whether a boss's own strike waits: asked where each boss begins one (the Chariot's and the Hermit's attack actions,
 // the Hangedman's claw and swoops, the Magician's lunge); held, the boss goes on with its idle / hover / swoops. Null
@@ -178,24 +186,76 @@ public:
     // base's exactly; only the drawn body differs (`type`: Runtime::actor_pm_sync puts it in actorSwap, the viewer's
     // actor-swap draws). pcModel false: the 1998 PC files have no model of it (the base's body with --models pc)
     struct PmExtra { const char* name; int32_t type; int base; const char* key; bool pcModel; };
-    static constexpr int kPmPcChars = 7, kPmCharCount = 20;
+    static constexpr int kPmPcChars = 7, kPmCharCount = zp::kLastChar + 1;   // (zombieplay: 20.. the roster, port/zombie_chars.h)
     static const PmExtra* pm_extra(int ch)
     {
-        static const PmExtra e[kPmCharCount - kPmPcChars] = {
-            {"Researcher (1)", 17, 6, "r1", true}, {"Researcher (2)", 19, 6, "r2", true},
-            {"Researcher (3)", 20, 6, "r3", true}, {"Researcher (4)", 21, 6, "r4", true},
-            {"Researcher (5)", 22, 6, "r5", true}, {"Researcher (6)", 49, 6, "r6", true},
-            {"Researcher (woman)", 23, 5, "w1", true}, {"Researcher (woman, 2)", 25, 5, "w2", true},
-            {"Researcher (woman, 3)", 26, 5, "w3", true}, {"Researcher (woman, 4)", 27, 5, "w4", true},
-            {"Dr. Curien", 60, 6, "curien", true}, {"Dr. Curien (Dead)", 78, 6, "curien2", true},
-            {"Sophie (zombie)", 67, 5, "zsophie", false},
-        };
-        return ch >= kPmPcChars && ch < kPmCharCount ? &e[ch - kPmPcChars] : nullptr;
+        static const std::array<PmExtra, kPmCharCount - kPmPcChars> e = [] {
+            std::array<PmExtra, kPmCharCount - kPmPcChars> a{};
+            const PmExtra first[zp::kLastBase - kPmPcChars + 1] = {
+                {"Researcher (1)", 17, 6, "r1", true}, {"Researcher (2)", 19, 6, "r2", true},
+                {"Researcher (3)", 20, 6, "r3", true}, {"Researcher (4)", 21, 6, "r4", true},
+                {"Researcher (5)", 22, 6, "r5", true}, {"Researcher (6)", 49, 6, "r6", true},
+                {"Researcher (woman)", 23, 5, "w1", true}, {"Researcher (woman, 2)", 25, 5, "w2", true},
+                {"Researcher (woman, 3)", 26, 5, "w3", true}, {"Researcher (woman, 4)", 27, 5, "w4", true},
+                {"Dr. Curien", 60, 6, "curien", true}, {"Dr. Curien (Dead)", 78, 6, "curien2", true},
+                {"Sophie (zombie)", 67, 5, "zsophie", false},
+            };
+            for (size_t i = 0; i < std::size(first); ++i)
+                a[i] = first[i];
+            // zombieplay: the roster (port/zombie_chars.h)
+            for (int i = 0; i < zp::kCount; ++i)
+                a[std::size(first) + size_t(i)] = {zp::kRoster[i].name, zp::kRoster[i].type, zp::kRoster[i].base, zp::kRoster[i].key,
+                                                   zp::kRoster[i].pcModel};
+            return a;
+        }();
+        if (zp::isMore(ch)) {   // (their own numbers, after the roster's)
+            static const auto little = [] {
+                std::array<PmExtra, std::size(zp::kMore)> a{};
+                for (size_t i = 0; i < a.size(); ++i)
+                    a[i] = {zp::kMore[i].name, zp::kMore[i].type, zp::kMore[i].base, zp::kMore[i].key, zp::kMore[i].pcModel};
+                return a;
+            }();
+            return &little[size_t(ch - zp::kMoreFirst)];
+        }
+        return ch >= kPmPcChars && ch < kPmCharCount ? &e[size_t(ch - kPmPcChars)] : nullptr;
     }
+    static constexpr int kPmCharEnd = zp::kMoreLast + 1;   // (every number under it with pm_extra or below kPmPcChars is a character)
+    static bool pm_known(int ch) { return (ch >= 0 && ch < kPmPcChars) || pm_extra(ch) != nullptr; }
     // the PC character whose rules a character plays by (itself for 0..6)
-    static int pm_rules_char(int ch) { const PmExtra* x = pm_extra(ch); return x ? x->base : ch; }
+    // charmaker (the Character Maker, game/charmaker.h; ours): the custom characters kPmCustomFirst + the library index. Each
+    // plays by a PC character's rules (pm_custom_base[i]: Rogan 1 for the Male / Creature groups, Sophie 5 for the
+    // Female one: her motions are the women's; set by the game layer from the library, charmaker::syncNames); the
+    // drawn body is the preset's (Runtime::actor_pm_sync)
+    static constexpr int kPmCustomFirst = 60, kPmCustomCount = 384;   // (charmaker.h kCharFirst, kMaxCharacters)
+    static bool pm_custom(int ch) { return ch >= kPmCustomFirst && ch < kPmCustomFirst + kPmCustomCount; }
+    static inline int pm_custom_base[kPmCustomCount] = {};   // (0: no such entry: Rogan's rules)
+    static inline const char* pm_custom_name[kPmCustomCount] = {};
+    static inline bool pm_custom_locked[kPmCustomCount] = {};   // (a Creature character before the unlock: not offered online)
+    static int pm_rules_char(int ch)
+    {
+        if (pm_custom(ch))
+            return pm_custom_base[ch - kPmCustomFirst] > 0 ? pm_custom_base[ch - kPmCustomFirst] : 1;
+        const PmExtra* x = pm_extra(ch);
+        return x ? x->base : ch;
+    }
     static const PmStats& pm_table(int ch)
     {
+        if (pm_custom(ch)) {   // (charmaker: the base's row under the slot's name)
+            static PmStats c[kPmCustomCount];
+            const int i = ch - kPmCustomFirst;
+            c[i] = pm_table(pm_rules_char(ch));
+            c[i].name = pm_custom_name[i] ? pm_custom_name[i] : "Custom";
+            return c[i];
+        }
+        if (zp::isMore(ch)) {
+            static const auto little = [] {
+                std::array<PmStats, std::size(zp::kMore)> a{};
+                for (size_t i = 0; i < a.size(); ++i)
+                    a[i] = pm_table(zp::kMore[i].base), a[i].name = zp::kMore[i].name;
+                return a;
+            }();
+            return little[size_t(ch - zp::kMoreFirst)];
+        }
         if (const PmExtra* x = pm_extra(ch)) {
             static const auto ext = [] {
                 std::array<PmStats, kPmCharCount - kPmPcChars> a{};
@@ -226,35 +286,108 @@ public:
         else
             return pm_char[p & 3];
     }
-    // charsel4 (user 2026-11-09): the seat whose look and sound a seat takes: the HUD color (the label, the torches'
-    // flames, players 3 / 4's band), the crosshair, the shot's spark / flash and the gunshot. The seat's own (P1 red,
+    // charsel4 (user 2026-11-09): the seat whose look and voice a seat takes: the HUD color (the label, the torches'
+    // flames, players 3 / 4's band), the crosshair, the shot's spark / flash and the hurt cries. The seat's own (P1 red,
     // P2 blue, P3 green, P4 yellow), except Rogan and G, "the legacy characters": in any seat Rogan is always player
-    // 1's (red, gunshot 0xA01208) and G always player 2's (blue, 0xA01207). Only with the seats' characters drawn
+    // 1's (red) and G always player 2's (blue). The gunshot is the seat's (shot_cue). Only with the seats' characters drawn
     // (chars_on: PC Mode or a Character Select pick; PC Mode's defaults Rogan / G in seats 1 / 2 change nothing); the
     // arcade's own games and the proofs keep the seat. pm_char is synced online, so both PCs compute the same.
     // Ours: the PC's player_shoot picks its cue by seat (THOTD.EXE 0x4365C4) and no HUD code reads 0x5CE4E4
     static constexpr int look_seat_of(int seat, int ch) { return ch == 1 ? 0 : ch == 2 ? 1 : seat; }
+    // a seat bit: its own color whoever it plays as (players 3 / 4 with a custom or a pack's character, whose rules are
+    // Rogan's or G's: they showed red / blue for green / yellow; actor_pm_sync sets it). Seats 3 / 4 only: draws and sounds
+    uint8_t own_look = 0;
     int look_seat(int p) const
     {
         if constexpr (P::pc)
             return p;
         else
-            return chars_on() ? look_seat_of(p, pm_char[p & 3]) : p;
+            return chars_on() && !((own_look >> (p & 3)) & 1) ? look_seat_of(p, pm_char[p & 3]) : p;
     }
-    // seat p's gunshot (player_shoot / the cut-scenes' shots): players 1 / 3 0xA01208, 2 / 4 0xA01207, by look_seat
-    static constexpr uint32_t shot_cue_of(int look) { return (look & 1) == 0 ? 0xA01208u : 0xA01207u; }
-    uint32_t shot_cue(int p) const { return shot_cue_of(look_seat(p)); }
-    // fix141 (GitHub #88: G picked as player 1 still cried with Rogan's voice): the players' voices follow look_seat
-    // as the gunshot does. The arcade picks them by seat: Rogan's (player 1's) 0xA01455 / 0xA01456 hit cries and
+    // seat p's gunshot (player_shoot / the cut-scenes' shots): players 1 / 3 0xA01208, 2 / 4 0xA01207, whoever is
+    // picked (user 2026-12-27: by the character, a Rogan in seat 2 sounded like player 1)
+    static constexpr uint32_t shot_cue_of(int seat) { return (seat & 1) == 0 ? 0xA01208u : 0xA01207u; }
+    uint32_t shot_cue(int p) const { return shot_cue_of(p); }
+    // fix141 (GitHub #88: G picked as player 1 still cried with Rogan's voice): the players' voices follow look_seat.
+    // The arcade picks them by seat: Rogan's (player 1's) 0xA01455 / 0xA01456 hit cries and
     // 0xA01457 knocked flying, G's (player 2's) 0xA01458 / 0xA01459 / 0xA0145A. `cue` is what the arcade sends for
     // seat p; only Rogan / G sitting in another seat than their own changes it to their set (the arcade's own games,
     // the proofs and the other characters keep the arcade's choice, its quirks too). Other cues pass unchanged
+    // zombieplay (user 2026-12-17): the player's own hurt cry of an extra character that has its own: the researchers'
+    // death screams (port/hurt_set.h kMan / kWoman, in turn: no random draw, the game state stays the base's),
+    // each playable zombie's hit voice (enemy_voice's table: the large ones' set 0; the others both sets' in turn), the Magician's boss cry. 0: none
+    // (Rogan's / G's as before). User 2026-12-28: Sophie and the Researcher too (they cried as Rogan / G); the zombie
+    // Sophie and the dead Dr. Curien silent. A set or a cue
+    uint32_t extra_hurt_cue(int ch) const
+    {
+        if constexpr (P::pc)
+            return 0;
+        if (ch == 5 || ch == 6)
+            return ch == 5 ? hurt::kWoman : hurt::kMan;
+        const PmExtra* x = pm_extra(ch);
+        if (!x)
+            return 0;
+        if (const zp::Entry* row = zp::entryOf(ch)) {
+            const zp::Entry& e = *row;
+            if (e.hurtCue)
+                return e.hurtCue;
+            return e.hurtType < 0 ? 0 : zp::voiceSet0(e.hurtType) ? mem.u32(G::enemy_voice_sounds + 0x10u) : hurt::kCreatures;
+        }
+        const int t = x->type;
+        if (t == 17 || t == 19 || t == 20 || t == 21 || t == 22 || t == 49)   // the men researchers
+            return hurt::kMan;
+        if (t == 60)
+            return hurt::kCurien;
+        if (t == 23 || t == 25 || t == 26 || t == 27)                           // the women
+            return hurt::kWoman;
+        return t == 67 || t == 78 ? hurt::kSilent : 0;
+    }
+    // charmaker: a custom character's hurt sound per seat (Runtime::actor_pm_sync from the preset): 0 none (as above),
+    // a set or a cue (port/hurt_set.h). Only a custom character's seat sets it
+    uint32_t seat_hurt[4] = {0, 0, 0, 0};
+    uint32_t seat_fall[4] = {0, 0, 0, 0};     // the character's own fall scream (a cue; 0: by seat_hurt, port/hurt_set.h fall)
+    mutable uint32_t cryTurn[4] = {0, 0, 0, 0};   // each seat's cries of a set of three in turn (sound only: no game state)
+    // the next sound_cue is a player's cry with a creature's voice: the game's own, a pack's creature voices are not his
+    // (user 2026-12-28, picked by ear from HOTD1's)
+    virtual void cry_own() const {}
+    uint32_t cry_heard(uint32_t cue) const
+    {
+        if (cue == hurt::kLargeCreature || cue == hurt::kCreature || cue == hurt::fall(hurt::kLargeCreature, 0) || cue == hurt::fall(hurt::kCreature, 0))
+            cry_own();
+        return cue;
+    }
     uint32_t voice_cue(int p, uint32_t cue) const
     {
+        if (const uint32_t h = seat_hurt[p & 3]; h != 0 && chars_on() && cue >= 0xA01455u && cue <= 0xA0145Au) {
+            if (h == hurt::kOwn) {
+                cue = hurt::own(cue);
+            } else {
+                return cry_heard(hurt::cry(h, h == hurt::kRogan || h == hurt::kG ? (cue - 0xA01455u) % 3 : cryTurn[p & 3]++));
+            }
+        }
+        if constexpr (!P::pc)
+            if (cue >= 0xA01455u && cue <= 0xA0145Au && chars_on())
+                if (const uint32_t own = extra_hurt_cue(pm_char[p & 3]); own != 0)
+                    return cry_heard(hurt::cry(own, cryTurn[p & 3]++));   // zombieplay
         const int look = look_seat(p);
         if (cue < 0xA01455u || cue > 0xA0145Au || look == p)
             return cue;
         return ((look & 1) != 0 ? 0xA01458u : 0xA01455u) + (cue - 0xA01455u) % 3;
+    }
+    // the scream of a player thrown down or knocked flying (cue: the arcade's for seat p, 0xA01457 / 0xA0145A): each
+    // character's own, else as voice_cue
+    uint32_t fall_cue(int p, uint32_t cue) const
+    {
+        if (!chars_on()) return voice_cue(p, cue);
+        uint32_t h = seat_hurt[p & 3], own = seat_fall[p & 3];
+        if constexpr (!P::pc)
+            if (h == 0) {
+                h = extra_hurt_cue(pm_char[p & 3]);
+                if (pm_char[p & 3] == 5) own = hurt::kSophieFall;
+            }
+        if (own == 0 && h != 0) own = hurt::fall(h, h == hurt::kOwn ? cue : (look_seat(p) & 1) != 0 ? 0xA0145Au : 0xA01457u);
+        if (own == 0) return voice_cue(p, cue);
+        return cry_heard(own);
     }
     // the creature type of seat p's body in PC Mode (+0x10 through 0x5CE358: player_char_models_set 0x50C114, the
     // endings 0x4AA52C-0x4AB148; character 0 (No Player) has Rogan's type 2)
@@ -650,6 +783,9 @@ public:
     // never online; false in the proofs): Invincibility, no hit takes a life (player_hit_take, the projectiles' hit);
     // Infinite Ammo, a shot takes no round (player_shoot)
     bool cheatInvincible = false, cheatInfiniteAmmo = false;
+    // light gun feedback (GitHub #115, game/gun_feedback.h): each seat's rounds fired since the start (player_shoot's own
+    // line: not an empty click, a pull off the screen or one that skips a scene). Only counted: the game never reads it
+    uint32_t shotsFired[4] = {};
     // Survival Mode (survival2, user 2026-11-03: points as in Call of Duty's Zombies): enemy_part_hits tells the runtime
     // of each frame a creature was hit (the seats whose shots hit it: bits; its killer when the hits killed it, else -1;
     // the seats that hit its head, part class 1: bits) and the game's own add_score does nothing (the score is
@@ -657,6 +793,15 @@ public:
     bool survivalScoring = false;
     uint32_t survivalHitSeats = 0;   // (part_hit: the seats whose shots hit a part of the creature this frame; read only by Survival)
     virtual void survival_hits(uint32_t obj, uint32_t seats, int killer, uint32_t headSeats) { (void)obj, (void)seats, (void)killer, (void)headSeats; }
+    virtual bool survival_immune(uint32_t obj) { (void)obj; return false; }   // (Survival's axe throwers)
+    virtual uint8_t cut_flinch(uint32_t obj, int partClass) { (void)obj, (void)partClass; return 0; }   // the hit class of a hit that made no wound (game/cut_flinch.h)
+    virtual bool cut_chest_torn(int type) { (void)type; return false; }   // a chest's last wound takes the head and both arms with it at once (game/cut_gore.cpp)
+    virtual uint32_t cut_arms(uint32_t obj, uint32_t lost) { (void)obj; return lost; }   // parts_lost as its attacks read it (Syndy: her sides are the other way round; game/syndy_arms.cpp)
+    virtual bool cut_heavy(uint32_t obj) { (void)obj; return false; }   // a cut creature whose blow sounds as the big ones' (Syndy: Gilmore's; game/cut_flinch.cpp)
+    virtual uint32_t cut_cry(uint32_t obj) { (void)obj; return 0; }   // a hit creature's own cry; 0: its voice set's (game/cut_flinch.h)
+    int hitPartClass = -1;   // (part_hit: the class of the last part hit this frame; read only by cut_flinch's call)
+    virtual void pose_own_done(uint32_t obj) { (void)obj; }   // after its draw: what pose_own set aside, back
+    virtual void pose_own(uint32_t obj) { (void)obj; }   // after body_pose: joints of the frame's pose set apart (Syndy's arms)
     // weapons (ours, user 2026-11-04; game/weapons.h, docs/weapons.md): Survival's guns. The runtime sets each
     // seat's shot before the frame: extra rays at offsets from the aim (the shotgun's spread, the double pistols' second
     // gun; their flashes), a range for them, an explosion's radius at the hit (the Magician's Hand: area damage, given
@@ -672,6 +817,17 @@ public:
         int damage = 100;            // the damage of each hit, percent of the game's own
     };
     bool weaponHooks = false;
+    // Shot Damage (ours, port/shot_damage.h): Story and Horde only. Not in PC Mode (its character's own factor is the
+    // damage), Survival (its shop's balance), the attract demo or the PC's own logic. 100: nothing changes
+    int shotDamage = kShotDamageNormal;
+    int32_t shot_scaled(int32_t d) const
+    {
+        if constexpr (P::pc)
+            return d;
+        else
+            return survivalScoring || pm_on() || mem.template at<int16_t>(G::game_mode) != 4 ? d : shot_damage(d, shotDamage);
+    }
+    bool shot_changed() const { return shot_scaled(100) != 100; }
     WeaponShot weaponShot[4];
     // totd6 (The Typing of the Dead 0; the PC TotD shows no bullets, user 2026-11-05): player 1's bullet row is not
     // drawn (hud_ammo_draw puts its places out); false everywhere else
@@ -688,6 +844,8 @@ public:
         int shots = 0, hits = 0;
     };
     SecondGun secondGun[4];
+    ShotBalls shotBalls;   // gunflash (ours; drawing only)
+    BloodSizes bloodSizes; // sprays (ours; drawing only)
     // pct: the damage percent of a hit at its middle (survfix3: falling off to 40 % at the radius; blastObj / blastPct:
     // the creature enemy_part_hits is on and its percent, for weapon_damage)
     struct WeaponBlast { float at[3] = {}; float radius = 0; int seat = -1; int pct = 100; uint64_t frame = 0; uint32_t done[32] = {}; int doneN = 0; };
@@ -725,12 +883,14 @@ public:
     // survfix3: the aim ray (world space: o, the unit direction d) against the stage (the view's walls and ground, the
     // ragdolls' triangles; headless: the floor of the creatures near the ray); t: the distance to the first triangle
     // within maxT. The runtime's (game/weapons.cpp Weapons::worldRay); none: false
+    bool weapon_floor_ray(const float o[3], const float d[3], float maxT, float& t);   // (.. or the ground the creatures walk on)
     virtual bool weapon_world_ray(const float o[3], const float d[3], float maxT, float& t) { (void)o, (void)d, (void)maxT, (void)t; return false; }
     void weapon_bolts_update();                     // shot_resolve, each frame: the bolts fly, explode on arrival
     void weapon_blast_at(int seat, const float at[3], float radius, int pct = 100);   // the explosion (camera space): hits, look, sound
     void weapon_blast_items(int seat, const float at[3], float radius, uint32_t skip);   // survfix3: the items within it hit as a shot
     uint64_t weaponFrame = 0;        // the runtime's frame (the explosion's age)
     virtual void weapon_kill(uint32_t obj, int killer) { (void)obj, (void)killer; }   // a creature's hits killed it (the drops)
+    virtual void creature_killed(uint32_t obj) { (void)obj; }   // fxanim: the same kill, always (the HOTD2 Effects mod's tally; draw only)
     void weapon_extra_shots(int p, bool hitMain);   // shot_resolve: the seat's extra rays and explosion (shooting.cpp)
     void weapon_blast_hit(uint32_t obj);            // enemy_part_hits: the explosions' hits on this creature
     // (one of them; hordepub: ids / nIds: only parts with these ids (bosses: the parts that take damage), every part
@@ -747,6 +907,11 @@ public:
     // 0 everywhere else: the original's 14 (a 15th creature got no slot and shared slot 0's skin and table entry)
     int extraBodySlots = 0;
     uint32_t extraBodyTable = 0;
+    // survcrash (Survival Mode only): body_free_parts frees the blend target pose (+0xE4) too. The original's body_init
+    // allocates five pose buffers and body_free_parts frees four (not +0xE4, maincpu 0x39030): a block lost per body,
+    // harmless in a chapter (the heap is reset with it) but in an endless Survival game ~1000 of them (round ~25) split
+    // the heap until mem_alloc finds no block ("memory allocation error", debug_halt). false everywhere else: as the original
+    bool freeBlendTo = false;
     uint32_t body_slot_addr(int32_t slot) const
     {
         return extraBodySlots && slot >= 16 ? extraBodyTable + 4 * uint32_t(slot - 16) : G::player_bodies + 4 * uint32_t(slot);

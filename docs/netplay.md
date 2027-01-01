@@ -9,7 +9,9 @@ code, P<n> PAUSED, host-only cut-scene skip, late sounds after a rollback (proto
 4P Enemy Toughness in the settings for every PC (protocol 14, misc16: `boss4p` / `enemy4p` bytes after `gameText`);
 2026-10-27 one or two seats per PC among up to four PCs (protocol 15, "One or two seats per PC"), PC Mode online
 (protocol 16), a joiner's own PC Mode character in a running game (protocol 17, "PC Mode online, part 2"), Boss Mode
-online (protocol 18, "Boss Mode online"); 2026-11-09 Survival online (protocol 22, "Survival online").
+online (protocol 18, "Boss Mode online"); 2026-11-09 Survival online (protocol 22, "Survival online"); the host's Shot Damage for every PC (protocol 24,
+`shotDamage` after `gameSpeed`; docs/shot_damage.md); 2026-12-28 every HOTD1 character as itself (protocol 25: an input's flags are
+16 bits, the character in bits 3-8; a pack's character: "A pack's characters online" below).
 
 ## Playing online
 
@@ -21,7 +23,7 @@ In the game: **Options > More Options > Online Co-op**.
   `HOTD-...` share code is shown). **Start Game** once someone is in, or **Play Alone**: the game starts now and
   stays open; player 2 joins the running game later with the same code and presses start like inserting a coin.
   4P Online and Game Name (the LAN list) are on the page before Start Hosting. The host's settings decide the game
-  for every PC (chapter, players, models, difficulty, lives, blood, the sound source); each PC keeps its own
+  for every PC (chapter, players, models, difficulty, lives, blood, the Music and Sound Effects Sources); each PC keeps its own
   crosshair, aspect, volumes.
 - **Rejoin**: if player 2's PC drops out (6 s of silence), the host goes back to the last frame both agreed on and
   waits ("Player 2 lost the connection: they can join again"); player 2 joins again (the same password, from the
@@ -155,7 +157,7 @@ compares both games' state and says so if they differ.
   after a re-run, the codes the re-run sent that the first run did not are played at once (a few frames late, never
   lost); a predicted sound that did not happen has played already. `NET: ... late_sounds=N` counts them (2 players,
   40,000 frames on the loopback: ~170 on each PC). The sound source / volumes / focus: checked, nothing per player
-  (the client uses the host's sound source; the focus-loss pause is off online).
+  (the client uses the host's sound sources; the focus-loss pause is off online).
 
 ## Transport and session flow
 
@@ -660,7 +662,7 @@ the Dead 0 stays single player (never online); Horde is not online.
   code); `gameHash` / `bootHash` add `SurvivalMode::digest()` and `Weapons::digest()` (the logic fields, not the texts:
   the banner is translated per PC; not the music code: only kept with sound, a joiner's catch-up replays silently).
 - **The end**: the game's end (phase Over) is acted on only once settled; then the session ends (`finish`) and each PC
-  files the points in its own survival_scores.txt. `--survival-test N` online: the same rule.
+  files the points in its own survival_arena_scores.txt. `--survival-test N` online: the same rule.
 - Testing: headless `--autofire` in Survival plays autofire()'s Survival rule through the input (`netAutofire`: the
   signs shot, the reload by hand, the SMG held); `HOTD_NET_SURVIVAL_SWITCH=N` switches weapon every N frames through
   the input.
@@ -810,3 +812,11 @@ Plain step-by-step for players: **docs/online_howto.md**.
   - hotd_nettest adds: names / roster round trip and 300,000 mutated rosters; the input log on 300,000 mutated logs
     and a 4-million-frame header; no answer / full / version / locked messages; the HELLO flood; oversized
     datagrams; host-side fuzz into the joiner (20,000 packets each way).
+
+## A pack's characters online
+
+A rig mod's character (the HOTD2 pack's) goes as 6 bytes (`charmaker::wireRig`): its number
+(`modchars::netId`, a hash of "<mod>/<rig file's name>") and the HOTD1 character closest to it
+(`modchars::standIn`). Never a path or file data. A PC that has the pack draws the same character; one without it
+draws the HOTD1 one. A Creator character of a pack's parts without the pack: the first HOTD1 body of its group
+(`charmaker::standIn`). Only drawing and sounds differ; the game logic is the seat's base character on every PC.

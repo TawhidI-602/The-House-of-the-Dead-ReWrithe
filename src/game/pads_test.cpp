@@ -49,6 +49,10 @@ struct VPad {
 bool SDLCALL vRumble(void* u, Uint16 lo, Uint16 hi)
 {
     VPad* v = static_cast<VPad*>(u);
+    // (user 2026-12-23: this test may be fixed) SDL ends a rumble itself once its real time is over (300 / 70 ms) by sending 0 / 0:
+    // on a busy PC that came before the check's frame and was read as a second, empty rumble. Only a rumble counts, not its end;
+    // one the game never sends, a second one or a wrong strength still fails
+    if (lo == 0 && hi == 0) return true;
     ++v->rumbles;
     v->lo = lo;
     v->hi = hi;
@@ -804,8 +808,14 @@ void PadTest::fixBefore(int k, Ctx& c)
     if (k == 8) m.axis(m.a, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 1.0f);
     if (k == 9) m.axis(m.a, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
     // 2: a click of the left stick = the middle
-    if (k == 10) m.button(m.a, SDL_GAMEPAD_BUTTON_LEFT_STICK, true);
-    if (k == 11) m.button(m.a, SDL_GAMEPAD_BUTTON_LEFT_STICK, false);
+    // (both within one frame, each sent by its own update: a click is under 0.15 s of real time, and on a busy PC a
+    // press and a release a frame apart were a hold)
+    if (k == 11) {
+        m.button(m.a, SDL_GAMEPAD_BUTTON_LEFT_STICK, true);
+        SDL_UpdateJoysticks();
+        m.button(m.a, SDL_GAMEPAD_BUTTON_LEFT_STICK, false);
+        SDL_UpdateJoysticks();
+    }
     // 3: Classic's Stick Sensitivity 200 %: the same stick twice as far (padfix: was the player's Aim Sensitivity; the
     // other inputs' independence: the trials from kInd0, sens36)
     if (k == 12) { p2.s[0].stickSens = 200; c.pads.configure(c.cfg); markGuns(); m.axis(m.a, SDL_GAMEPAD_AXIS_LEFTX, 0.5f); }

@@ -232,6 +232,16 @@ SDL_Window* recreateWindow(SDL_Window* old)
 
 } // namespace
 
+bool parallelCompile()
+{
+    using MaxThreads = void(HOTD_APIENTRY*)(unsigned);
+    const bool khr = SDL_GL_ExtensionSupported("GL_KHR_parallel_shader_compile");
+    if (!khr && !SDL_GL_ExtensionSupported("GL_ARB_parallel_shader_compile")) return false;
+    const auto set = reinterpret_cast<MaxThreads>(SDL_GL_GetProcAddress(khr ? "glMaxShaderCompilerThreadsKHR" : "glMaxShaderCompilerThreadsARB"));
+    if (set) set(0xFFFFFFFFu);
+    return set != nullptr;
+}
+
 void setShaderCacheFile(const std::string& path) { gBlobFile = path; }
 
 void prepareWindow(int backend)

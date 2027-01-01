@@ -1,0 +1,11 @@
+# Materials set by the ReWrithe port (a recolor of Jerd's CC0 model): near-black iron, aged ivory keys.
+# The values are picked for the arcade's color table, which is not linear: base 6 / 31 shows near-black, 8 / 31
+# charcoal, 11 / 31 a light cream. The PC models get their own colors by these values: src/game/typewriter.cpp.
+newmtl aged_ivory
+Kd 0.365 0.365 0.365
+newmtl iron_black
+Kd 0.203 0.203 0.203
+newmtl iron_grey
+Kd 0.268 0.268 0.268
+newmtl strap
+Kd 0.268 0.268 0.268

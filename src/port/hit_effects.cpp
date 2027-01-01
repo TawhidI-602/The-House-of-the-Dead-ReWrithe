@@ -28,9 +28,11 @@ template <class P> void Game<P>::blood_drip_at(float x, float y, float z)
         if (!pm_blood_take()) {   // PC Mode: the PC's cap of 9 bleed / drip tasks (0x486378; docs/pcmode.md row 9)
             uint32_t in[3] = {fbits(x), fbits(y), fbits(z)}, w[3];
             fx_to_world(in, w);   // (the coprocessor traffic kept as without the cap)
+            bloodSizes.next = 0;
             return;
         }
         const uint32_t t = task_create(F::blood_drip, 0x58);
+        bloodSizes.note(t, mem.u32(t + 8), bloodSizes.take(1.0f));   // (sprays)
         uint32_t in[3] = {fbits(x), fbits(y), fbits(z)}, w[3];
         fx_to_world(in, w);
         mem.set32(t + 0x20, w[0]);
@@ -66,6 +68,7 @@ template <class P> void Game<P>::blood_burst_spawn(uint32_t part)
         (void)part;   // the PC form: not ported (vtable only; ProofPc replays it)
     } else {
         const uint32_t t = task_create(F::blood_burst, 0x60);
+        bloodSizes.note(t, mem.u32(t + 8), bloodSizes.take(BloodSizes::kHit));   // (sprays)
         mem.set32(t + 0x5C, part);
         mem.set32(t + 0x54, 6);
         mem.set32(t + 0x58, mem.u32(part + 0x40));
@@ -157,6 +160,7 @@ template <class P> void Game<P>::part_bleed(uint32_t t)
         return;
     }
     const uint32_t d = task_create(F::blood_drip, 0x58);
+    bloodSizes.note(d, mem.u32(d + 8), mem.f32(part + 0x74));   // (sprays: the part's radius)
     fx_to_world(cam, w);
     mem.set32(d + 0x20, w[0]);
     mem.set32(d + 0x24, w[1]);
@@ -459,6 +463,7 @@ template <class P> void Game<P>::shot_effect(uint32_t task)
         const uint32_t pl = player_rec(p) - 4;   // 0x51F280 + p x 0xCC (4P: seats 2 / 3 in the block)
         const float ax = float(mem.at<int16_t>(pl + 0x38)) / 496.0f, ay = float(mem.at<int16_t>(pl + 0x3A)) / 496.0f;
         const uint32_t d = task_create(F::shot_effect_debris, 0x64);
+        shotBalls.shot(p, d, mem.u32(d + 8));   // (gunflash)
         // charsel4: Rogan / G's spark and flash are players 1 / 2's own in any seat (look_seat; in seats 3 / 4 then
         // as they are: no ring entry, no ramp)
         const int look = look_seat(p);

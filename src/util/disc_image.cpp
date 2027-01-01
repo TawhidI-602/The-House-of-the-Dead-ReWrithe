@@ -117,10 +117,7 @@ bool open(const std::string& path, Image& img, std::string& err)
     return false;
 }
 
-struct Entry {
-    std::string path;   // relative, '/'
-    uint32_t lba = 0, size = 0;
-};
+using Entry = Volume::File;
 
 // the tree from the root directory (depth-limited; a loop or a damaged record ends that branch)
 void walk(const Image& img, uint32_t lba, uint32_t size, const std::string& prefix, int depth, std::vector<Entry>& out)
@@ -174,6 +171,36 @@ bool list(const std::string& path, Image& img, std::vector<Entry>& out, Info& in
 }
 
 } // namespace
+
+struct Volume::Data {
+    Image img;
+};
+Volume::Volume() = default;
+Volume::~Volume() = default;
+
+bool Volume::open(const std::string& path, std::string& err)
+{
+    data_ = std::make_unique<Data>();
+    files_.clear();
+    Info info;
+    if (list(path, data_->img, files_, info)) return true;
+    err = info.err;
+    data_.reset();
+    return false;
+}
+
+bool Volume::read(const File& f, uint64_t off, uint8_t* out, size_t n) const
+{
+    if (!data_ || off > f.size || n > f.size - off) return false;
+    uint8_t s[2048];
+    while (n) {
+        if (!data_->img.sector(f.lba + uint32_t(off / 2048), s)) return false;
+        const size_t at = size_t(off % 2048), k = std::min(n, 2048 - at);
+        std::memcpy(out, s + at, k);
+        out += k, off += k, n -= k;
+    }
+    return true;
+}
 
 bool isDiscImage(const std::string& path)
 {

@@ -87,7 +87,9 @@ void Frontend::screenJukebox()
         return util::utf8Fit(s, "..", [&](const std::string& t) { int tw = 0, th = 0; measure(t, flags, tw, th); return tw <= w; });
     };
     text("Jukebox", 0, 0x0C, 0, 0, 0x10020);
-    if (Widget* src = text("Sound: " + t.source, 470, 0x12, 160, 24, t.otherSource ? 0x20020 : 0xA0020); t.otherSource) {
+    if (t.source.empty()) {
+        // (h2front: the HOTD2 list: no HOTD1 sound source)
+    } else if (Widget* src = text("Sound: " + t.source, 470, 0x12, 160, 24, t.otherSource ? 0x20020 : 0xA0020); t.otherSource) {
         src->help = "The arcade sound board (the ROMs' own sound program) or the PC release's sounds and music files. Key: Tab";
         setHandlers(src, act(kJbSource), &Frontend::hitText);
     } else {
@@ -299,7 +301,7 @@ void Frontend::remakeJukebox()
     const int pw = std::min(720, cw_ - 40), px = (cw_ - pw) / 2;
     Widget* title = rWidget(0, 0, cw_, 40, &Frontend::drawRLabel, "Jukebox");
     title->user = 0xFFF2E6, title->seed = 47;
-    {
+    if (!t.source.empty()) {   // (h2front: the HOTD2 list: no HOTD1 sound source)
         const std::string label = "Sound: " + t.source;
         const int sw = std::max(120, int(rTextWidth(label, 13.0f)) + 30);
         Widget* src = rStripButton(px + pw - sw, 8, sw, 22, label,

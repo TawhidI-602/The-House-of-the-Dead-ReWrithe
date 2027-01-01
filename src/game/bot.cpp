@@ -376,6 +376,36 @@ bool partHit(Runtime& rt, uint32_t obj, int player)
     return true;
 }
 
+namespace {
+constexpr uint32_t kChariotHitbox = 0x993A0;   // chariot_hitbox_task: the armoured Chariot's weapon hand, all that takes damage then
+uint32_t weaponHand(Runtime& rt, uint32_t obj)
+{
+    if (rt.mem.at<int16_t>(obj + 0xCC) == 36) return 0;   // (the armour off: his own parts; the hit box takes his type)
+    if (rt.mem.u32(obj) == kChariotHitbox) return obj;
+    for (uint32_t o : rt.shootable)
+        if (rt.mem.u32(o) == kChariotHitbox && rt.mem.u32(obj + 0x360) == o) return o;
+    return 0;
+}
+}   // namespace
+
+bool bossAim(Runtime& rt, uint32_t obj, float& x, float& y)
+{
+    if (const uint32_t hand = weaponHand(rt, obj); hand && onScreen(rt, hand, x, y)) return true;
+    for (uint32_t pick = 0; pick < 8; ++pick)
+        if (partAim(rt, obj, pick, x, y) && rt.probeShot(x, y).obj == obj) return true;
+    return partAim(rt, obj, 0, x, y) || aimPoint(rt, obj, 0, x, y);
+}
+
+bool bossHit(Runtime& rt, uint32_t obj)
+{
+    if ((rt.mem.u32(obj + 0x58) >> 28) & 1) return false;
+    if (const uint32_t hand = weaponHand(rt, obj)) {
+        rt.mem.at<uint32_t>(hand + 0x58) |= 0x102u;
+        return true;
+    }
+    return partHit(rt, obj, 0);
+}
+
 Bot::Kind Bot::kindOf(Runtime& rt, uint32_t obj)
 {
     if (isHostage(rt, obj) || isHuman(rt, obj))

@@ -6,10 +6,15 @@ rebuild.
 
 ## Quick start
 
-1. Get the English list: `data\lang\en.txt` (it comes with the game; `hotd --export-lang en` writes it again from your
+Language files live in the **`languages\`** folder in the game's folder (next to `bin\` and `mods\`); **your own copies and fixes go in `languages\custom\`** (made by the game, searched first, never replaced by an update). Players can open them
+there directly: **drop a `<code>.txt` in, start the game, and it is in Options > System > Language.** No menu step, and nobody
+has to be the one who translates: machine translations are welcome, and anyone can open one and fix it.
+
+1. Get the English list: `languages\en.txt` (it comes with the game; `hotd --export-lang en` writes it again from your
    build, every key the game has).
-2. Copy it to `data\lang\<code>.txt`, for example `ko.txt` (Korean), `ja.txt`, `de.txt`, `pt-br.txt`. Save it as
-   **UTF-8**.
+2. Copy it to `languages\custom\<code>.txt`, for example `ko.txt` (Korean), `ja.txt`, `de.txt`, `pt-br.txt`. Save it as
+   **UTF-8**. **A file with the code of a language that ships (`ko.txt`) replaces it**: that is how you fix one. Any other name
+   adds a language. **Edit a copy in `languages\custom\`, not the shipped file in `languages\`**: an update replaces the shipped files but never `custom\`, and a `custom\th.txt` is used instead of the shipped `th.txt`. (Older installs: `data\lang\` and the settings folder's `languages\` are read too, after `languages\`.)
 3. Change the right side of each line:
 
    ```
@@ -94,7 +99,7 @@ Write the texts as you would type them (in reading order); the game puts each li
   (the main menu, titles, help lines) stay centred. The PC's own Options page keeps its places (its boxes are the
   PC's; a translated value too wide for the small 1P / 2P boxes, such as Arabic / Hebrew Off, is drawn smaller to
   fit), and the game screens (HUD, pictures with words) are as they are.
-- `data\lang\ar.txt` and `he.txt` hold every key (machine-translated 2026-10-27, see "Shipped languages").
+- `languages\ar.txt` and `he.txt` hold every key (machine-translated 2026-10-27, see "Shipped languages").
 
 **Not supported yet:** scripts that need more shaping than presentation forms: Thai (marks above / below), the Indic
 scripts (Hindi / Devanagari, Bengali, Tamil ...: conjuncts, reordered vowels), Khmer, Myanmar, Sinhala. Their letters
@@ -146,7 +151,7 @@ English letters); English keeps the PC's pictures.
 A text with ` = ` in it (`Enter = START, Esc = QUIT`) is written ` \= ` on the key side: the reader splits a line at
 its first ` = ` (before 2026-10-27 such keys could not be translated, and `Enter` got a wrong text).
 
-Testing `--lang-check` from a checkout: `--root` decides which `data\lang` is read; give the worktree's own root (and
+Testing `--lang-check` from a checkout: `--root` decides which `languages\` is read; give the worktree's own root (and
 `--arcade` / `--pc` for the game files) or the main checkout's files are checked.
 
 ## Cut-scene subtitles
@@ -175,8 +180,8 @@ stay English for now.
 ## Sharing a translation
 
 A translation is the .txt file (plus its font and packs, if any). Put them in a zip with the same folders
-(`data\lang\`, `data\fonts\`, `data\mods\lang\<code>\`): players unzip it into the game's folder. When the game gets new
-texts, `hotd --export-lang <code>` writes `data\lang\<code>.all.txt`: every key, your translations filled in and the new
+(`languages\`, `data\fonts\`, `data\mods\lang\<code>\`): players unzip it into the game's folder. When the game gets new
+texts, `hotd --export-lang <code>` writes `languages\<code>.all.txt` (not read as a language: the code has a dot): every key, your translations filled in and the new
 ones as `#` lines to do.
 
 ## For developers
@@ -194,3 +199,10 @@ ones as `#` lines to do.
   `draw` for any line with a right-to-left letter (other lines are untouched, so English and the other languages draw
   the same pixels as before); wrapping works on the reading order, each line is reordered after. `lang::rtl()` mirrors
   the layouts (Frontend `Widget::rtlRow`, `drawRRow`, `tabStrip`, `rTabsRtl_`).
+
+## Broken files and the log
+
+A language file the game cannot use never stops it: a line that is not `key = text` is skipped, a missing key falls back to
+English, a file with no translations shows English. Every file in `languages\` is listed in `mods.log` (settings folder; Options > Mods >
+Open Mods Log) with its code, its name, how many texts it has and what is wrong (the first bad line). An update of the game
+replaces the language files it ships (`languages\*.txt`) but never `languages\custom\`: keep your fixes there.

@@ -779,6 +779,7 @@ template <class P> void Game<P>::body_draw(uint32_t obj)
     body_motion2_frame_flags(obj);
     body_motion_advance(obj);
     body_pose(obj);
+    pose_own(obj);
     const uint32_t fd = of<uint32_t>(obj, 0xD8);
     Tgp::Out none;
     copro(0x05, nullptr, 0, none);
@@ -888,6 +889,7 @@ template <class P> void Game<P>::body_draw(uint32_t obj)
         skin_draw(obj);
     if (of<int16_t>(obj, 0xCC) == 0x22)
         sophie_skin_draw(obj);
+    pose_own_done(obj);
     body_motion2_advance(obj);
     if (of<int16_t>(obj, 0x2E0) != 0xFF)
         geo_send_words(0, 31, 0x7A0);
@@ -976,7 +978,7 @@ template <class P> void Game<P>::part_draw(uint32_t part)
         call_routine(hook, part);
     }
     if ((mem.at<BodyPart>(part).flags >> 21) & 1) {
-        blood_drip_at(mem.f32(part + 0x5C), mem.f32(part + 0x60), mem.f32(part + 0x64));
+        bloodSizes.next = mem.f32(part + 0x74), blood_drip_at(mem.f32(part + 0x5C), mem.f32(part + 0x60), mem.f32(part + 0x64));
         mem.at<BodyPart>(part).flags &= ~(1u << 21);
     }
     if (mem.at<int16_t>(cr::body_home) != 0) {
@@ -1016,7 +1018,7 @@ template <class P> void Game<P>::part_draw(uint32_t part)
         mem.set32(part + 0x5C, p.w[0]);
         mem.set32(part + 0x60, p.w[1]);
         if ((mem.at<BodyPart>(part).flags >> 20) & 1) {
-            blood_drip_at(mem.f32(part + 0x5C), mem.f32(part + 0x60), mem.f32(part + 0x64));
+            bloodSizes.next = mem.f32(part + 0x74), blood_drip_at(mem.f32(part + 0x5C), mem.f32(part + 0x60), mem.f32(part + 0x64));
             mem.at<BodyPart>(part).flags &= ~(1u << 20);
         }
         copro(0x06, nullptr, 0, none);

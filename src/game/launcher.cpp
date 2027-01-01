@@ -1,4 +1,7 @@
+#include "util/save_file.h"
 #include "game/launcher.h"
+#include "port/shot_damage.h"
+#include "port/zombie_chars.h"
 
 #include "assets/archive.h"
 #include "game/chapters.h"
@@ -22,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -253,9 +257,27 @@ bool LaunchConfig::load(const std::string& file)
         const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         const int n = std::atoi(v.c_str());
         // gunfb: Show Crosshairs / Shot Flash Size (their own ifs: the chain below is at MSVC's nesting limit)
+        if (k == "menucolor") { menuColor = std::clamp(n, 0, 5); continue; }   // user 2026-12-23: apart from Blood Color
+        if (k == "menucolorrgb") { menuColorRgb = int(std::strtoul(v.c_str(), nullptr, 16) & 0xFFFFFF); continue; }
+        if (k == "autoplay") { autoPlay = n != 0; continue; }   // GitHub #114
+        if (k == "introscene") { introScene = util::utf8Head(v, 64); continue; }   // recap: a scene mod's id
+        if (k == "menuscene") { menuScene = util::utf8Head(v, 64); continue; }
+        if (k.rfind("song", 0) == 0) {   // songpick: songch1..4, songcredits
+            for (int i = 0; i < kSongSlots; ++i)
+                if (k == songSlotKey(i)) songPick[i] = v;
+            continue;
+        }
+        if (k == "freezekey") { freezeKey = std::clamp(n, 0, 4); continue; }   // GitHub #112
+        if (k == "shotdamage") { shotDamage = std::clamp(n, port::kShotDamageMin, port::kShotDamageMax); continue; }   // GitHub #65
+        if (k == "setupwindow") { std::sscanf(v.c_str(), "%dx%d", &setupW, &setupH); setupMax = v.find("max") != std::string::npos; continue; }   // setupwindow
+        if (k.size() == 9 && k.rfind("modsight", 0) == 0 && k[8] >= '1' && k[8] <= '4') { parseModSight(modSights, k[8] - '1', v); continue; }   // h2front
         if (k == "showcrosshairs") { showCrosshairs = n != 0; continue; }
+        if (k == "blinksmoothing") { blinkSmooth = n != 0; continue; }   // flicker2: Video > Blink Smoothing
         if (k == "pcrenderer") { pcRenderer = v == "d3d" || v == "direct3d" || n == 1 ? 1 : 0; continue; }   // pcd3d (#79): Video > PC Renderer
         if (k == "shotflashsize") { shotFlashSize = std::clamp(n, 0, 2); continue; }
+        if (k == "touchoffreload") { touchOffscreenReload = n != 0; continue; }   // mobile (docs/mobile.md)
+        if (k == "touchreloadbtn") { touchReloadButton = n != 0; continue; }
+        if (k == "touchedgereload") { touchEdgeReload = n != 0; continue; }
         if (k == "bossnames") { bossCodenames = n != 0; continue; }   // spanish3: 0 Full, 1 Codenames Only
         if (k == "netstun") { netStun = n != 0; continue; }   // natpunch: hole punching's STUN (Address Lookup)
         if (k == "stunservers") { stunServers = v.substr(0, 400); continue; }
@@ -266,7 +288,13 @@ bool LaunchConfig::load(const std::string& file)
         if (k == "totd_practice") { totdPractice = n != 0; continue; }   // totdrec: Practice Your Misses
         if (k == "totd_packs") { totdPacks = v; continue; }   // totdpacks: the word packs chosen ("builtin,example-story")
         if (k == "totd_mutators") { totdMutators = v; continue; }   // totdpacks: the mutators on ("long,onelife")
+        if (k == "menuwordmark") { menuWordmark = n != 0; continue; }   // ReWrithe Logo
         if (k == "totd_tts") { totdTts = n != 0; continue; }   // totdpacks: Speak the Words
+        if (k == "totd_word_size") { totdWordSize = std::clamp(int(n), 0, 2); continue; }   // #128
+        if (k == "totd_type_spaces") { totdTypeSpaces = n != 0; continue; }   // user 2026-12-17
+        if (k == "totd_random_words") { totdRandomWords = n != 0; continue; }   // user 2026-12-17
+        if (k == "totd_typewriter") { totdTypewriter = n != 0; continue; }   // user 2026-12-17
+        if (k == "totd_word_speed") { totdWordSpeed = std::clamp(int(n), 0, 2); continue; }   // #128
         if (k == "charselect") { charSelect = n != 0; continue; }   // charsel: Gameplay > Character Select
         if (k == "vrdual") { vrDual = std::clamp(n, -1, 1); continue; }   // vr4: Gameplay > Dual Pistols (VR)
         if (k == "vrlaser") { vrLaser = std::clamp(n, -1, 1); continue; }   // vrsight: Gameplay > Laser (VR)
@@ -287,7 +315,10 @@ bool LaunchConfig::load(const std::string& file)
         else if (k == "arcade") arcade = fromBase(v, base);
         else if (k == "pc") pc = fromBase(v, base);
         else if (k == "models") models = std::clamp(n, 0, 2);   // (mixmodels: 2 Mixed)
-        else if (k == "sound") sound = std::clamp(n, 0, 2);
+        else if (k == "sound" || k == "musicsource" || k == "sfxsource") {   // (one branch: MSVC's limit on else-if chains, C1061)
+            if (k != "sfxsource") musicSource = std::clamp(n, 0, 2);       // sound= (an older file): both
+            if (k != "musicsource") sfxSource = std::clamp(n, 0, 2);
+        }
         else if (k == "voice") voice = std::clamp(n, 0, 2);   // (spanish; spanish2: 2 English, 0 Auto)
         else if (k == "reloadvoice") reloadVoice = n != 0;
         else if (k == "spanishpc") spanishPc = fromBase(v, base);
@@ -341,7 +372,7 @@ bool LaunchConfig::load(const std::string& file)
         else if (k == "soloseat") soloSeat = n == 1 ? 1 : 0;   // (#29)
         else if (k == "chapterretry") chapterRetry = n != 0;   // (#5)
         else if (k == "blood") blood = std::clamp(n, 0, 5);
-        else if (k == "bloodv") bloodV2 = n >= 2;
+        else if (k == "bloodv" || k == "bloodwounds") (k == "bloodv" ? void(bloodV2 = n >= 2) : void(bloodWounds = std::clamp(n, -1, 1)));   // (one branch: the compiler's limit)
         else if (k == "padv") padV = n;
         else if (k == "bloodrgb") bloodRgb = int(std::strtoul(v.c_str(), nullptr, 16) & 0xFFFFFF);
         else if (k == "cuts") cuts = n != 0;
@@ -363,7 +394,7 @@ bool LaunchConfig::load(const std::string& file)
             else continue;
             sightSeen[s] = true;
         }
-        else if (k == "aspect") aspect = std::clamp(n, 0, 2);
+        else if (k == "aspect") aspect = std::clamp(n, 0, 3);
         else if (k == "widen2d") widen2d = std::clamp(n, 0, 1);
         else if (k == "fullscreen") fullscreen = n != 0;
         else if (k == "displaymode") displayModeSeen = std::clamp(n, 0, 2);
@@ -393,7 +424,7 @@ bool LaunchConfig::load(const std::string& file)
         else if (k == "netpcchar") {   // a,b (1-19: 7-19 PC Mode's Extra Characters; 0 Auto)
             int a = 0, b = 0;
             if (std::sscanf(v.c_str(), "%d,%d", &a, &b) >= 1)
-                netPcChar[0] = std::clamp(a, 0, 19), netPcChar[1] = std::clamp(b, 0, 19);
+                netPcChar[0] = (a >= 60 && a < 188) || port::zp::isMore(a) ? a : std::clamp(a, 0, port::zp::kLastChar), netPcChar[1] = (b >= 60 && b < 188) || port::zp::isMore(b) ? b : std::clamp(b, 0, port::zp::kLastChar);   // (zombieplay: 20-30 the playable creatures)   // (charmaker: 60-187 a Character Maker character)
         }
         else if (k == "sonicmode") sonic = std::max(sonicParse(v), 0);
         else if (k == "boss4p") boss4p = std::clamp(n, 0, 200);
@@ -411,7 +442,11 @@ bool LaunchConfig::load(const std::string& file)
         else if (k == "touchcursorsens") touchCursorSensSeen = std::clamp(n, kCursorSensLo, kCursorSensHi);   // (sens36)
         else if (k == "gyrocursorsens") gyroCursorSensSeen = std::clamp(n, kCursorSensLo, kCursorSensHi);
         else if (k.size() == 10 && k.rfind("mousesens", 0) == 0 && (k[9] == '1' || k[9] == '2')) mouseSens[k[9] - '1'] = std::clamp(n, 5, 20);
-        else if (k == "gunborder") gunBorder = std::clamp(n, 0, 4); // padpass: the white border
+        else if (k == "gunborder" || k == "gunfeedback" || k == "guncom1" || k == "guncom2") {   // (one branch: the compiler's limit)
+            if (k == "gunborder") gunBorder = std::clamp(n, 0, 4);             // padpass: the white border
+            else if (k == "gunfeedback") gunFeedback = std::clamp(n, 0, 1);    // GitHub #115
+            else gunCom[k == "guncom2"] = std::clamp(n, 0, 256);
+        }
         else if (k == "trailer") trailer = n != 0;
         else if (k == "hitsparks") hitSparks = n != 0;
         else if (k == "muzzleflash") muzzleFlash = n != 0;
@@ -533,22 +568,27 @@ void LaunchConfig::save(const std::string& file) const
         ~Commit()
         {
             f.close();
-            if (!f) return;
             std::error_code ec;
+            if (!f) {
+                const std::string why = errno ? std::strerror(errno) : "cannot write";
+                std::filesystem::remove(file + ".new", ec);
+                hotd::util::noteSaveFailed(file, why);
+                return;
+            }
             std::filesystem::rename(file + ".new", file, ec);
-            if (ec) SDL_Log("launcher.ini not saved: %s", ec.message().c_str());
+            if (ec) hotd::util::noteSaveFailed(file, ec.message());
         }
     } c{std::ofstream(file + ".new"), file};
     std::ofstream& f = c.f;
-    f << "arcade=" << toBase(arcade, base) << "\npc=" << toBase(pc, base) << "\nmodels=" << models << "\nmixedmodels=" << mixedModelsKey(mixedPc) << "\nmixextras=" << (mixExtras ? 1 : 0) << "\nsound=" << sound << "\nvoice=" << voice << "\nreloadvoice=" << (reloadVoice ? 1 : 0) << "\nsoundchip=" << soundChip << "\nspanishpc=" << toBase(spanishPc, base) << "\nplayers=" << players << "\np2input=" << p2Input
-      << "\ndifficulty=" << difficulty << "\nlives=" << lives << "\nstartlives=" << livesStartOf(lives) << "\nmaxlives=" << livesMostOf(lives) << "\nsoloseat=" << soloSeat << "\nchapterretry=" << (chapterRetry ? 1 : 0) << "\nblood=" << blood << "\ncuts=" << (cuts ? 1 : 0) << "\ntitle=" << (title ? 1 : 0) << "\nfbi=" << (fbi ? 1 : 0) << "\npcsplash=" << (pcSplash ? 1 : 0) << "\ngametext=" << gameText << "\nlang=" << language
+    f << "arcade=" << toBase(arcade, base) << "\npc=" << toBase(pc, base) << "\nmodels=" << models << "\nmixedmodels=" << mixedModelsKey(mixedPc) << "\nmixextras=" << (mixExtras ? 1 : 0) << "\nmusicsource=" << musicSource << "\nsfxsource=" << sfxSource << "\nvoice=" << voice << "\nreloadvoice=" << (reloadVoice ? 1 : 0) << "\nsoundchip=" << soundChip << "\nspanishpc=" << toBase(spanishPc, base) << "\nplayers=" << players << "\np2input=" << p2Input
+      << "\ndifficulty=" << difficulty << "\nlives=" << lives << "\nstartlives=" << livesStartOf(lives) << "\nmaxlives=" << livesMostOf(lives) << "\nsoloseat=" << soloSeat << "\nchapterretry=" << (chapterRetry ? 1 : 0) << "\nautoplay=" << (autoPlay ? 1 : 0) << "\nfreezekey=" << freezeKey << "\nblood=" << blood << "\ncuts=" << (cuts ? 1 : 0) << "\ntitle=" << (title ? 1 : 0) << "\nfbi=" << (fbi ? 1 : 0) << "\npcsplash=" << (pcSplash ? 1 : 0) << "\ngametext=" << gameText << "\nlang=" << language
       << "\nsubtitles=" << subtitles << "\nsubtitlesize=" << subtitleSize
-      << "\naspect=" << aspect << "\nwiden2d=" << widen2d << "\nfullscreen=" << ((util::fullscreenLive() >= 0 ? util::fullscreenLive() != 0 : fullscreen) ? 1 : 0) <<"\nautoreload=" << (autoReload ? 1 : 0) << "\nedgereload=" << (edgeReload ? 1 : 0) << "\nvrdual=" << vrDual << "\nvrlaser=" << vrLaser << "\nvrcrosshair=" << vrCrosshair << "\nvrmenuhands=" << vrMenuHands << "\nvrgunhand=" << vrGunHand << "\ncutcross=" << cutCross << "\nvrview=" << vrView << "\nvrscreendist=" << vrScreenDist << "\nvrscreensize=" << vrScreenSize << "\nvrcutscenes=" << vrCutscenes << "\nvrvignette=" << vrVignette <<"\nscoredisplay=" << (scoreDisplay ? 1 : 0) << "\nbossnames=" << (bossCodenames ? 1 : 0) << "\nattractgore=" << (attractGore ? 1 : 0) << "\nupdatecheck=" << (updateCheck ? 1 : 0) << "\nlastversion=" << lastVersion << "\nholdskip=" << (holdSkip ? 1 : 0)
+      << "\naspect=" << aspect << "\nwiden2d=" << widen2d << "\nfullscreen=" << ((util::fullscreenLive() >= 0 ? util::fullscreenLive() != 0 : fullscreen) ? 1 : 0) <<"\nautoreload=" << (autoReload ? 1 : 0) << "\nedgereload=" << (edgeReload ? 1 : 0) << "\ntouchoffreload=" << (touchOffscreenReload ? 1 : 0) << "\ntouchreloadbtn=" << (touchReloadButton ? 1 : 0) << "\ntouchedgereload=" << (touchEdgeReload ? 1 : 0) << "\nvrdual=" << vrDual << "\nvrlaser=" << vrLaser << "\nvrcrosshair=" << vrCrosshair << "\nvrmenuhands=" << vrMenuHands << "\nvrgunhand=" << vrGunHand << "\ncutcross=" << cutCross << "\nvrview=" << vrView << "\nvrscreendist=" << vrScreenDist << "\nvrscreensize=" << vrScreenSize << "\nvrcutscenes=" << vrCutscenes << "\nvrvignette=" << vrVignette <<"\nscoredisplay=" << (scoreDisplay ? 1 : 0) << "\nbossnames=" << (bossCodenames ? 1 : 0) << "\nattractgore=" << (attractGore ? 1 : 0) << "\nupdatecheck=" << (updateCheck ? 1 : 0) << "\nlastversion=" << lastVersion << "\nholdskip=" << (holdSkip ? 1 : 0)
       << "\ndisplaymode=" << ((util::fullscreenLive() >= 0 ? util::fullscreenLive() != 0 : fullscreen) ? (exclusive ? 2 : 1) : 0)
       << "\nexclusive=" << (exclusive ? 1 : 0)
       << "\nresolution_fullscreen=" << util::sizeKey({resFullW, resFullH}) << "\nresolution_window=" << util::sizeKey({resWinW, resWinH})
       << "\ngamespeed=" << (gameSpeed < 0 ? "auto" : gameSpeed == 1 ? "60" : "arcade") << "\ncontinues=" << continues << "\nfreeplay=" << (freePlay ? 1 : 0) << "\nframerate=" << (frameRate == 0 ? std::string("display") : frameRate < 0 ? std::string("unlimited") : frameRate == kFrameRateArcade ? std::string("arcade") : std::to_string(frameRate))
-      << "\nvsync=" << (vsync ? 1 : 0) << "\nrenderer=" << (renderer == 1 ? "gl" : renderer == 2 ? "angle" : "auto") << "\nsmooth=" << (smooth ? 1 : 0) << "\nhitsparks=" << (hitSparks ? 1 : 0) << "\nmuzzleflash=" << (muzzleFlash ? 1 : 0) << "\nshotflashsize=" << shotFlashSize << "\nshowcrosshairs=" << (showCrosshairs ? 1 : 0) << "\nbloodparticles=" << (bloodParticles ? 1 : 0) << "\nhitmarks=" << (clearMarks ? 1 : 0) << "\ntransparency=" << transparency << "\npcrenderer=" << (pcRenderer == 1 ? "d3d" : "software") << "\nnetname=" << netName << "\ndisplay=" << display << "\nnetinfo=" << netInfo << "\nnetstun=" << (netStun ? 1 : 0) << "\nstunservers=" << stunServers << "\nnetpcmode=" << (netPcMode ? 1 : 0) << "\nnetbossmode=" << netBossMode << "\nnetpcchar=" << netPcChar[0] << ',' << netPcChar[1] << "\nsonicmode=" << sonicKey(sonic) << "\nboss4p=" << boss4p << "\nenemy4p=" << enemy4p << "\nteamflash=" << teamFlash << "\ntrailer=" << (trailer ? 1 : 0) << "\nscene4p=" << scene4p
+      << "\nvsync=" << (vsync ? 1 : 0) << "\nrenderer=" << (renderer == 1 ? "gl" : renderer == 2 ? "angle" : "auto") << "\nsmooth=" << (smooth ? 1 : 0) << "\nhitsparks=" << (hitSparks ? 1 : 0) << "\nmuzzleflash=" << (muzzleFlash ? 1 : 0) << "\nshotflashsize=" << shotFlashSize << "\nshowcrosshairs=" << (showCrosshairs ? 1 : 0) << "\nbloodparticles=" << (bloodParticles ? 1 : 0) << "\nhitmarks=" << (clearMarks ? 1 : 0) << "\ntransparency=" << transparency << "\nblinksmoothing=" << (blinkSmooth ? 1 : 0) << "\npcrenderer=" << (pcRenderer == 1 ? "d3d" : "software") << "\nnetname=" << netName << "\ndisplay=" << display << "\nnetinfo=" << netInfo << "\nnetstun=" << (netStun ? 1 : 0) << "\nstunservers=" << stunServers << "\nnetpcmode=" << (netPcMode ? 1 : 0) << "\nnetbossmode=" << netBossMode << "\nnetpcchar=" << netPcChar[0] << ',' << netPcChar[1] << "\nsonicmode=" << sonicKey(sonic) << "\nboss4p=" << boss4p << "\nenemy4p=" << enemy4p << "\nshotdamage=" << shotDamage << "\nteamflash=" << teamFlash << "\ntrailer=" << (trailer ? 1 : 0) << "\nscene4p=" << scene4p
       << "\ncrt=" << crtPresetKey(crt.preset) << "\ncrt.scan=" << crt.scan << "\ncrt.mask=" << crt.mask << "\ncrt.masktype=" << crt.maskType
       << "\ncrt.curve=" << crt.curve << "\ncrt.bloom=" << crt.bloom << "\ncrt.bright=" << crt.bright
       << "\ncrt.crispsights=" << (crt.crispSights ? 1 : 0) << "\ncrt.shotfiltered=" << (crt.shotFiltered ? 1 : 0)
@@ -556,7 +596,11 @@ void LaunchConfig::save(const std::string& file) const
       << "\nmenugamma=" << [this]() { char b[8]; return std::string(gammaText(menuGamma, b)); }()
       << "\nblacklevel=" << blackLevel << "\nvrr=" << (vrr ? 1 : 0)
       << "\nmusic=" << (music ? 1 : 0) << "\nmusicvolume=" << musicVolume << "\nsfxvolume=" << sfxVolume << "\nmusicnumbering=" << musicNumbering << "\nmenumusic=" << menuMusic
-      << "\nmenustyle=" << menuStyle << "\nlivebg=" << liveBackground << "\nmenufps=" << menuFps << "\nmenublood=" << menuBlood << "\ngallery=" << galleryEntry << "\ngallerybg=" << galleryBg << "\ngallerylayout=" << galleryLayout;
+      << "\nmenustyle=" << menuStyle << "\nlivebg=" << liveBackground << "\nintroscene=" << introScene << "\nmenuscene=" << menuScene << "\nmenufps=" << menuFps << "\nmenublood=" << menuBlood << "\ngallery=" << galleryEntry << "\ngallerybg=" << galleryBg << "\ngallerylayout=" << galleryLayout;
+    for (int i = 0; i < kSongSlots; ++i)
+        f << '\n' << songSlotKey(i) << '=' << songPick[i];
+    if (setupW > 0 || setupMax)   // (setupwindow: the setup window's size, only once it was shown)
+        f << "\nsetupwindow=" << setupW << 'x' << setupH << (setupMax ? " max" : "");
     f << "\nscenecast=" << sceneCast;   // actors2: the cut-scene viewer's Actors
     f << "\ncharacters=" << characters;   // charsel: the Character Select picks of the other modes ("1=sophie,2=g")
     f << "\ncharselect=" << (charSelect ? 1 : 0);   // charsel: Gameplay > Character Select
@@ -564,8 +608,11 @@ void LaunchConfig::save(const std::string& file) const
     f << "\ntotd_practice=" << (totdPractice ? 1 : 0);   // totdrec: The Typing of the Dead 0's Practice Your Misses
     f << "\ntotd_packs=" << totdPacks;   // totdpacks: its word packs (ids, comma list; builtin = the game's own lists)
     f << "\ntotd_mutators=" << totdMutators;   // totdpacks: its mutators (ids, comma list; empty: none)
+    f << "\nmenuwordmark=" << (menuWordmark ? 1 : 0);   // ReWrithe Logo
     f << "\ntotd_tts=" << (totdTts ? 1 : 0);   // totdpacks: its Speak the Words (the system voice)
+    f << "\ntotd_word_size=" << totdWordSize << "\ntotd_word_speed=" << totdWordSpeed << "\ntotd_type_spaces=" << (totdTypeSpaces ? 1 : 0) << "\ntotd_random_words=" << (totdRandomWords ? 1 : 0) << "\ntotd_typewriter=" << (totdTypewriter ? 1 : 0);   // #128: Word Size / Word Speed
     f << "\nguntype=" << gunKind << "\ngunflash=" << gunFlash << "\ngunborder=" << gunBorder;   // padpass: light guns
+    f << "\ngunfeedback=" << gunFeedback << "\nguncom1=" << gunCom[0] << "\nguncom2=" << gunCom[1];   // GitHub #115
     f << "\npadprompts=" << padPrompts << "\nbuttonstyle=" << buttonStyle << "\niconoutline=" << iconOutline;
     f << "\ntouchcursor=" << touchCursor << "\ngyrocursor=" << gyroCursor;   // padglyphs   // padglyphs: Button Prompts / Style
     // (#36, sens36) the menu cursor's % and, for an older build, its nearest 1-10
@@ -575,9 +622,14 @@ void LaunchConfig::save(const std::string& file) const
     f << "\nmousesens1=" << mouseSens[0] << "\nmousesens2=" << mouseSens[1];   // (#36)
     for (int i = 0; i < 5; ++i)
         f << "\nsteamart" << i << '=' << steamArt[i];
+    ModSights ms = modSights;   // h2front: with a mod's crosshair On: the player's own ones, and what they picked over the mod's
+    modSightsStore(ms, sights);
+    for (int s = 0; s < 4; ++s)
+        if (const std::string l = modSightLine(ms, s); !l.empty())
+            f << "\nmodsight" << s + 1 << '=' << l;
     for (int s = 0; s < 4; ++s) {   // firing range: each player's crosshair (player 1 without a number)
         const std::string n = s ? std::to_string(s + 1) : std::string();
-        const SeatSight& ss = sights[s];
+        const SeatSight& ss = ms.base[s];
         f << "\ncrosshair" << n << '=' << ss.style << "\ncrosshaircustom" << n << '=' << ss.custom << "\ncrosssize" << n << '='
           << ss.size << "\ncrossthick" << n << '=' << ss.thick << "\ncrosscolour" << n << '=' << ss.colour;
     }
@@ -605,7 +657,9 @@ void LaunchConfig::save(const std::string& file) const
       << "\nchapter=" << chapter + 1;
     char rgb[16];
     std::snprintf(rgb, sizeof rgb, "%06X", unsigned(bloodRgb & 0xFFFFFF));
-    f << "\nbloodrgb=" << rgb << "\nbloodv=2";
+    f << "\nbloodrgb=" << rgb << "\nbloodv=2" << "\nbloodwounds=" << bloodWounds;
+    std::snprintf(rgb, sizeof rgb, "%06X", unsigned(menuColorRgb & 0xFFFFFF));
+    f << "\nmenucolor=" << menuColor << "\nmenucolorrgb=" << rgb;
     for (int m = 0; m < 2; ++m) {   // texture packs (docs/mods.md)
         f << (m == 0 ? "\nmods=" : "\nmodsoff=");
         const std::vector<std::string>& l = m == 0 ? modsOn : modsOff;
@@ -635,18 +689,27 @@ enum Action { kNext = 1, kBack, kQuit, kBrowseDir, kZoneA, kZoneP, kFolderA, kFo
               kZoneS, kFolderS, kClearS,   // (spanish2: the Extras page's Spanish PC copy)
               kOptVr };   // (vr3: Create a VR shortcut)
 
-// the painter: logical units (the window is 960 x 600) x s = the picture's pixels
+// the painter: logical units (the page is designed at 960 x 600) x s = the picture's pixels; (ox, oy) shift a part of the
+// page (setupwindow: the picture is the whole window, the header at its top, the buttons at its bottom)
 struct Painter {
     float s = 1;
+    float ox = 0, oy = 0;
     int w = 0, h = 0;
     std::vector<uint8_t> px;
     const render::TtfText* tf = nullptr;   // data\fonts (lang::anyFont); none: SDL's 8 x 8 font
 
-    int P(float u) const { return int(std::lround(u * s)); }
+    int P(float u) const { return int(std::lround(u * s)); }   // a length
+    int X(float x) const { return P(x + ox); }                 // a place
+    int Y(float y) const { return P(y + oy); }
+    std::vector<Launcher::LayoutBox>* boxes = nullptr;   // (the layout check: what is drawn where)
+    void note(Launcher::LayoutBox::Kind k, int x0, int y0, int x1, int y1, int action = 0, float cap = 0, const std::string& t = {})
+    {
+        if (boxes) boxes->push_back({k, x0, y0, x1, y1, action, cap, t});
+    }
     int t() const { return std::max(1, int(std::lround(s))); }   // a line's thickness
     void blend(int x, int y, uint32_t c, float a)
     {
-        if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f) return;
+        if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f || px.empty()) return;
         uint8_t* d = &px[(size_t(y) * size_t(w) + size_t(x)) * 4];
         a = std::min(a, 1.0f);
         for (int k = 0; k < 3; ++k)
@@ -656,16 +719,17 @@ struct Painter {
     void fillPx(int x0, int y0, int x1, int y1, uint32_t c)
     {
         x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, w), y1 = std::min(y1, h);
-        for (int y = y0; y < y1; ++y)
-            for (int x = x0; x < x1; ++x) {
-                uint8_t* d = &px[(size_t(y) * size_t(w) + size_t(x)) * 4];
-                d[0] = uint8_t(c >> 16), d[1] = uint8_t(c >> 8), d[2] = uint8_t(c), d[3] = 255;
-            }
+        if (px.empty() || x1 <= x0 || y1 <= y0) return;
+        uint8_t* first = &px[(size_t(y0) * size_t(w) + size_t(x0)) * 4];
+        for (int x = 0; x < x1 - x0; ++x)
+            first[x * 4] = uint8_t(c >> 16), first[x * 4 + 1] = uint8_t(c >> 8), first[x * 4 + 2] = uint8_t(c), first[x * 4 + 3] = 255;
+        for (int y = y0 + 1; y < y1; ++y)   // (setupwindow: a row at a time: a 4K window has 8 million pixels)
+            std::memcpy(&px[(size_t(y) * size_t(w) + size_t(x0)) * 4], first, size_t(x1 - x0) * 4);
     }
-    void fill(float x, float y, float fw, float fh, uint32_t c) { fillPx(P(x), P(y), P(x + fw), P(y + fh), c); }
+    void fill(float x, float y, float fw, float fh, uint32_t c) { fillPx(X(x), Y(y), X(x + fw), Y(y + fh), c); }
     void frame(float x, float y, float fw, float fh, uint32_t c)
     {
-        const int x0 = P(x), y0 = P(y), x1 = P(x + fw), y1 = P(y + fh), k = t();
+        const int x0 = X(x), y0 = Y(y), x1 = X(x + fw), y1 = Y(y + fh), k = t();
         fillPx(x0, y0, x1, y0 + k, c), fillPx(x0, y1 - k, x1, y1, c), fillPx(x0, y0, x0 + k, y1, c), fillPx(x1 - k, y0, x1, y1, c);
     }
     // Windows' DrawEdge: an outline in two colours (top-left, bottom-right), then the bevels made of two of them
@@ -677,21 +741,25 @@ struct Painter {
     }
     void bevel(float x, float y, float bw, float bh, uint32_t o1, uint32_t o2, uint32_t i1, uint32_t i2)
     {
-        const int x0 = P(x), y0 = P(y), x1 = P(x + bw), y1 = P(y + bh), k = t();
+        const int x0 = X(x), y0 = Y(y), x1 = X(x + bw), y1 = Y(y + bh), k = t();
         edge(x0, y0, x1, y1, o1, o2);
         edge(x0 + k, y0 + k, x1 - k, y1 - k, i1, i2);
     }
     void raised(float x, float y, float bw, float bh) { bevel(x, y, bw, bh, kLight, kDark, kLite2, kShadow); }
     void pushed(float x, float y, float bw, float bh) { bevel(x, y, bw, bh, kDark, kLight, kShadow, kLite2); }
-    void sunken(float x, float y, float bw, float bh) { bevel(x, y, bw, bh, kShadow, kLight, kDark, kLite2); }
+    void sunken(float x, float y, float bw, float bh)
+    {
+        note(Launcher::LayoutBox::Field, X(x), Y(y), X(x + bw), Y(y + bh));
+        bevel(x, y, bw, bh, kShadow, kLight, kDark, kLite2);
+    }
     void etchedLine(float x, float y, float lw)   // a group's dividing line
     {
         fill(x, y, lw, 1 / s, kShadow);
-        fillPx(P(x), P(y) + 1, P(x + lw), P(y) + 2, kLight);
+        fillPx(X(x), Y(y) + 1, X(x + lw), Y(y) + 2, kLight);
     }
     void dashed(float x, float y, float fw, float fh, uint32_t c)   // a thin dashed border (the drop zones)
     {
-        const int x0 = P(x), y0 = P(y), x1 = P(x + fw), y1 = P(y + fh), k = t(), d = P(6), g = P(4);
+        const int x0 = X(x), y0 = Y(y), x1 = X(x + fw), y1 = Y(y + fh), k = t(), d = P(6), g = P(4);
         for (int a = x0; a < x1; a += d + g) fillPx(a, y0, std::min(a + d, x1), y0 + k, c), fillPx(a, y1 - k, std::min(a + d, x1), y1, c);
         for (int a = y0; a < y1; a += d + g) fillPx(x0, a, x0 + k, std::min(a + d, y1), c), fillPx(x1 - k, a, x1, std::min(a + d, y1), c);
     }
@@ -700,7 +768,7 @@ struct Painter {
         const float len = std::hypot(bx - ax, by - ay) * s;
         const int n = std::max(2, int(len * 2)), r = std::max(1, int(std::lround(thick * s / 2)));
         for (int i = 0; i <= n; ++i) {
-            const int x = P(ax + (bx - ax) * float(i) / float(n)), y = P(ay + (by - ay) * float(i) / float(n));
+            const int x = X(ax + (bx - ax) * float(i) / float(n)), y = Y(ay + (by - ay) * float(i) / float(n));
             fillPx(x - r, y - r, x + r, y + r, c);
         }
     }
@@ -721,9 +789,12 @@ struct Painter {
     // str with its baseline at (x, base)
     void text(const std::string& str, float x, float base, float cap, uint32_t c)
     {
-        if (str.empty() || px.empty()) return;
+        if (str.empty()) return;
+        // (the box: the capitals and a little under the baseline)
+        note(Launcher::LayoutBox::Text, X(x), Y(base - cap), X(x + textW(str, cap)), Y(base + cap * 0.25f), 0, cap * s, str);
+        if (px.empty()) return;
         if (tf) {
-            tf->draw(str, em(cap), x * s, base * s, [&](int X, int Y, float a) { blend(X, Y, c, a); });
+            tf->draw(str, em(cap), (x + ox) * s, (base + oy) * s, [&](int gx, int gy, float a) { blend(gx, gy, c, a); });
             return;
         }
         const int k = debugK(cap), n = int(str.size());
@@ -737,7 +808,7 @@ struct Painter {
             SDL_RenderPresent(r);
             SDL_DestroyRenderer(r);
         }
-        const int x0 = P(x), y0 = P(base) - 7 * k;
+        const int x0 = X(x), y0 = Y(base) - 7 * k;
         for (int yy = 0; yy < 8; ++yy)
             for (int xx = 0; xx < 8 * n; ++xx)
                 if (static_cast<const uint8_t*>(sf->pixels)[size_t(yy) * size_t(sf->pitch) + size_t(xx) * 4 + 3] > 127)
@@ -748,7 +819,9 @@ struct Painter {
     void image(const std::vector<uint8_t>& img, int iw, int ih, float x, float y, float dw, float dh)
     {
         if (iw <= 0 || ih <= 0) return;
-        const int X0 = P(x), Y0 = P(y), W = std::max(1, P(dw)), H = std::max(1, P(dh));
+        const int X0 = X(x), Y0 = Y(y), W = std::max(1, P(dw)), H = std::max(1, P(dh));
+        note(Launcher::LayoutBox::Image, X0, Y0, X0 + W, Y0 + H);
+        if (px.empty()) return;
         for (int yy = 0; yy < H; ++yy)
             for (int xx = 0; xx < W; ++xx) {
                 const int sx0 = xx * iw / W, sx1 = std::max(sx0 + 1, (xx + 1) * iw / W);
@@ -809,6 +882,8 @@ Verdict arcadeVerdict(const std::string& where, const CheckReport& r)
 {
     auto T = [](const char* s) { return lang::tr(s); };
     if (r.ok) return {2, T("All 29 ROM files match (Revision A)"), {}};
+    if (r.damagedZip) return {4, T("This zip is damaged. Copy or make it again."), {}};
+    if (r.cannotWrite) return {4, T("The game cannot write in its folder (read-only, disk full or path too long). Move it to another folder."), {}};
     int missing = 0, wrong = 0;
     std::string first;
     for (const std::string& l : r.lines) {
@@ -840,6 +915,7 @@ Verdict arcadeVerdict(const std::string& where, const CheckReport& r)
 Verdict pcVerdict(const std::string& where, const CheckReport& r)
 {
     auto T = [](const char* s) { return lang::tr(s); };
+    if (r.damagedZip) return {4, T("This zip is damaged. Copy or make it again."), {}};
     std::vector<std::string> notes;
     int missing = 0, wrong = 0;
     bool exeMissing = false;
@@ -1298,6 +1374,101 @@ void Launcher::startInstall()
     });
 }
 
+std::string Launcher::addonRoot() const
+{
+    return mode == Mode::Setup && step_ == kDone && !installedExe_.empty() ? installDir_ : std::string();
+}
+
+void Launcher::openAddon()
+{
+    const std::string root = addonRoot();
+    AddonPage::Where w;
+    w.modsDir = root.empty() ? modsDir : root + "/mods";
+    w.regionsDir = cacheDir + "arcade_regions";
+    w.hotd1Arcade = cfg.arcade;
+    w.logFile = cacheDir + "hotd2_addon.log";
+    addon.open(w);
+}
+
+void Launcher::shotAddon()
+{
+    const char* source = std::getenv("HOTD_SETUP_SHOT_ADDON");
+    const char* mods = std::getenv("HOTD_SETUP_SHOT_ADDON_MODS");
+    if (!source || !mods) return;
+    modsDir = mods;
+    step_ = kFiles, mode = Mode::Repair;
+    openAddon();
+    if (!addon.job()) return;
+    addon.job()->wait();   // (an outdated pack checks its remembered files by itself)
+    if (std::string(source) == "-") return;
+    addon.choose(source);
+    addon.job()->wait();
+    if (const char* pc = std::getenv("HOTD_SETUP_SHOT_ADDON_PC")) addon.choose(pc);   // (testing: the PC version too)
+    if (std::getenv("HOTD_SETUP_SHOT_ADDON_BUILD") && addon.job()->phase() == hotd2::JobPhase::Ready) {
+        addon.act(kAddonBuild);
+        addon.job()->wait();
+        const bool built = addon.job()->phase() == hotd2::JobPhase::Built;
+        std::printf("add-on build: %s %s\n", built ? "built" : "NOT built", addon.job()->error().c_str());
+        if (built && std::getenv("HOTD_SETUP_SHOT_ADDON_ON")) addonTurnOn();   // (Turn on and play's settings, no play)
+    }
+}
+
+// the pack on in Mods, as a player would
+void Launcher::addonTurnOn(const char* pack)
+{
+    auto turnOn = [pack](LaunchConfig& c) {
+        const std::string id = pack;
+        std::erase(c.modsOff, id);
+        if (std::find(c.modsOn.begin(), c.modsOn.end(), id) == c.modsOn.end()) c.modsOn.insert(c.modsOn.begin(), id);
+    };
+    turnOn(cfg);
+    cfg.save(cacheDir + "launcher.ini");
+    const std::string root = addonRoot();
+    if (!root.empty()) {   // the installed copy has its own settings
+        LaunchConfig own;
+        own.base = root;
+        own.load(root + "/settings/launcher.ini");
+        turnOn(own);
+        own.save(root + "/settings/launcher.ini");
+    }
+}
+
+void Launcher::openProto()
+{
+    const std::string root = addonRoot();
+    proto.open(root.empty() ? modsDir : root + "/mods");
+}
+
+// (testing, the screenshots) HOTD_SETUP_SHOT_PROTO=<dump or -> with HOTD_SETUP_SHOT_PROTO_MODS=<mods folder>
+void Launcher::shotProto()
+{
+    const char* source = std::getenv("HOTD_SETUP_SHOT_PROTO");
+    const char* mods = std::getenv("HOTD_SETUP_SHOT_PROTO_MODS");
+    if (!source || !mods) return;
+    modsDir = mods;
+    step_ = kFiles, mode = Mode::Repair;
+    if (std::string(source) == "files") return;   // (the files page with the way to both add-ons)
+    openProto();
+    if (std::string(source) == "-") return;
+    proto.choose(source);
+    proto.wait();
+    if (std::getenv("HOTD_SETUP_SHOT_PROTO_BUILD")) {
+        proto.act(kProtoBuild);
+        proto.wait();
+        if (std::getenv("HOTD_SETUP_SHOT_PROTO_ON")) addonTurnOn(hotdp::kPackFolder);
+    }
+}
+
+// "Turn on and play"
+void Launcher::addonPlay(SDL_Window* window, const char* pack)
+{
+    addonTurnOn(pack);
+    addon.close();
+    proto.close();
+    if (step_ == kDone) click(kPlay, window);
+    else click(kStart, window);
+}
+
 // Next: the page's own step (the files: kept in launcher.ini as chosen, a CD image as its copied folder)
 void Launcher::next(SDL_Window* window)
 {
@@ -1338,13 +1509,31 @@ void Launcher::back()
     if (step_ > kWelcome && step_ < kDone) --step_;
 }
 
+namespace {
+// the header's wordmark, decoded once a run: every setup window (the layout check opens thousands) shares it
+struct Picture {
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;
+};
+const Picture& wordmarkPicture(const std::string& file)
+{
+    static std::mutex m;
+    static std::map<std::string, Picture> done;
+    std::lock_guard<std::mutex> l(m);
+    const auto [at, fresh] = done.try_emplace(file);
+    Picture& p = at->second;
+    std::string err;
+    if (fresh && (file.empty() || !readPngRgba(file, p.w, p.h, p.px, err) || p.w <= 0 || p.h <= 0)) p = {};
+    return p;
+}
+} // namespace
+
 void Launcher::render(int ww, int wh)
 {
     if (!wordTried_) {
         wordTried_ = true;
-        std::string err;
-        if (wordmarkFile.empty() || !readPngRgba(wordmarkFile, wordW_, wordH_, word_, err) || wordW_ <= 0 || wordH_ <= 0)
-            wordW_ = wordH_ = 0;
+        const Picture& word = wordmarkPicture(wordmarkFile);
+        wordW_ = word.w, wordH_ = word.h, word_ = word.px;
     }
     const Zone za = zoneCopy(0), zp = zoneCopy(1), zs = zoneCopy(2);
     std::string instLine, instErr;
@@ -1359,7 +1548,7 @@ void Launcher::render(int ww, int wh)
                       std::to_string(pressed_) + '|' + std::to_string(hover_) + '|' + std::to_string(dropHover_) + '|' +
                       std::to_string(lang::gen()) + '|' + installDir_ + '|' + std::to_string(scroll_) + '|' +
                       std::to_string(optDesktop_) + std::to_string(optStartMenu_) + std::to_string(optSteam_) + std::to_string(optMusic_) +
-                      std::to_string(optVr_);
+                      std::to_string(optVr_) + addon.key() + proto.key();
     for (const Zone* z : {&za, &zp, &zs}) {
         key += '\n' + z->path + '\t' + std::to_string(z->state) + z->line + '\t' + std::to_string(int(z->progress * 100));
         for (const std::string& s : z->more) key += '\v' + s;
@@ -1367,8 +1556,8 @@ void Launcher::render(int ww, int wh)
     key += '\r' + std::to_string(ist) + std::to_string(int(installFrac_ * 200)) + instLine + instErr + updateErr_;
     if (download_) key += '\a' + std::to_string(int(download_->state())) + std::to_string(int(download_->progress() * 200)) + download_->message();
     for (const std::string& s : status) key += '\f' + s;
-    if (key == drawnKey_) {
-        page_.drawAnchored(ww, wh, drawX_, drawY_, 0.0f, 0.0f);
+    if (key == drawnKey_ && !layoutOut_) {
+        page_.drawAnchored(ww, wh, 0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     drawnKey_ = key;
@@ -1376,12 +1565,21 @@ void Launcher::render(int ww, int wh)
 
     Painter p;
     p.tf = lang::anyFont();
-    p.s = scale_ = std::clamp(std::min(float(ww) / kW, float(wh) / kH), 0.5f, 4.0f);
-    p.w = std::max(1, int(std::ceil(kW * p.s)));
-    p.h = std::max(1, int(std::ceil(kH * p.s)));
-    p.px.assign(size_t(p.w) * size_t(p.h) * 4, 0);
+    // setupwindow (user 2026-12-23: "modern sized and resizeable"): the picture is the window itself, the 960 x 600
+    // design scaled to fit it. More width: the page centred. More height: the header stays at the top, the buttons at the
+    // bottom, the page's content under the header
+    p.s = std::clamp(std::min(float(ww) / kW, float(wh) / kH), 0.25f, 8.0f);
+    p.w = std::max(1, ww);
+    p.h = std::max(1, wh);
+    if (!layoutOut_ || !layoutPng_.empty())
+        p.px.assign(size_t(p.w) * size_t(p.h) * 4, 0);
+    p.boxes = layoutOut_;
+    p.note(LayoutBox::Page, 0, 0, p.w, p.h);
+    const float viewW = float(p.w) / p.s, viewH = float(p.h) / p.s;
+    const float side = std::max(0.0f, (viewW - kW) / 2.0f), extra = std::max(0.0f, viewH - kH);
+    p.ox = side;
     std::vector<Hot> hots;
-    auto hotAt = [&](float x, float y, float bw, float bh, int action) { hots.push_back({p.P(x), p.P(y), p.P(x + bw), p.P(y + bh), action}); };
+    auto hotAt = [&](float x, float y, float bw, float bh, int action) { hots.push_back({p.X(x), p.Y(y), p.X(x + bw), p.Y(y + bh), action}); };
     auto fitText = [&](const std::string& s, float maxW, float cap, bool tail) {
         if (p.textW(s, cap) <= maxW) return s;
         for (size_t n = s.size(); n > 4; --n) {
@@ -1390,6 +1588,11 @@ void Launcher::render(int ww, int wh)
         }
         return std::string("...");
     };
+    // (setupwindow) a long translation gets smaller capitals to fit, never under 7.5
+    auto capFor = [&](const std::string& s, float maxW, float cap) {
+        const float tw = p.textW(s, cap);
+        return tw <= maxW ? cap : std::max(7.5f, cap * maxW / tw * 0.98f);
+    };
     auto wrap = [&](const std::string& s, float maxW, float cap) {
         return lang::wrapBy(s, maxW, [&](const std::string& x) { return p.textW(x, cap); });
     };
@@ -1397,15 +1600,19 @@ void Launcher::render(int ww, int wh)
     // button (Windows': a black line around it)
     auto button = [&](const std::string& label, float x, float y, float bw, float bh, int action, bool enabled, bool primary) {
         const bool down = enabled && pressed_ == action;
+        const float keep = p.oy;
+        if (y == kH - 44) p.oy = extra;   // (the footer's row)
+        p.note(LayoutBox::Button, p.X(x), p.Y(y), p.X(x + bw), p.Y(y + bh), enabled ? action : 0, 0, label);
         p.fill(x, y, bw, bh, enabled && hover_ == action ? kButtonHi : kButton);
         const float k = primary && enabled ? 1.0f : 0.0f;
         if (k > 0) p.frame(x, y, bw, bh, kText);
         if (down) p.pushed(x + k, y + k, bw - 2 * k, bh - 2 * k);
         else p.raised(x + k, y + k, bw - 2 * k, bh - 2 * k);
-        const float cap = 9.0f, off = down ? 1.0f : 0.0f;
+        const float off = down ? 1.0f : 0.0f, cap = capFor(label, bw - 16, 9.0f);
         const std::string shown = fitText(label, bw - 16, cap, false);
         p.text(shown, x + (bw - p.textW(shown, cap)) / 2 + off, y + bh / 2 + cap / 2 + off, cap, enabled ? kText : kGreyed);
         if (enabled) hotAt(x, y, bw, bh, action);
+        p.oy = keep;
     };
     // a sunken white field
     auto field = [&](float x, float y, float fw, float fh) {
@@ -1427,10 +1634,10 @@ void Launcher::render(int ww, int wh)
 
     // the window: the header (the 1998 start window's picture: dark, the title in red, our wordmark; the steps), the
     // page on the grey face, an etched line over the buttons
-    p.fill(0, 0, kW, kH, kBg);
-    p.fill(0, 0, kW, 64, kHead);
-    p.fill(0, 64, kW, 1, kShadow);
-    p.fill(0, 65, kW, 1, kLight);
+    p.fill(-side, 0, viewW, viewH, kBg);
+    p.fill(-side, 0, viewW, 64, kHead);
+    p.fill(-side, 64, viewW, 1, kShadow);
+    p.fill(-side, 65, viewW, 1, kLight);
     if (wordW_ > 0) {   // (user 2026-11-02: the wordmark only)
         const float dh = std::min(40.0f, 260.0f * float(wordH_) / float(wordW_)), dw = dh * float(wordW_) / float(wordH_);
         p.image(word_, wordW_, wordH_, 24, (64 - dh) / 2, dw, dh);
@@ -1439,7 +1646,8 @@ void Launcher::render(int ww, int wh)
     }
     std::vector<std::string> steps;
     int cur = -1;
-    if (mode == Mode::Setup) steps = {T("Install to"), T("Game files"), T("Extras"), T("Options"), T("Install"), T("Play")}, cur = step_;
+    if (addon.isOpen() || proto.isOpen()) {}
+    else if (mode == Mode::Setup) steps = {T("Install to"), T("Game files"), T("Extras"), T("Options"), T("Install"), T("Play")}, cur = step_;
     else if (mode == Mode::Repair)
         steps = {T("Game files"), T("Extras"), T("Import"), T("Play")}, cur = step_ == kFiles ? 0 : step_ == kExtras ? 1 : step_ == kInstall ? 2 : 3;
     else if (mode == Mode::Update) steps = {T("Update")}, cur = 0;
@@ -1455,7 +1663,9 @@ void Launcher::render(int ww, int wh)
             x -= 22;
         }
     }
+    p.oy = extra;   // (the footer: its line; button() moves the row's buttons there)
     p.etchedLine(24, kH - 58, kW - 48);
+    p.oy = std::floor(std::min(extra / 2, 48.0f));   // (the page's content: under the header)
     const float L = 48, R = kW - 48, CW = R - L, BY = kH - 44, BH = 30;
     const bool busy = ist == 1 || (download_ && download_->state() == util::UpdateDownload::Running);
     auto title = [&](const std::string& s) { p.text(s, L, 98, 16, kText); };
@@ -1471,9 +1681,9 @@ void Launcher::render(int ww, int wh)
         p.frame(x + 6, zy + 6, zw - 12, zh - 12, hi ? kBlue : z.state == 2 ? kOk : z.state == 3 ? kWarn : z.state == 4 ? kBad : kShadow);
         hotAt(x, zy, zw, zh, clickA);
         float yy = zy + 34;
-        p.text(T(name), x + 20, yy, 13, kText);
+        p.text(T(name), x + 20, yy, capFor(T(name), zw - 40, 13), kText);
         yy += 22;
-        p.text(T(sub), x + 20, yy, 8.5f, kDim);
+        p.text(T(sub), x + 20, yy, capFor(T(sub), zw - 40, 8.5f), kDim);
         yy += 40;
         if (z.path.empty()) {
             const std::string a = T("Drop it here"), b = T("or click to choose a zip or CD image");
@@ -1509,7 +1719,17 @@ void Launcher::render(int ww, int wh)
         button(T("Folder..."), x + zw - 130, zy + zh - 46, 110, 28, folderA, true, false);
     };
 
-    if (mode == Mode::Setup && step_ == kWelcome) {
+    if (addon.isOpen() || proto.isOpen()) {
+        PageCanvas canvas;
+        canvas.button = button;
+        canvas.text = [&](const std::string& s, float x, float base, float cap, uint32_t rgb) { p.text(s, x, base, cap, rgb); };
+        canvas.textW = [&](const std::string& s, float cap) { return p.textW(s, cap); };
+        canvas.wrap = wrap;
+        canvas.fill = [&](float x, float y, float w, float h, uint32_t rgb) { p.fill(x, y, w, h, rgb); };
+        canvas.progress = progressBar;
+        if (proto.isOpen()) proto.draw(canvas, kW, kH - 44);
+        else addon.draw(canvas, kW, kH - 44);
+    } else if (mode == Mode::Setup && step_ == kWelcome) {
         title(T("Install to"));
         y = 124;
         para(T("The game and your game files are copied to this folder. The originals are only read."), L, y, CW, 9, kDim);
@@ -1644,13 +1864,14 @@ void Launcher::render(int ww, int wh)
         button(T("Exit"), L, BY, 110, BH, kQuit, true, false);
     } else {   // What's New / Update: a scrolling text (markdown: headings, bullets), the buttons under it
         std::string text = mode == Mode::Update ? update_.body : whatsNew;
+        p.oy = 0;
         if (mode == Mode::Update) {
             title(T("Update available"));
             p.text(lang::fmt("Version {new} is out (you have {old}).", {{"new", update_.tag}, {"old", version}}), L, 124, 9.5f, kDim);
         } else {
             title(lang::fmt("What's new in {v}", {{"v", version}}));
         }
-        const float ty = 140, th = mode == Mode::Update ? 300.0f : 370.0f;
+        const float ty = 140, th = (mode == Mode::Update ? 300.0f : 370.0f) + extra;
         field(L, ty, CW, th);
         std::vector<std::pair<std::string, float>> lines;   // (text, cap: 12 a heading); colour by cap
         // qa140 (v1.4.0): the file's hard-wrapped lines joined back into their paragraphs first (a bullet's indented
@@ -1734,17 +1955,28 @@ void Launcher::render(int ww, int wh)
             button(T("Continue"), R - 130, BY, 130, BH, kContinue, true, true);
         }
     }
+    // the way to the add-on: the Repair mode's files page, an installed copy's first page, the last page
+    if (!addon.isOpen() && !proto.isOpen() && !modsDir.empty() &&
+        ((mode == Mode::Repair && step_ == kFiles) || (mode == Mode::Setup && step_ == kWelcome && installed) ||
+         (step_ == kDone && (mode == Mode::Setup || mode == Mode::Repair)))) {
+        const std::string label = T("HOTD2 Add-on...");
+        button(label, kW / 2 - 206, kH - 44, 200, 34, kAddonOpen, true, false);
+        button(T("Prototype Add-on..."), kW / 2 + 6, kH - 44, 200, 34, kProtoOpen, true, false);
+    }
     // the start-up check's own lines (a failed check: the Game files page shows its zones; the rest here)
     if (!notes.empty() && mode == Mode::Setup) {
+        p.oy = extra;
         float ny = kH - 76;
         for (const std::string& n : notes) { p.text(fitText(n, CW, 7.5f, false), L, ny, 7.5f, kFaint); ny -= 12; }
     }
-    wantW = kW, wantH = kH;
-    drawX_ = std::floor((float(ww) - float(p.w)) / 2.0f);
-    drawY_ = std::floor(std::max(0.0f, (float(wh) - float(p.h)) / 2.0f));
-    hot_.clear();
-    for (const Hot& h : hots)
-        hot_.push_back({h.x0 + int(drawX_), h.y0 + int(drawY_), h.x1 + int(drawX_), h.y1 + int(drawY_), h.action});
+    hot_ = hots;
+    if (layoutOut_) {   // (the layout check: nothing drawn; the picture into layoutPng_ when asked)
+        for (const Hot& h : hots) layoutOut_->push_back({LayoutBox::Hit, h.x0, h.y0, h.x1, h.y1, h.action, 0, {}});
+        drawnKey_.clear();
+        if (!layoutPng_.empty() && !writePngRgba(layoutPng_, p.w, p.h, p.px))
+            std::fprintf(stderr, "setup layout: cannot write %s\n", layoutPng_.c_str());
+        return;
+    }
     if (!shotFile.empty()) {   // pchotfix: --setup-shot: the page into a PNG, nothing drawn
         drawnKey_.clear();
         if (!writePngRgba(shotFile, p.w, p.h, p.px))
@@ -1752,7 +1984,27 @@ void Launcher::render(int ww, int wh)
         return;
     }
     page_.setImage(p.px, p.w, p.h);
-    page_.drawAnchored(ww, wh, drawX_, drawY_, 0.0f, 0.0f);
+    page_.drawAnchored(ww, wh, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+std::vector<Launcher::LayoutBox> Launcher::layout(int ww, int wh, const std::string& png)
+{
+    std::vector<LayoutBox> out;
+    layoutOut_ = &out;
+    layoutPng_ = png;
+    render(ww, wh);
+    layoutOut_ = nullptr;
+    layoutPng_.clear();
+    return out;
+}
+
+int Launcher::actionAt(float x, float y)
+{
+    SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.x = x, e.motion.y = y;
+    handle(e, nullptr);
+    return std::max(hover_, 0);
 }
 
 void Launcher::click(int action, SDL_Window* window)
@@ -1770,10 +2022,25 @@ void Launcher::click(int action, SDL_Window* window)
             SDL_ShowOpenFolderDialog(cb, this, window, start, false);
         } else {
             static const SDL_DialogFileFilter filter[] = {{"Zip, 7z or CD image (.cue)", "zip;7z;rar;cue;iso;bin;img"}, {"All files", "*"}};
-            SDL_ShowOpenFileDialog(cb, this, window, filter, 2, start, false);
+            static const SDL_DialogFileFilter addonFilter[] = {{"Zip or CD image (.cue)", "zip;cue;iso;bin;img"}, {"All files", "*"}};   // (the add-on reads no .7z / .rar)
+            SDL_ShowOpenFileDialog(cb, this, window, target >= 5 ? addonFilter : filter, 2, start, false);
         }
     };
     switch (action) {
+    case kProtoOpen: openProto(); break;
+    case kProtoZip: dialog(6, false); break;
+    case kProtoFolder: dialog(6, true); break;
+    case kProtoBack: proto.back(); break;
+    case kProtoPlay: addonPlay(window, hotdp::kPackFolder); return;
+    case kProtoBuild: case kProtoCancel: case kProtoRemove: case kProtoYes: case kProtoNo: proto.act(action); break;
+    case kAddonOpen: openAddon(); break;
+    case kAddonZip: case kAddonPcZip: dialog(5, false); break;   // (the page tells the two versions apart)
+    case kAddonFolder: case kAddonPcFolder: dialog(5, true); break;
+    case kAddonBack: addon.back(); break;
+    case kAddonPlay: addonPlay(window, hotd2::kPackFolder); return;
+    case kAddonBeside: case kAddonBuild: case kAddonCancel: case kAddonRemove: case kAddonYes: case kAddonNo:
+        addon.act(action);
+        break;
     case kNext: next(window); break;
     case kBack: back(); break;
     case kQuit: pending_ = Result::Quit; break;
@@ -1848,6 +2115,30 @@ void Launcher::handle(const SDL_Event& e, SDL_Window* window)
             if (mx >= h.x0 && mx < h.x1 && my >= h.y0 && my < h.y1) a = h.action;
         return a;
     };
+    if (proto.isOpen()) {   // the prototype's page: as the add-on page's below
+        if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {
+            proto.choose(e.drop.data);
+            return;
+        }
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+            if (e.key.key == SDLK_ESCAPE) proto.back();
+            else if ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && proto.primary()) click(proto.primary(), window);
+            return;
+        }
+        if (e.type == SDL_EVENT_DROP_POSITION || e.type == SDL_EVENT_DROP_COMPLETE) return;
+    }
+    if (addon.isOpen()) {   // the add-on page: a drop anywhere, Enter and Esc
+        if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {
+            if (!addon.building()) addon.choose(e.drop.data);
+            return;
+        }
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+            if (e.key.key == SDLK_ESCAPE) addon.back();
+            else if ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && addon.primary()) click(addon.primary(), window);
+            return;
+        }
+        if (e.type == SDL_EVENT_DROP_POSITION || e.type == SDL_EVENT_DROP_COMPLETE) return;
+    }
     const bool filesPage = (mode == Mode::Setup || mode == Mode::Repair) && step_ == kFiles;
     const bool extrasPage = (mode == Mode::Setup || mode == Mode::Repair) && step_ == kExtras;   // (spanish2)
     if (e.type == SDL_EVENT_DROP_POSITION && filesPage) {   // a file dragged over: the zone under it lit
@@ -1977,6 +2268,8 @@ Launcher::Result Launcher::frame(int ww, int wh)
         std::lock_guard<std::mutex> lock(dialogMutex_);
         if (!dialogResult_.empty()) {
             if (dialogTarget_ == 3) installDir_ = installDirFor(dialogResult_);
+            else if (dialogTarget_ == 5) addon.choose(dialogResult_);
+            else if (dialogTarget_ == 6) proto.choose(dialogResult_);
             else checkZone(dialogTarget_ == 4 ? 2 : dialogTarget_ - 1, dialogResult_);   // (a new choice: checked at once)
             dialogResult_.clear();
         }

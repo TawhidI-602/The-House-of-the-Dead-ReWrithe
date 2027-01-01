@@ -11,6 +11,8 @@ pictures unchanged. Earlier work (memory, the first PC frame): `docs/teaser_stat
   sound board), `under` (the arcade 2D drawn under the 3D), `view` (the 3D), `hud`, `gpu_wait` and `gl_state_calls`
   (uniforms / texture and vertex-array binds a frame, `Renderer::stateCalls`), and `PERF: chapter N load`.
   `HOTD_PERF=1` prints the `PERF:` line without `--render`.
+  `HOTD_RENDER_PACE=1`: a `--render` run at 60 frames a second, as played (a load on a worker thread then takes as many
+  frames as for a player; without it a run is faster than its loads).
 - `view: set-up .. ms (sources, animations, skins), arcade stage .., the rest .. (shaders, PC stage, layers, upload;
   the GL part here ..)`: where a view's load goes.
 - Start-up: `HOTD_STARTUP_TIME=1 hotd --root .. [--auto-start]` (hidden window): `startup: the launcher's / the menu's /
@@ -438,3 +440,79 @@ Video > Renderer: DirectX (ANGLE) for graphics without OpenGL 3.3 (docs/renderer
   CPU here, far inside a 16.7 ms frame; old CPUs will feel it more.
 - No GPU timer queries on ES: the menu tour's GPU column and Menu Frame Rate Auto's GPU time read 0 there (Auto then
   decides by the late frames alone).
+
+## CPU pass (perf worker, 2026-12-17)
+
+`--render`, 1920 x 1080, Chapter 1 arcade, RTX 5080, median of 7 alternating runs: frame 0.944 -> 0.581 ms; CPU of the 2D
+under the 3D 0.157 -> 0.024, the 3D 0.167 -> 0.061, the HUD pass 0.306 -> 0.191; GPU time unchanged; the pictures are
+byte for byte the same (60 reference shots). What changed: `Arcade2D::compose` looks each cell row up once and visits
+only the cells that draw (unit test `perf.compose_matches_the_reference` keeps the old loop as the reference); the
+frame's `HOTD_*` developer switches are read once (`HOTD_ENV`, `util/env_once.h`: `std::getenv` scans the whole
+environment, ~1-2 us a call, and the view asked ~45 times a frame plus once per shadow / pulled foot). New `PERF:
+gpu_hud` (the HUD pass's GPU time). Floor: 108 draw calls cost 0.032 ms of GPU (320 x 180); a whole frame at 320 x 180
+is 0.38 ms of CPU. Tried and dropped (no clear win here): scissoring the HUD quad to its painted cells, `TexSubImage2D`
+for the HUD picture. Arcade Sort's `gl_FragDepth` with `depth_greater` costs the same GPU time as the vertex path on
+the 5080 (2.61 vs 2.71 screens shaded). Full table: private notes `proof_2026-12-17\performance\PROOF.md`.
+
+## Menu stalls with a rig pack (menulag, 2026-12-22)
+
+The user: "the game becomes laggy and slower in the main menu when starting the game" (the private HOTD2 pack on; their
+log: the view's GL part 2.0-5.6 s, four times in the first 35 s, then Menu Frame Rate Auto at 60 and Live Background
+off). `HOTD_MENU_STALLS=<ms>` (developer) prints the menu's frame gaps after `<ms>` of menu, or at `--auto-start`'s
+Arcade: frames, median / 95th / longest gap, frames over 25 / 50 ms and the time in them (`game/menu_stalls.h`);
+`HOTD_MENU_TIER_SEEN=1` lets a hidden run's late frames count for the Auto tier; `HOTD_RIG_LOAD_TIMING=1` logs
+`rigswap: load` and `renderer: the mods' build`; the view's log line now has `rigs` and `rig files read ahead`.
+
+Causes, measured (RTX 5080, hidden 992 x 768, 30 s of menu): mods.log was built and rewritten for every new line (the
+pack's first view: ~1,200 new lines here, 476 INFO and 723 problems from this branch lacking main's fxanim keys: 7.5 s); every view loaded all 67 mod characters' rigs (only picked ones are
+drawn), read and decoded every rig and part model file again, and built every replaced type's game skeleton again
+(its standing frame searched over every motion, ~0.55 s); the PC Mode extras' portraits loaded four chapters with the
+pack. Fixes: mods.log at most once a second (`modlog::flush`); per-process caches of rig files, rig builds, part model
+files and game skeletons; a view's prepare reads the On mods' files and skeletons ahead on its worker; picked
+characters only; the portraits without the mods.
+
+| 30 s of menu, 5 runs (median) | before | after |
+|---|---|---|
+| pack, settings pictures made before (warm): time in frames over 50 ms | 17,188 ms | 825 ms |
+| pack, warm: longest frame | 17,040 ms | 750 ms |
+| pack, first start (cold: pictures, portraits, stills made): time in frames over 50 ms | 23,184 ms | 2,230 ms |
+| pack, cold: longest frame | 18,386 ms | 1,213 ms |
+| no mods, cold (3 runs): time in frames over 50 ms | 1,073 ms | 1,168 ms (runs 1,041-1,269 both ways: noise) |
+
+Floor: with no mods the same cold start loses ~1.0-1.3 s (the live attract's, the settings pictures' and the PC
+pictures' views: 125-165 ms of GL each, the portraits 1.05 s). What the pack still adds (~1.2 s cold, ~0.7 s warm) is
+the mods' build on the main thread (`TexturePacks::build` at the upload: the pack's ~400 part models and 30 rigs
+turned into vertices and pictures, 330-600 ms a view) and the GPU upload of the pack's meshes and pictures. Moving the
+build to the view's worker would leave the GL upload alone (~100-200 ms a view); not done (the rig slots it needs are
+set by the view on the main thread).
+
+## Weak PCs (2026-12-31, claude/v150final)
+
+Measured with the program in a Windows job object: one core, the CPU capped (the averages count; the cap itself makes the long
+frames). A frame has 16.7 ms at 60 Hz. The graphics card was not slowed down, so weak graphics are not covered.
+
+| A tenth of one core of the test PC | Mean a frame |
+|---|---|
+| Chapter 1, arcade models | 8.8 ms |
+| Survival | 8.8 ms |
+| Horde, High | 11.0 ms (HOTD2 Add-on: 14.4 ms) |
+| 4 players | 15.6 ms |
+
+| | Before | After |
+|---|---|---|
+| Memory, Chapter 1 with the HOTD2 Add-on (peak in RAM) | 2.5 GB | 1.65 GB |
+| Chapter load from nothing, with / without the add-on | 3.3 / 1.1 s | 2.4 / 0.7 s |
+| The menu's longest stop: a PC's very first start | 10.9 s | 1.5 s |
+| The menu's longest stop: any other start (with the HOTD2 Add-on) | 1.0 s (2.2 s) | 0.17 s (0.6 s) |
+
+- A rig's 16 slots share one copy of its triangles (`StageReplacements::sameAs`), and their posed copies one stretch of the
+  vertex buffer (`render/slot_room.h`): 220 -> 30 MB.
+- `HOTD_LOW_MEMORY=1` (by itself on PCs with up to 6 GB): the mods' files as read are dropped after a load.
+- The menu (Live Background On, hidden runs, `HOTD_MENU_STALLS`): the live attract and the settings pictures each load a 3D view.
+  Their mods' build is made on the worker too (`GameView::modsAheadOfFirst`), they never finish in the same frame, and a view's
+  programs are made from the first one's binary (`glProgramBinary`; before, the driver was asked again: up to 0.2 s).
+- A first start: the driver needs ~8 s for the two big programs and lets the asking process do nothing else meanwhile, on any
+  thread (NVIDIA; parallel compile and a second context were tried). `render/shader_warm.h`: a hidden copy of the program
+  compiles them and hands over the binaries; the live attract waits for it. `HOTD_NO_SHADER_WARM=1`: as before.
+- Compared: 56 pictures (Chapters 1-4, Horde, Survival; arcade, PC and Mixed models; the add-on on) byte for byte identical
+  with the build before; a wrong place in `SlotRoom` on purpose shows.

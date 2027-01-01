@@ -5,7 +5,9 @@ THOTD.EXE; `tools/m2_names.py`) and the part names of each type's skeleton (main
 official English names and type codes come from the fan wiki's creature list (The Wiki of the Dead, "List of creatures in
 The House of the Dead", which takes them from the Saturn manual and the official guidebooks; read 2026-10-14). Creatures
 the wiki lists only by file name (kage, pdolob, neopetit 1-3, taalu) and the cut creatures (baba, syndy, MrG, disiprin,
-lubin, hiru, neozom, debu; [cut_content.md](cut_content.md)) keep those names.
+lubin, hiru, neozom, debu; [cut_content.md](cut_content.md)) keep those names, except where the wiki gives the 2022
+Remake's name (2026-12-22, the user: "could you do the same but with hotd1"): kage = **Hanzou**, neopetit 1-3 = **Ivan**,
+**Shawn**, **Vincent** (the Gallery's facts: "Remake name; developer name BO_...").
 
 How the match was made: part-name prefixes (e.g. type 28's parts are `neil_*`), the stance / walk motion lists per type
 (maincpu 0xC6B60, decompilation.md "Enemy behaviours"), the chapters a type is spawned in (event-script enemy records of

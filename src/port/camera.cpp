@@ -813,6 +813,11 @@ template <class P> void Game<P>::game_cam_attackers_midpoint()
         one(holder(3));
         return;
     }
+    // (horde2: only copies hold positions: the look point stays as the last frame had it; the stop's own look point below was
+    // never needed in the stops whose creatures always held one, and Chapter 2's event 15 turned 142 degrees to it)
+    for (uint32_t i = 0; i < 4; ++i)
+        if (mem.at<uint8_t>(s + i * 0x14) != 0)
+            return;
     const uint32_t l = G::game_cam_stop_point + 0x18;
     mem.set32(a, mem.u32(l));
     mem.set32(a + 4, mem.u32(l + 4));

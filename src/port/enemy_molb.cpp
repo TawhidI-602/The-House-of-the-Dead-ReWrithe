@@ -658,6 +658,13 @@ template <class P> void Game<P>::kind35_molb_frame(uint32_t obj)
     const int32_t st2 = of<int16_t>(obj, 0x5C);
     call_routine(mem.u32(G::molb_floor_routines + mem.u32(G::molb_state_routines + uint32_t(st2) * 8 + 4) * 4), obj);
     if ((of<uint8_t>(obj, 0x58) & 1) && (((of<uint16_t>(obj, 0x58) >> 8) & 1) || return_false() != 0)) {
+        if (survivalScoring) {   // (ours: Survival's points; the seats whose shots hit it, the killer)
+            const int shooter = prop_shooter(obj);
+            uint32_t seats = coop4_on() ? coop4_hit_seats(obj) : 0;
+            if (seats == 0)
+                seats = (of<uint32_t>(obj, 0x58) >> 1) & 3;
+            survival_hits(obj, seats, coop4_shooter(obj, shooter), 0);
+        }
         kill_score_shooter(obj, 0x50);
         of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) & 0xFFFFFEF8u;
         kind35_molb_killed(obj);

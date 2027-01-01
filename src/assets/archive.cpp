@@ -1,6 +1,7 @@
 #include "assets/archive.h"
 #include "util/file64.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -142,10 +143,12 @@ const uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 
 
 } // namespace
 
-bool inflateRaw(const uint8_t* in, size_t inSize, uint8_t* out, size_t outSize)
+bool inflateRaw(const uint8_t* in, size_t inSize, uint8_t* out, size_t outSize, size_t start, size_t* written)
 {
     Bits b{in, inSize};
-    size_t o = 0;
+    if (start > outSize)
+        return false;
+    size_t o = start;
     Huffman fixedLit, fixedDist;
     {
         uint8_t l[288];
@@ -246,6 +249,10 @@ bool inflateRaw(const uint8_t* in, size_t inSize, uint8_t* out, size_t outSize)
         } else {
             return false;
         }
+        if (written && (last || b.pos >= inSize)) {   // (InstallShield's chunks may end without a last block)
+            *written = o;
+            return true;
+        }
         if (last)
             return o == outSize;
     }
@@ -266,21 +273,63 @@ bool readAt(FILE* f, uint64_t off, uint8_t* out, size_t n)
 }
 } // namespace
 
+namespace {
+// the zip's bytes: the file, or the copy in memory (openBytes)
+struct ZipSource {
+    FILE* f = nullptr;
+    const std::vector<uint8_t>* m = nullptr;
+    ZipSource(const std::string& path, const std::vector<uint8_t>* mem) : m(mem)
+    {
+        if (!m) f = hotd::fopenLong(path);
+    }
+    ~ZipSource()
+    {
+        if (f) std::fclose(f);
+    }
+    ZipSource(const ZipSource&) = delete;
+    ZipSource& operator=(const ZipSource&) = delete;
+    bool ok() const { return f || m; }
+    uint64_t size() const
+    {
+        if (m) return m->size();
+        hotd::fseek64(f, 0, SEEK_END);
+        return uint64_t(hotd::ftell64(f));
+    }
+    bool read(uint64_t off, uint8_t* p, size_t n) const
+    {
+        if (!m) return readAt(f, off, p, n);
+        if (off > m->size() || n > m->size() - size_t(off)) return false;
+        std::copy_n(m->data() + off, n, p);
+        return true;
+    }
+};
+} // namespace
+
+bool ZipFile::openBytes(std::shared_ptr<const std::vector<uint8_t>> bytes, const std::string& name, std::string& err)
+{
+    mem_ = std::move(bytes);
+    return parse(name, err);
+}
+
 bool ZipFile::open(const std::string& path, std::string& err)
+{
+    mem_.reset();
+    return parse(path, err);
+}
+
+bool ZipFile::parse(const std::string& path, std::string& err)
 {
     path_ = path;
     entries_.clear();
-    FILE* f = hotd::fopenLong(path);
-    if (!f) {
+    const ZipSource src(path, mem_.get());
+    if (!src.ok()) {
         err = path + ": cannot open";
         return false;
     }
-    hotd::fseek64(f, 0, SEEK_END);
-    const uint64_t size = uint64_t(hotd::ftell64(f));
+    const uint64_t size = src.size();
     const size_t tailSize = size_t(size < 0x10000 + 22 ? size : 0x10000 + 22);
     std::vector<uint8_t> tail(tailSize);
-    if (tailSize < 22 || !readAt(f, size - tailSize, tail.data(), tailSize)) {
-        std::fclose(f);
+    if (tailSize < 22 || !src.read(size - tailSize, tail.data(), tailSize)) {
         err = path + ": not a zip file";
         return false;
     }
@@ -291,18 +340,15 @@ bool ZipFile::open(const std::string& path, std::string& err)
             break;
         }
     if (eocd == std::string::npos) {
-        std::fclose(f);
         err = path + ": not a zip file (no central directory)";
         return false;
     }
     const uint32_t cdSize = le32(&tail[eocd + 12]), cdOff = le32(&tail[eocd + 16]);
     std::vector<uint8_t> cd(cdSize);
-    if (!readAt(f, cdOff, cd.data(), cdSize)) {
-        std::fclose(f);
+    if (!src.read(cdOff, cd.data(), cdSize)) {
         err = path + ": broken central directory";
         return false;
     }
-    std::fclose(f);
     for (size_t p = 0; p + 46 <= cd.size() && le32(&cd[p]) == 0x02014B50u;) {
         Entry e;
         e.method = le16(&cd[p + 10]);
@@ -323,19 +369,18 @@ bool ZipFile::open(const std::string& path, std::string& err)
 
 bool ZipFile::read(const Entry& e, std::vector<uint8_t>& out, std::string& err) const
 {
-    FILE* f = hotd::fopenLong(path_);
-    if (!f) {
+    const ZipSource src(path_, mem_.get());
+    if (!src.ok()) {
         err = path_ + ": cannot open";
         return false;
     }
     uint8_t lh[30];
-    bool ok = readAt(f, e.localOffset, lh, 30) && le32(lh) == 0x04034B50u;
+    bool ok = src.read(e.localOffset, lh, 30) && le32(lh) == 0x04034B50u;
     std::vector<uint8_t> comp;
     if (ok) {
         comp.resize(size_t(e.compSize));
-        ok = readAt(f, e.localOffset + 30 + le16(lh + 26) + le16(lh + 28), comp.data(), comp.size());
+        ok = src.read(e.localOffset + 30 + le16(lh + 26) + le16(lh + 28), comp.data(), comp.size());
     }
-    std::fclose(f);
     if (!ok) {
         err = path_ + ": " + e.name + ": cannot read";
         return false;
@@ -352,14 +397,13 @@ bool ZipFile::read(const Entry& e, std::vector<uint8_t>& out, std::string& err) 
 
 bool ZipFile::dataOffset(const Entry& e, uint64_t& off, std::string& err) const
 {
-    FILE* f = hotd::fopenLong(path_);
-    if (!f) {
+    const ZipSource src(path_, mem_.get());
+    if (!src.ok()) {
         err = path_ + ": cannot open";
         return false;
     }
     uint8_t lh[30];
-    const bool ok = readAt(f, e.localOffset, lh, 30) && le32(lh) == 0x04034B50u;
-    std::fclose(f);
+    const bool ok = src.read(e.localOffset, lh, 30) && le32(lh) == 0x04034B50u;
     if (!ok) {
         err = path_ + ": " + e.name + ": cannot read";
         return false;

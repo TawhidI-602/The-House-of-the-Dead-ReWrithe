@@ -1,10 +1,18 @@
 // The menu's settings pages (menu_pages.h). The rows were main.cpp's More Options list; the values, the cycles and the
 // launcher.ini keys are the same, grouped by category, each with its help line.
 #include "game/menu_pages.h"
+#include "addon/hotd2/pack_build.h"
+#include "addon/hotd2/pack_state.h"
+#include "game/blood_wounds.h"
+#include "game/civ_voice.h"
 
+#include "assets/mod_audio.h"
+#include "assets/mod_log.h"
 #include "game/chapters.h"
 #include "game/files_check.h"
 #include "game/lang.h"
+#include "game/mod_rules.h"
+#include "game/pack_blood.h"
 #include "game/lives.h"
 #include "game/pad_prompts.h"
 #include "game/pads.h"
@@ -13,11 +21,13 @@
 #include "render/gamma.h"
 #include "render/gl_backend.h"
 #include "render/renderer.h"
+#include "util/menu_clock.h"
 #include "util/png_read.h"
 #include "util/resolution.h"
 #include "util/utf8.h"
 #include "game/preview_art.h"
 #include "game/subtitles.h"
+#include "game/scene_backdrop.h"
 
 #include <algorithm>
 #include <cctype>
@@ -26,14 +36,25 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <set>
 
 namespace hotd::port { extern bool gAttractGore; }
 namespace hotd::game {
 
-#if defined(__ANDROID__)
+#if defined(HOTD_PHONE)
+bool menuQuest = false;   // mobile: the phone has the PC's menus (a gamepad, a mouse; no VR rows)
+#elif defined(__ANDROID__)
 bool menuQuest = true;
 #else
 bool menuQuest = std::getenv("HOTD_QUEST_MENUS") && *std::getenv("HOTD_QUEST_MENUS") && *std::getenv("HOTD_QUEST_MENUS") != '0';
+#endif
+
+// mobile (docs/mobile.md): the touch screen's rows (the reload methods) on Gameplay: the phone build; HOTD_TOUCH_UI=1 on the PC
+#if defined(HOTD_PHONE)
+bool menuTouch = true;
+#else
+bool menuTouch = std::getenv("HOTD_TOUCH_UI") && *std::getenv("HOTD_TOUCH_UI") == '1';
 #endif
 
 // questui (menu_pages.h menuQuest): the rows the standalone Quest leaves out (docs/quest.md "Settings on the Quest").
@@ -73,6 +94,32 @@ std::string onOff(bool b) { return b ? "On" : "Off"; }
 bool modelPackOnly(const ModPack& p)
 {
     return (!p.modelRepls.empty() || !p.objs.empty()) && p.pngs.empty() && p.rules.empty() && p.bloodRgb < 0;
+}
+// modkit: what a mod changes, as the Mods page says it: the kinds its folders hold ("Textures, Sounds"), translated;
+// the game's own code mods say "Built-in mod", a splash screen mod "Splash screen"
+std::vector<std::string> modKinds(const ModPack& p)
+{
+    std::vector<std::string> k;
+    if (p.type == "splash") return {"Splash screen"};
+    if (p.type == "pack") return {"Mod pack"};   // (modsfolder: a collection of mods)
+    if (p.type == "arena") return {"Survival arena"};   // (survmenu: a custom Survival arena)
+    if (p.type == "scene") return {"Cut-scenes"};   // (recap: a scripted scene, docs/modding/scenes.md)
+    if (p.type == "character") return {"Character"};   // (charmaker: Character Maker characters)
+    if (p.type != "textures") return {"Built-in mod"};
+    if (!p.pngs.empty() || !p.rules.empty() || p.bloodRgb >= 0) k.push_back("Textures");
+    if (!p.objs.empty() || !p.modelRepls.empty()) k.push_back("Models");
+    if (p.nSounds > 0) k.push_back("Sounds");
+    if (p.nSongs > 0) k.push_back("Music");
+    if (p.hasWeapons) k.push_back("Weapons");
+    if (p.hasHud) k.push_back("HUD");
+    if (k.empty()) k.push_back("Textures");   // (an empty pack: the default kind)
+    return k;
+}
+std::string modKindList(const ModPack& p)
+{
+    std::string s;
+    for (const std::string& k : modKinds(p)) s += (s.empty() ? "" : ", ") + lang::tr(k);
+    return s;
 }
 // uxpolish: the menu's values start with a capital (the launcher.ini / command-line names stay lower case)
 std::string capital(const char* s)
@@ -163,9 +210,9 @@ std::vector<Frontend::Extra>& lightGunRow(std::vector<Frontend::Extra>& r, const
                      std::copy(id, id + 4, cal);
                      if (save) save();
                  },
-                 "Reset the light gun's calibration (F9 in the game calibrates it again)"});
+                 "Reset the light gun's calibration (F9, or Shift+F9 while shooting, calibrates it again)"});
     r.back().off = [cal]() {
-        return gunCalibrated(cal) ? std::string() : std::string("Experimental: not calibrated yet: press F9 in the game to calibrate the light gun");
+        return gunCalibrated(cal) ? std::string() : std::string("Experimental: not calibrated yet: press F9 (Shift+F9 while shooting) in the game to calibrate the light gun");
     };
     experimental(r);
     return r;
@@ -229,11 +276,11 @@ void menuInGameRows(std::vector<Frontend::Extra>& rows, const std::string& title
     const bool rules = title == "Gameplay" || title == "Advanced" || title == "Options";   // ("Options": the Remake's Game tab)
     // the rules rows that still apply at once (draw-only or this PC's own)
     static const char* const kLive[] = {"Hold to Skip Cut-scenes", "Score Display", "Teammate Crosshair Flashes", "Auto Reload",
-                                        "Edge Reload", "Chapter Retry", "Advanced", "Music Numbering", "Invincibility", "Infinite Ammo",
+                                        "Edge Reload", "Chapter Retry", "Freeze Key", "Advanced", "Music Numbering", "Invincibility", "Infinite Ammo",
                                         "Dual Pistols (VR)", "Laser (VR)", "Crosshair (VR)", "Hands in Menus (VR)", "Gun Hand (VR)",
                                         "Cut-scene Crosshairs"};
-    static const char* const kNextRows[] = {"Models", "Mixed Models", "Players and Humans", "Creatures", "Bosses", "World", "Effects", "HUD", "Arcade Extras", "Aspect", "Sound", "Player 1 Input", "Player 2 Input", "Player 3 Input",
-                                            "Player 4 Input", "Light Gun Type", "Players in Arcade", "Solo Player Seat"};
+    static const char* const kNextRows[] = {"Models", "Mixed Models", "Players and Humans", "Creatures", "Bosses", "World", "Effects", "HUD", "Arcade Extras", "Aspect", "Sound Effects Source", "Music Source", "Player 1 Input", "Player 2 Input", "Player 3 Input",
+                                            "Player 4 Input", "Light Gun Type", "Players in Arcade", "Solo Player Seat", "Start Straight Into Arcade"};
     static const char* const kLockRows[] = {"Repair / Change Files", "Check for Updates", "What's New", "Language", "Local 2 Players",
                                             "Local 4 Players", "Online Co-op", "Trailer Mode", "Game Speed"};
     auto in = [](const std::string& n, const char* const* list, size_t count) {
@@ -270,18 +317,22 @@ void menuReset(LaunchConfig& c, int page)
     const LaunchConfig d;
     switch (page) {
     case kCatVideo:
-        c.models = d.models, c.mixedPc = d.mixedPc, c.aspect = d.aspect, c.menuStyle = d.menuStyle, c.liveBackground = d.liveBackground;
+        c.models = d.models, c.mixedPc = d.mixedPc, c.aspect = d.aspect, c.menuStyle = d.menuStyle, c.liveBackground = d.liveBackground, c.menuWordmark = d.menuWordmark;
+        c.introScene = d.introScene, c.menuScene = d.menuScene;   // (recap)
         c.fullscreen = d.fullscreen, c.exclusive = d.exclusive, c.frameRate = d.frameRate, c.menuFps = d.menuFps, c.vsync = d.vsync, c.smooth = d.smooth;
         c.hitSparks = d.hitSparks, c.muzzleFlash = d.muzzleFlash, c.shotFlashSize = d.shotFlashSize, c.showCrosshairs = d.showCrosshairs;
         c.bloodParticles = d.bloodParticles, c.clearMarks = d.clearMarks, c.transparency = d.transparency, c.pcRenderer = d.pcRenderer;
+        c.blinkSmooth = d.blinkSmooth;   // (flicker2)
         c.resFullW = d.resFullW, c.resFullH = d.resFullH, c.resWinW = d.resWinW, c.resWinH = d.resWinH;
         c.crt = d.crt;
         c.gamma = d.gamma, c.menuGamma = d.menuGamma, c.blackLevel = d.blackLevel, c.vrr = d.vrr;
         break;
     case kCatAudio:
-        c.sound = d.sound, c.sfxVolume = d.sfxVolume, c.music = d.music, c.musicVolume = d.musicVolume, c.menuMusic = d.menuMusic;
+        c.musicSource = d.musicSource, c.sfxSource = d.sfxSource, c.sfxVolume = d.sfxVolume, c.music = d.music, c.musicVolume = d.musicVolume, c.menuMusic = d.menuMusic;
         c.voice = d.voice, c.reloadVoice = d.reloadVoice;   // (spanish)
         c.soundChip = d.soundChip;   // (sound2)
+        for (int i = 0; i < kSongSlots; ++i)
+            c.songPick[i] = d.songPick[i];
         break;
     case kCatControls:
         if (menuQuest)   // (questui: the Quest's Controls page holds the VR rows)
@@ -290,6 +341,7 @@ void menuReset(LaunchConfig& c, int page)
             c.vrVignette = d.vrVignette;   // (vrcomfort)
         c.p1Input = d.p1Input, c.p2Input = d.p2Input, c.p3Input = d.p3Input, c.p4Input = d.p4Input;
         c.gunKind = d.gunKind, c.gunFlash = d.gunFlash, c.gunBorder = d.gunBorder;   // (padpass)
+        c.gunFeedback = d.gunFeedback, c.gunCom[0] = d.gunCom[0], c.gunCom[1] = d.gunCom[1];   // (#115)
         c.padPrompts = d.padPrompts, c.buttonStyle = d.buttonStyle, c.iconOutline = d.iconOutline;   // (padglyphs; menus3)
         c.touchCursor = d.touchCursor, c.gyroCursor = d.gyroCursor, c.touchCursorSens = d.touchCursorSens;
         c.gyroCursorSens = d.gyroCursorSens, c.mouseSens[0] = d.mouseSens[0], c.mouseSens[1] = d.mouseSens[1];   // (#36)
@@ -297,8 +349,11 @@ void menuReset(LaunchConfig& c, int page)
         break;
     case kCatGameplay:
         c.lives = d.lives;   // (#30: Starting Lives / Max Lives)
+        c.shotDamage = d.shotDamage;
         c.chapterRetry = d.chapterRetry;   // (#5)
-        c.blood = d.blood, c.bloodRgb = d.bloodRgb, c.autoReload = d.autoReload, c.edgeReload = d.edgeReload, c.vrDual = d.vrDual, c.vrLaser = d.vrLaser, c.vrCrosshair = d.vrCrosshair, c.vrMenuHands = d.vrMenuHands, c.scoreDisplay = d.scoreDisplay, c.bossCodenames = d.bossCodenames, c.attractGore = d.attractGore, c.holdSkip = d.holdSkip, c.charSelect = d.charSelect, c.totdLive = d.totdLive, c.totdPractice = d.totdPractice, c.totdPacks = d.totdPacks, c.totdMutators = d.totdMutators, c.totdTts = d.totdTts;
+        c.autoPlay = d.autoPlay, c.freezeKey = d.freezeKey;   // (#114, #112)
+        c.blood = d.blood, c.bloodWounds = d.bloodWounds, c.bloodRgb = d.bloodRgb, c.autoReload = d.autoReload, c.edgeReload = d.edgeReload, c.touchOffscreenReload = d.touchOffscreenReload, c.touchReloadButton = d.touchReloadButton, c.touchEdgeReload = d.touchEdgeReload, c.vrDual = d.vrDual, c.vrLaser = d.vrLaser, c.vrCrosshair = d.vrCrosshair, c.vrMenuHands = d.vrMenuHands, c.scoreDisplay = d.scoreDisplay, c.bossCodenames = d.bossCodenames, c.attractGore = d.attractGore, c.holdSkip = d.holdSkip, c.charSelect = d.charSelect, c.totdLive = d.totdLive, c.totdPractice = d.totdPractice, c.totdPacks = d.totdPacks, c.totdMutators = d.totdMutators, c.totdTts = d.totdTts, c.totdWordSize = d.totdWordSize, c.totdWordSpeed = d.totdWordSpeed, c.totdTypeSpaces = d.totdTypeSpaces, c.totdRandomWords = d.totdRandomWords;
+        c.totdTypewriter = d.totdTypewriter;   // (TotD0 typewriter in cut-scenes)
         c.vrView = d.vrView, c.vrScreenDist = d.vrScreenDist, c.vrScreenSize = d.vrScreenSize, c.vrCutscenes = d.vrCutscenes;
         c.vrVignette = d.vrVignette;   // (vrcomfort)
         c.vrGunHand = d.vrGunHand, c.cutCross = d.cutCross;   // (vr141)
@@ -312,7 +367,7 @@ void menuReset(LaunchConfig& c, int page)
         c.boss4p = d.boss4p, c.enemy4p = d.enemy4p, c.cuts = d.cuts;
         break;
     case kResetRange:
-        for (int s = 0; s < 4; ++s) c.sights[s] = d.sights[s];
+        for (int s = 0; s < 4; ++s) c.sights[s] = c.modSights.mod.empty() ? d.sights[s] : modSightDefault(c.modSights.set);   // (h2front: an On mod's own crosshair is the default)
         c.teamFlash = d.teamFlash;
         break;
     case kResetMixed:   // (mixmodels: the Mixed Models page's rows; Models stays Mixed)
@@ -452,6 +507,9 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                          "Choose the arcade's or the PC's models for each kind; where the PC files have none, the arcade's are drawn"});
             r.back().off = [&c]() { return c.models == 2 ? std::string() : std::string("For Models: Mixed"); };
         }
+        if (h.effectsPage)   // (user 2026-12-28: the game's own visual mods, moved here from the Mods page)
+            r.push_back({"Effects", []() { return page("Open"); }, [h]() { h.effectsPage(); },
+                         "Rainbow Blood, Big Head, Ragdoll and HOTD2 Effects, each with a live example"});
         // pcd3d (GitHub #79, 2026-11-12): THOTD.EXE has two drivers, picked by its command line (0x563440: "ddraw" /
         // "d3d"): the DirectDraw software one (0x5677F0, driver type 1: point-sampled texels) and the Direct3D one
         // (0x573CA0, type 3: TEXTUREMAG / MIN LINEAR on the 3D polygons, 0x583A67; the 2D sprites stay point-sampled,
@@ -467,10 +525,10 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
             return c.models != 0 ? std::string() : std::string("For the PC models: set Models to PC");   // (mixmodels: Mixed too)
         };
         // aspect1610: 16:9 (shown as "16:9" since prerel; was "Widescreen"; fills any window) -> 16:10 (fills a 16:10 screen, thin bars on a wider one) -> 4:3
-        r.push_back({"Aspect", [&c]() { return std::string(c.aspect == 1 ? "4:3" : c.aspect == 2 ? "16:10" : "16:9"); },
-                     [&c, save]() { c.aspect = c.aspect == 0 ? 2 : c.aspect == 2 ? 1 : 0; save(); },
-                     "16:9 fills the window; 16:10 for 16:10 screens (Steam Deck), thin side bars on wider ones; 4:3 is the original picture with side bars"});
-        listed(r, {"16:9", "16:10", "4:3"});
+        r.push_back({"Aspect", [&c]() { return std::string(c.aspect == 1 ? "4:3" : c.aspect == 2 ? "16:10" : c.aspect == 3 ? "16:9" : "Fill"); },
+                     [&c, save]() { c.aspect = c.aspect == 0 ? 3 : c.aspect == 3 ? 2 : c.aspect == 2 ? 1 : 0; save(); },
+                     "Fill uses the whole window (an ultrawide shows more than the game was made for); 16:9, 16:10 (Steam Deck) and 4:3 (the original picture) keep that shape, with side bars on wider windows"});
+        listed(r, {"Fill", "16:9", "16:10", "4:3"});   // #122: Fill (0, the saved default) is the old "16:9"; 16:9 (3) is a real 16:9 picture
         // wide2d (user 2026-11-03): the 2D screens made for 4:3 only (the chapter cards, GAME OVER, the route map, the
         // chapter clear's wall) widened from their own pixels (backgrounds extended or stretched, words kept in shape),
         // up to 16:9 (wider windows: side bars past 16:9), or as the original 4:3 with side bars
@@ -488,6 +546,10 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                      },
                      "Classic PC: the 1998 PC menu (4:3). Remake: a modern menu as wide as the window"});
         listed(r, {"Classic PC", "Remake"});
+        r.push_back({"ReWrithe Logo", [&c]() { return std::string(c.menuWordmark ? "On" : "Off"); },
+                     [&c, save]() { c.menuWordmark = !c.menuWordmark; save(); },
+                     "The word ReWrithe under the game's logo on the Remake menu"});
+        r.back().off = [&c]() { return c.menuStyle == 1 ? std::string() : std::string("The Classic PC menu has no ReWrithe logo (Menu Style: Remake)"); };
         // menuperf (user 2026-10-26: "optimise for low-end devices"): the Remake menu's background, the attract playing
         // live behind it (the most GPU work in the menus); Auto: off on integrated graphics or when the menu runs slow
         r.push_back({"Live Background", [&c]() { return std::string(c.liveBackground == 1 ? "On" : c.liveBackground == 2 ? "Off" : "Auto"); },
@@ -497,6 +559,19 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
         r.back().clickBack = [&c, save]() { c.liveBackground = (c.liveBackground + 2) % 3; save(); };
         listed(r, {"Auto", "On", "Off"});
         r.back().off = [&c]() { return c.menuStyle == 1 ? std::string() : std::string("Live Background is the Remake menu's (Menu Style: Remake)"); };
+        // recap (docs/modding/scenes.md): the On scene mods that offer themselves (intro = on) as the intro and the
+        // menu's background; the rows only while there is one
+        if (!sceneChoices().empty()) {
+            r.push_back({"Intro", [&c]() { return sceneChoiceLabel(c.introScene, "Original"); },
+                         [&c, save]() { c.introScene = sceneChoiceStep(c.introScene, 1); save(); },
+                         "What plays after the start-up splash: the original (the attract), or a scene mod"});
+            r.back().clickBack = [&c, save]() { c.introScene = sceneChoiceStep(c.introScene, -1); save(); };
+            r.push_back({"Menu Background", [&c]() { return sceneChoiceLabel(c.menuScene, "Original"); },
+                         [&c, save]() { c.menuScene = sceneChoiceStep(c.menuScene, 1); save(); },
+                         "The Remake menu's background: the original (Live Background), or a scene mod playing in a loop"});
+            r.back().clickBack = [&c, save]() { c.menuScene = sceneChoiceStep(c.menuScene, -1); save(); };
+            r.back().off = [&c]() { return c.menuStyle == 1 ? std::string() : std::string("Menu Background is the Remake menu's (Menu Style: Remake)"); };
+        }
         // rescrash (2026-10-29): Windowed / Borderless (a window filling the screen at the desktop's resolution) /
         // Fullscreen (exclusive, in the Resolution's display mode); applied at once, the game starts that way
         {
@@ -577,6 +652,13 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                      [&c, save]() { c.vrr = !c.vrr; save(); },
                      "For a G-Sync / FreeSync display: each game frame shown once at the game's own rate (57.5 or 60 Hz). "
                      "Vsync and Smooth Motion off; Borderless covers the display exactly (screen recorders: capture the display, not the window)"});
+        // flicker2 (game/blink_smooth.h): the arcade blinks things out every second frame (the fallen chandelier and the
+        // door frames in Chapter 1, dying creatures); a 57.52 Hz CRT showed that as half there, a 60 / 120 / 144 Hz
+        // display shows an uneven flicker. Off: the original. Default Off until the user decides
+        r.push_back({"Blink Smoothing", [&c]() { return onOff(c.blinkSmooth); },
+                     [&c, save]() { c.blinkSmooth = !c.blinkSmooth; save(); },
+                     "Things the game blinks out every second frame (the fallen chandelier, dying creatures) drawn see-through every frame instead, "
+                     "as they looked on the arcade's screen. Off: exactly the original blink (draw only)"});
         r.push_back({"Hit Sparks", [&c]() { return onOff(c.hitSparks); },
                      [&c, save]() { c.hitSparks = !c.hitSparks; save(); },
                      "The bright spark bursts where your bullets hit (draw only; the game itself is unchanged)"});
@@ -718,11 +800,22 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                      [&c, save]() { c.showCrosshairs = !c.showCrosshairs; save(); },
                      "Off: no crosshairs drawn, as the arcade (for light guns); aiming and the prompts are unchanged"});
         break;
-    case kCatAudio:
-        r.push_back({"Sound", [&c]() { return std::string(c.sound == 1 ? "Arcade" : c.sound == 2 ? "PC" : "Auto"); },
-                     [&c, save]() { c.sound = (c.sound + 1) % 3; save(); },
-                     "The sounds' source: Auto / Arcade = the arcade's sound board, PC = the 1998 PC port's sounds"});
-        listed(r, {"Auto", "Arcade", "PC"});
+    case kCatAudio: {
+        // (the rows in the order of the headings: Sound Effects Source under Sound, Music Source under Music)
+        auto sourceRow = [&](bool music) {
+            int* v = music ? &c.musicSource : &c.sfxSource;
+            r.push_back({music ? "Music Source" : "Sound Effects Source",
+                         [v]() { return std::string(*v == 1 ? "Arcade" : *v == 2 ? "PC" : "Auto"); },
+                         [v, save, h]() {
+                             *v = (*v + 1) % 3;
+                             save();
+                             if (h.menuMusicChanged) h.menuMusicChanged();   // (GitHub #105: the menu song follows the source)
+                         },
+                         music ? "The music: Auto / Arcade = the arcade's sound board, PC = the 1998 PC port's CD tracks"
+                               : "Sound effects and voices: Auto / Arcade = the arcade's sound board, PC = the 1998 PC port's sounds"});
+            listed(r, {"Auto", "Arcade", "PC"});
+        };
+        sourceRow(false);
         // spanish (3lc3z4r's copy, 2026-11-06; docs/spanish.md): the Spanish release's dub in every mode (the arcade
         // board's voice lines too); offered when a Spanish PC copy is there (the PC game folder or data\pc_spanish)
         // spanish2 (user 2026-11-06): Auto (the default) follows the language: the Spanish dub with Espa\xC3\xB1ol;
@@ -759,30 +852,12 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                      "The music's volume in steps of 5%, after 100%: 0% (the Music slider on Options)"});
         volumeList(r, c.musicVolume, save);
         r.back().off = [&c]() { return c.music ? std::string() : std::string("The music is off (Music above)"); };
-        r.push_back({"Menu Music", [&c]() { return std::string(menuSongOf(c.menuMusic).name); },
-                     [&c, save, h]() {
-                         c.menuMusic = nextMenuSong(c.menuMusic);
-                         if (h.menuMusicChanged) h.menuMusicChanged();
-                         save();
-                     },
-                     "The main menu's song (the PC played Chapter 4's)"});
-        {   // optui: every song as a list (picked: played at once)
-            int ns = 0;
-            const MenuSong* songs = menuSongs(ns);
-            indexed(r, namesOf(ns, [songs](int i) { return std::string(songs[i].name); }),
-                    [&c, songs, ns]() {
-                        for (int i = 0; i < ns; ++i)
-                            if (songs[i].track == c.menuMusic) return i;
-                        return -1;
-                    },
-                    [&c, save, h, songs](int k) {
-                        c.menuMusic = songs[k].track;
-                        if (h.menuMusicChanged) h.menuMusicChanged();
-                        save();
-                    });
-        }
+        sourceRow(true);
         r.back().off = [&c]() { return c.music ? std::string() : std::string("The music is off (Music above)"); };
+        // (Menu Music is the first of them: the same picker since 2026-12-27)
+        menuSongPickRows(r, c, h);
         break;
+    }
     case kCatControls:
         // pads: each player's input (a gamepad: its Controller page; a light gun: F9 in the game calibrates)
         // (uxpolish: a light gun is experimental: the tag while one is chosen)
@@ -951,6 +1026,12 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                 [&c, save](int k) { c.gunKind = k; save(); });
         r.back().clickBack = [&c, save]() { c.gunKind = (c.gunKind + 2) % 3; save(); };
         experimental(r);
+#ifdef _WIN32   // GitHub #115 (game/gun_feedback.h)
+        r.push_back({"Light Gun Feedback", [&c]() { return std::string(c.gunFeedback == 1 ? "RS3 Reaper" : "Off"); },
+                     [&c, save]() { c.gunFeedback = c.gunFeedback == 1 ? 0 : 1; save(); },
+                     "Recoil on every shot, the slide locked when empty, the ammo LEDs and a rumble when hit. RS3 Reaper: over its COM port, found by itself"});
+        indexed(r, {"Off", "RS3 Reaper"}, [&c]() { return std::clamp(c.gunFeedback, 0, 1); }, [&c, save](int k) { c.gunFeedback = k; save(); });
+#endif
         r.push_back({"Shot Flash", [&c]() {
                          static const char* const k[3] = {"Auto", "Off", "On"};
                          return std::string(k[std::clamp(c.gunFlash, 0, 2)]) + (c.gunFlash == 0 ? (gunFlashOn(c) ? " (On)" : " (Off)") : "");
@@ -972,7 +1053,7 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
         experimental(r);
         r.push_back({"Calibrate Light Guns", [&c]() { return std::string(c.calibrateNext ? "At Next Start" : "Off"); },
                      [&c]() { c.calibrateNext = !c.calibrateNext; },
-                     "The next game starts with the calibration: shoot the two targets with each gun (also F9 in the game)"});
+                     "The next game starts with the calibration: shoot the two targets with each gun (also F9 in the game; Shift+F9 while shooting)"});
         r.back().off = [&c]() {
             return lightGunInPlay(c) ? std::string() : std::string("No player's input is a light gun (Player 1-4 Input above)");
         };
@@ -986,7 +1067,8 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                          return std::string(k[std::clamp(c.blood, 0, 5)]);
                      },
                      [&c, save]() { c.blood = (c.blood + 1) % 6; save(); },
-                     "The blood's color; Custom (Experimental): your own color, the bars below"});
+                     packblood::creature().on ? "The blood color of HOTD1's creatures (a pack's: its Creature Blood); Custom: the bars below"
+                                              : "The blood's color; Custom (Experimental): your own color, the bars below"});
         listed(r, {"Red", "Green", "Blue", "Purple", "Yellow", "Custom"});
         previewed(r, h, "blood");
         experimental(r, [&c]() { return c.blood == 5; });
@@ -1036,6 +1118,35 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
             r.push_back({"Arcade textures keep their color for now", nullptr, nullptr,
                          "The custom blood color does not change the arcade models' own textures yet"});
         }
+        r.push_back({"Blood Color on Wounds", [&c]() { return onOff(bloodwounds::on(c)); },
+                     [&c, save]() { c.bloodWounds = bloodwounds::on(c) ? 0 : 1; save(); },
+                     "On: wounds and gore take the blood color too. Off: as in the original HOTD1, only the sprays and pools change"});
+        r.back().off = [&c]() { return c.blood > 0 && c.models != 1 ? std::string() : std::string(c.models == 1 ? "Arcade models only" : "Choose a Blood Color other than Red first"); };
+        {   // Menu Color (user 2026-12-23): the menus' red, apart from the blood; Custom: its bars under it
+            r.push_back({"Menu Color", [&c]() {
+                             static const char* const k[6] = {"Red", "Green", "Blue", "Purple", "Yellow", "Custom"};
+                             return std::string(k[std::clamp(c.menuColor, 0, 5)]);
+                         },
+                         [&c, save]() { c.menuColor = (c.menuColor + 1) % 6; save(); },
+                         "The color of the menus' red parts; the blood keeps its own (Blood Color)"});
+            listed(r, {"Red", "Green", "Blue", "Purple", "Yellow", "Custom"});
+            static const struct { const char* name; int shift; } kBars[3] = {{"Menu Color: Red", 16}, {"Menu Color: Green", 8}, {"Menu Color: Blue", 0}};
+            const auto off = [&c]() { return c.menuColor == 5 ? std::string() : std::string("Choose Menu Color: Custom first"); };
+            for (const auto& b : kBars) {
+                const int shift = b.shift;
+                const auto put = [&c, save, shift](int v) {
+                    c.menuColorRgb = (c.menuColorRgb & ~(255 << shift)) | (std::clamp(v, 0, 255) << shift);
+                    save();
+                };
+                const auto get = [&c, shift]() { return (c.menuColorRgb >> shift) & 255; };
+                r.push_back({b.name, [get]() { return std::to_string(get()); }, [get, put]() { put((get() / 16 * 16 + 16) & 255); },
+                             "The color of the menus' red parts; the blood keeps its own (Blood Color)"});
+                r.back().clickBack = [get, put]() { put(std::max(0, (get() + 15) / 16 * 16 - 16)); };
+                r.back().barGet = get, r.back().barSet = put;
+                r.back().barMax = 255, r.back().barStep = 1;
+                r.back().off = off;
+            }
+        }
         // GitHub #30 (user 2026-11-03): the lives a player starts with and the most a life up / a chapter's bonus brings,
         // two settings (game/lives.h; the arcade's operator menu sets them as one of 12 pairs; the default 3 up to 5)
         {
@@ -1059,15 +1170,54 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
                 setLives(std::min(m, livesStartOf(c.lives)), m);
             };
         }
+        // GitHub #65: Shot Damage (port/shot_damage.h)
+        {
+            static const int k[] = {25, 50, 75, 100, 125, 150, 200, 300, 400};
+            constexpr int n = int(sizeof k / sizeof *k);
+            r.push_back({"Shot Damage", [&c]() { return std::to_string(c.shotDamage) + "%"; },
+                         [&c, save]() {
+                             int i = 0;
+                             while (i < n && k[i] <= c.shotDamage) ++i;
+                             c.shotDamage = k[i % n];
+                             save();
+                         },
+                         "Story and Horde: how hard your shots hit (100%: the arcade). Changed: no high scores. Online: the host's"});
+            indexed(r, namesOf(n, [](int i) { return std::to_string(k[i]) + "%"; }),
+                    [&c]() { for (int i = 0; i < n; ++i) if (k[i] == c.shotDamage) return i; return -1; },
+                    [&c, save](int i) { c.shotDamage = k[i]; save(); });
+            r.back().clickBack = [&c, save]() {
+                int i = n - 1;
+                while (i >= 0 && k[i] >= c.shotDamage) --i;
+                c.shotDamage = k[i < 0 ? n - 1 : i];
+                save();
+            };
+        }
         // GitHub #5 (user 2026-11-03: "Level retry ... like in the remake"): the pause's Retry Chapter and the game over's
         // question; the chapter from its start, each player's score and lives as the chapter began
         r.push_back({"Chapter Retry", [&c]() { return onOff(c.chapterRetry); }, [&c, save]() { c.chapterRetry = !c.chapterRetry; save(); },
                      "Pause and game over: Retry Chapter starts the chapter again, scores and lives as it began. Offline arcade games"});
         listed(r, {"Off", "On"});
+        // GitHub #112: freeze / unfreeze a game with one key and no menu, so a light gun's shot cannot reach the pause's items
+        r.push_back({"Freeze Key", [&c]() {
+                         static const char* const k[5] = {"Off", "Pause / Break", "Scroll Lock", "F2", "F6"};
+                         return std::string(k[std::clamp(c.freezeKey, 0, 4)]);
+                     },
+                     [&c, save]() { c.freezeKey = (c.freezeKey + 1) % 5; save(); },
+                     "A key that freezes the game and lets it go on again, with no menu to hit by mistake (offline). Esc / P still open the pause"});
+        indexed(r, {"Off", "Pause / Break", "Scroll Lock", "F2", "F6"}, [&c]() { return std::clamp(c.freezeKey, 0, 4); },
+                [&c, save](int k) { c.freezeKey = k; save(); });
         r.push_back({"Auto Reload", [&c]() { return onOff(c.autoReload); }, [&c, save]() { c.autoReload = !c.autoReload; save(); },
                      "An empty gun reloads by itself (not in the originals): every player, 3P / 4P too; online the host's"});
         r.push_back({"Edge Reload", [&c]() { return onOff(c.edgeReload); }, [&c, save]() { c.edgeReload = !c.edgeReload; save(); },
                      "As The House of the Dead 2: moving the mouse crosshair onto the screen's edge reloads, no shot needed"});
+        if (menuTouch) {   // mobile (docs/mobile.md): the touch screen's reload methods, independent
+            r.push_back({"Touch: Off-screen Reload", [&c]() { return onOff(c.touchOffscreenReload); }, [&c, save]() { c.touchOffscreenReload = !c.touchOffscreenReload; save(); },
+                         "A tap off the picture (the black bars) or a second finger reloads, as the arcade's off-screen shot. Off: a tap off the picture does nothing"});
+            r.push_back({"Touch: Reload Button", [&c]() { return onOff(c.touchReloadButton); }, [&c, save]() { c.touchReloadButton = !c.touchReloadButton; save(); },
+                         "A Reload button in the bottom right corner (never fires a shot)"});
+            r.push_back({"Touch: Edge Reload", [&c]() { return onOff(c.touchEdgeReload); }, [&c, save]() { c.touchEdgeReload = !c.touchEdgeReload; save(); },
+                         "As The House of the Dead 2's border reload: a tap on a thin strip along the left or right edge reloads instead of shooting"});
+        }
         if (!menuQuest)   // (questui: the Quest's are on Controls)
             vrRows(r, c, h);
         // skipfix (user 2026-10-27): the hold-to-skip of the cut-scenes the arcade cannot skip (main.cpp)
@@ -1142,9 +1292,15 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
             r.back().clickBack = [stepOf, setStep]() { setStep(std::max(stepOf(), 0) - 1); };
             r.back().off = [&c]() { return c.subtitles == 0 ? std::string("Subtitles are Off") : std::string(); };
         }
-        // charsel (user 2026-11-06): the character picks before an Arcade / Chapter Select game (looks only)
+        // charsel (user 2026-11-06): the character picks before a game (looks only; h2front: Survival, Boss Mode and TotD 0 too)
         r.push_back({"Character Select", [&c]() { return onOff(c.charSelect); }, [&c, save]() { c.charSelect = !c.charSelect; save(); },
-                     "Before an Arcade or Chapter Select game each player picks a character (looks only: the arcade's rules)"});
+                     "Before every game each player picks a character (looks only: the arcade's rules)"});
+        // charmaker (the user's own idea, 2026-12-17): the Character Maker's pages (game/charmaker_page.h)
+        if (h.charMakerPage) {
+            r.push_back({"Character Creator", []() { return page("Open"); }, [h]() { h.charMakerPage(); },
+                         "Experimental: your own character from the game's bodies and parts"});
+            r.back().experimental = []() { return true; };
+        }
         // Sonic Mode (game/sonic.h): play faster, cut-scenes at the normal speed; its own high scores
         r.push_back({"Sonic Mode", [&c]() { return std::string(sonicName(c.sonic)); },
                      [&c, save]() { c.sonic = (c.sonic + 1) % kSonicPresets; save(); },
@@ -1152,6 +1308,9 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
         listed(r, namesOf(kSonicPresets, [](int i) { return std::string(sonicName(i)); }));
         r.push_back({"Title / Attract", [&c]() { return onOff(c.title); }, [&c, save]() { c.title = !c.title; save(); },
                      "The arcade's title screen and attract before Chapter 1 and after 30 s idle in the menu"});
+        // GitHub #114: a launcher for light-gun cabinets: the game starts by itself, as the arcade does at power-on
+        r.push_back({"Start Straight Into Arcade", [&c]() { return onOff(c.autoPlay); }, [&c, save]() { c.autoPlay = !c.autoPlay; save(); },
+                     "At the next launch the game waits in the attract demo like a cabinet: any button starts Arcade with the default characters, Esc opens the menu. Also --autoplay"});
         r.push_back({"FBI Screen", [&c]() { return onOff(c.fbi); }, [&c, save]() { c.fbi = !c.fbi; save(); },
                      "The attract's WINNERS DON'T USE DRUGS screen"});
         r.back().off = [&c]() { return c.title ? std::string() : std::string("Part of the attract: Title / Attract is off"); };
@@ -1190,7 +1349,7 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
         // Add to Steam (util/steam_shortcut.h): its own page, the pictures to pick, then Add (Steam closed)
         r.push_back({"Add to Steam", []() { return page("Pictures"); }, [h]() { if (h.steamPage) h.steamPage(); },
                      "Add the game to Steam with its pictures (pick them on the next page; Steam closed)"});
-        // lang (translations, docs/translating.md): English and every data\lang\<code>.txt, each by its own name
+        // lang (translations, docs/translating.md): English and every languages\<code>.txt, each by its own name
         // (the last row: the input test's walks count the rows above). menufb (user 2026-10-26: "Language needs ui
         // improvement"): its own page (menuLanguageRows): each language in its own script, a line of it to preview
         r.push_back({"Language", []() { return page(lang::displayName(lang::code()).c_str()); },
@@ -1204,105 +1363,433 @@ std::vector<Frontend::Extra> menuCategoryRows(int category, LaunchConfig& c, con
         resetRow(r, h, category);   // (menufb: Reset to Defaults, asked first)
     if (category != kCatMods)
         questRows(r);   // (questui: the rows the Quest leaves out)
+    menuSections(category, r);
     return r;
 }
 
+// setsplit (user 2026-12-20: the settings pages as the Mods page: a clean list): the groups of a category's rows (Extra::section,
+// a small header on the list where one starts). A row's group: the first whose names it matches (a name ending in '*': a row
+// starting with it; "(VR)": the VR rows); a row no group names stays in the group of the row before it. The rows' order is
+// unchanged (the keys' Up / Down, the tests' walks)
+void menuSections(int category, std::vector<Frontend::Extra>& rows)
+{
+    struct G {
+        const char* name;
+        std::vector<const char*> rows;
+    };
+    static const std::vector<G> kVideo = {
+        {"Picture", {"Models", "Mixed Models", "Effects", "PC Renderer", "Aspect", "Widen 2D Screens"}},
+        {"Menu", {"Menu Style", "ReWrithe Logo", "Live Background"}},
+        {"Display", {"Display Mode", "Display", "Resolution", "Frame Rate", "Menu Frame Rate", "Vsync", "Smooth Motion", "VRR*"}},
+        {"Effects", {"Blink Smoothing", "Hit Sparks", "Gun Muzzle Flash", "Shot Flash Size", "Blood Particles", "Hit Marks", "Transparency"}},
+        {"Screen", {"Renderer", "Black Level", "CRT Filter", "CRT Settings"}},
+        {"Crosshairs", {"Crosshairs", "Show Crosshairs"}},
+    };
+    static const std::vector<G> kAudio = {
+        {"Sound", {"Sound Effects Source", "Voice", "Reload Voice", "Sound Chip", "Sound Effects Volume"}},
+        {"Music", {"Music", "Music Volume", "Music Source", "Menu Music", "Chapter 1 Music", "Chapter 2 Music", "Chapter 3 Music",
+                   "Chapter 4 Music", "Boss Music", "Magician Intro Music", "Magician Music", "Ending Credits Music", "Open Custom Soundtracks Folder"}},
+    };
+    static const std::vector<G> kControls = {
+        {"Players", {"Player *"}},
+        {"Keys & Buttons", {"Keys & Buttons", "Button Icons", "Button Style", "Icon Outline", "Touchpad Cursor", "Gyro Cursor"}},
+        {"Mouse", {"Mouse Sensitivity*"}},
+        {"Controllers", {"Controller:*"}},
+        {"Light Guns", {"Wii Remotes", "Light Gun*", "Shot Flash", "Gun Border", "Calibrate Light Guns"}},
+        {"VR", {"(VR)"}},
+    };
+    static const std::vector<G> kGameplay = {
+        {"Blood", {"Blood Color", "Blood Color on Wounds", "Custom*", "Arcade textures*"}},
+        {"Menu Style", {"Menu Color*"}},
+        {"Game", {"Starting Lives", "Max Lives", "Shot Damage", "Chapter Retry", "Freeze Key", "Auto Reload", "Edge Reload", "Touch:*"}},
+        {"VR", {"(VR)"}},
+        {"Cheats", {"Free Play", "Invincibility", "Infinite Ammo"}},
+        {"Cut-scenes", {"Hold to Skip Cut-scenes", "Cut-scene Crosshairs", "Attract Gore"}},
+        {"HUD", {"Score Display", "Boss Names", "Subtitles", "Subtitle Size"}},
+        {"Modes", {"Character Select", "Character Creator", "Sonic Mode"}},
+        {"Start-up", {"Title / Attract", "Start Straight Into Arcade", "FBI Screen", "PC Start-up Screens"}},
+        {"More", {"Typing of the Dead 0", "Advanced"}},
+    };
+    static const std::vector<G> kNone;
+    const std::vector<G>& gs = category == kCatVideo      ? kVideo
+                               : category == kCatAudio    ? kAudio
+                               : category == kCatControls ? kControls
+                               : category == kCatGameplay ? kGameplay
+                                                          : kNone;
+    if (gs.empty())
+        return;
+    auto matches = [](const std::string& n, const char* p) {
+        const std::string s = p;
+        if (s == "(VR)")
+            return n.size() >= 4 && n.compare(n.size() - 4, 4, "(VR)") == 0;
+        if (!s.empty() && s.back() == '*')
+            return n.rfind(s.substr(0, s.size() - 1), 0) == 0;
+        return n == s;
+    };
+    std::string cur;
+    for (Frontend::Extra& e : rows) {
+        if (e.name == "Reset to Defaults")
+            cur = "Defaults";
+        else
+            for (const G& g : gs)
+                if (std::any_of(g.rows.begin(), g.rows.end(), [&](const char* p) { return matches(e.name, p); })) {
+                    cur = g.name;
+                    break;
+                }
+        e.section = cur;
+    }
+}
+
 // mods (docs/modding.md, 2026-10-26): the Mods page and each mod's Settings page
+namespace {
+bool sameId(const std::string& a, const std::string& b)
+{
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(uint8_t(x)) == std::tolower(uint8_t(y)); });
+}
+bool inList(const std::vector<std::string>& l, const std::string& id)
+{
+    return std::any_of(l.begin(), l.end(), [&](const std::string& s) { return sameId(s, id); });
+}
+} // namespace
+
+// modsfolder (pack choices): the member of a choice group that is chosen: the setting's value (an option's name), else the default
+std::string packChoiceId(const LaunchConfig& c, const ModPack& pack, const ModPack::Choice& ch)
+{
+    const auto it = c.modSettings.find(pack.id + "." + ch.key);
+    if (it != c.modSettings.end())
+        for (size_t i = 0; i < ch.optionNames.size(); ++i)
+            if (ch.optionNames[i] == it->second) return ch.optionIds[i];
+    return ch.defId;
+}
+
+// the mods log's lines about a pack's choices ("players: Kate"; "(default)" when never changed)
+std::vector<std::string> packChoiceLines(const LaunchConfig& c, const ModPack& pack)
+{
+    std::vector<std::string> out;
+    for (const ModPack::Choice& ch : pack.choices) {
+        const std::string id = packChoiceId(c, pack, ch);
+        std::string nm = id;
+        for (size_t i = 0; i < ch.optionIds.size(); ++i)
+            if (ch.optionIds[i] == id) nm = ch.optionNames[i];
+        out.push_back(ch.label + ": " + nm + (id == ch.defId ? " (default)" : "") + "  [options: " + [&] {
+            std::string s;
+            for (const std::string& n : ch.optionNames) s += (s.empty() ? "" : ", ") + n;
+            return s;
+        }() + "]");
+    }
+    for (int part = 0; part < 2; ++part)   // (packblood)
+        if (const packblood::Pick p = packblood::pickOf(c, pack, part); pack.blood[part].have) {
+            char col[8];
+            std::snprintf(col, sizeof col, "#%06X", unsigned(p.rgb));
+            out.push_back(std::string(part ? "Player Blood: " : "Creature Blood: ") +
+                          (p.kept ? "your Blood Color" : p.choice == packblood::kCustom ? "Custom" : pack.blood[part].label[p.choice]) + " " + col +
+                          (p.rainbow ? " (Rainbow)" : ""));
+        }
+    return out;
+}
+
 std::vector<std::pair<const ModPack*, bool>> modOrder(const LaunchConfig& c, const std::vector<ModPack>& mods)
 {
-    auto same = [](const std::string& a, const std::string& b) {
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(uint8_t(x)) == std::tolower(uint8_t(y));
-               });
-    };
-    std::vector<std::pair<const ModPack*, bool>> out;
+    auto same = sameId;
+    std::vector<std::pair<const ModPack*, bool>> top;
     for (const std::string& id : c.modsOn)
         for (const ModPack& p : mods)
-            if (same(p.id, id) && std::none_of(out.begin(), out.end(), [&](const auto& q) { return q.first == &p; }))
-                out.push_back({&p, true});
+            if (p.parent.empty() && same(p.id, id) && std::none_of(top.begin(), top.end(), [&](const auto& q) { return q.first == &p; }))
+                top.push_back({&p, true});
     for (const ModPack& p : mods) {
-        if (std::any_of(out.begin(), out.end(), [&](const auto& q) { return q.first == &p; }))
+        if (!p.parent.empty() || std::any_of(top.begin(), top.end(), [&](const auto& q) { return q.first == &p; }))
             continue;
         bool off = !p.defaultOn;   // a mod not in mods= nor modsoff= yet: its mod.ini default
+        if (p.type == "pack" && p.dir.empty())   // (the Example Mods, mods.cpp groupExamples: on with any of them)
+            off = std::none_of(p.members.begin(), p.members.end(), [&](const std::string& m) { return inList(c.modsOn, m); });
         for (const std::string& id : c.modsOff) off |= same(p.id, id);
-        out.push_back({&p, !off});
+        top.push_back({&p, !off});
+    }
+    // modsfolder (mod packs): a pack's members follow it, in the pack's order; a member is on when its pack is on and it is not
+    // switched off itself (modsoff= holds "<pack>/<mod>")
+    std::vector<std::pair<const ModPack*, bool>> out;
+    for (const auto& [p, on] : top) {
+        out.push_back({p, on});
+        for (const std::string& mid : p->members)
+            for (const ModPack& m : mods)
+                if (same(m.id, mid)) {
+                    bool off = !m.defaultOn && !inList(c.modsOn, m.id);
+                    off |= inList(c.modsOff, m.id);
+                    for (const ModPack::Choice& ch : p->choices)   // a choice group: only the chosen option is on
+                        if (std::find(ch.optionIds.begin(), ch.optionIds.end(), m.id) != ch.optionIds.end()) {
+                            off = packChoiceId(c, *p, ch) != m.id;
+                            break;
+                        }
+                    out.push_back({&m, on && !off});
+                }
     }
     return out;
 }
 
+// modsfolder: the Mods page's mods without a pack's members (one row per pack)
+std::vector<std::pair<const ModPack*, bool>> modOrderTop(const LaunchConfig& c, const std::vector<ModPack>& mods)
+{
+    auto l = modOrder(c, mods);
+    l.erase(std::remove_if(l.begin(), l.end(), [](const auto& q) { return !q.first->parent.empty(); }), l.end());
+    return l;
+}
+
+// modsfolder: saves the top-level order and on / off into mods= / modsoff=, keeping what is saved about pack members
+void modStoreOrder(LaunchConfig& c, const std::vector<std::pair<const ModPack*, bool>>& l)
+{
+    std::vector<std::string> keepOn, keepOff;
+    auto member = [&](const std::string& s) {   // ("<pack>/<mod>", or an example of the Example Mods pack: mods.cpp groupExamples)
+        return s.find('/') != std::string::npos ||
+               std::any_of(l.begin(), l.end(), [&](const auto& q) { return inList(q.first->members, s); });
+    };
+    for (const std::string& s : c.modsOn)
+        if (member(s)) keepOn.push_back(s);
+    for (const std::string& s : c.modsOff)
+        if (member(s)) keepOff.push_back(s);
+    c.modsOn.clear();
+    c.modsOff.clear();
+    for (const auto& [p, on] : l)
+        if (p->parent.empty()) (on ? c.modsOn : c.modsOff).push_back(p->id);
+    for (const std::string& s : keepOn) c.modsOn.push_back(s);
+    for (const std::string& s : keepOff) c.modsOff.push_back(s);
+}
+
+// modsui (user 2026-12-20: "the mod pages look horrible and confusing": too many rows and too much text): the Mods page as a
+// list and a detail panel. The list (col 0): Open Mods Folder | Open Mods Log, then one row per mod: its On / Off, name, kind
+// tag and a warning flag. The panel (col 1) of the selected mod (*sel; none: the first): its card (picture, name, author,
+// description, what it changes, its warnings), then its controls (menuModSettingRows)
+namespace {
+const ModPack* modById(const std::vector<ModPack>& mods, const std::string& id)
+{
+    for (const ModPack& m : mods)
+        if (sameId(m.id, id)) return &m;
+    return nullptr;
+}
+std::string modName(const std::vector<ModPack>& mods, const std::string& id)
+{
+    const ModPack* m = modById(mods, id);
+    return m && !m->name.empty() ? m->name : id;
+}
+// the top-level entry a mod is on the list as (a pack's member: its pack)
+std::string topIdOf(const std::vector<ModPack>& mods, const std::string& id)
+{
+    const ModPack* m = modById(mods, id);
+    return m && !m->parent.empty() ? m->parent : id;
+}
+// a mod's tag on the list: its kind in one word (a second kind: "+1"), translated
+std::string modTag(const ModPack& p)
+{
+    if (p.type == "pack") return lang::tr("Pack");
+    if (p.type == "splash") return lang::tr("Splash screen");
+    if (p.type == "arena") return lang::tr("Map");
+    if (p.type == "scene") return lang::tr("Cut-scenes");
+    if (p.type == "character") return lang::tr("Character");
+    if (p.type != "textures") return lang::tr("Gameplay");
+    const std::vector<std::string> k = modKinds(p);
+    return lang::tr(k.empty() ? "Textures" : k[0]) + (k.size() > 1 ? " +" + std::to_string(k.size() - 1) : "");
+}
+// the asset conflicts (mods.log's CONFLICT lines) per pair of the list's entries, the winner first; cached by the On mods
+struct TopOverlap {
+    std::string winner, loser;
+    int items = 0;
+};
+std::vector<TopOverlap> topOverlaps(const LaunchConfig& c, const std::vector<ModPack>& mods)
+{
+    const auto eff = modsInEffect(c, mods);
+    std::string key = std::to_string(mods.size());
+    for (const auto& [p, on] : eff) key += "|" + p->id + (on ? "+" : "-");
+    static std::string cachedKey;
+    static std::vector<TopOverlap> cached;
+    if (key == cachedKey) return cached;
+    std::vector<TopOverlap> out;
+    for (const modlog::Overlap& o : modlog::overlaps(eff)) {
+        const std::string w = topIdOf(mods, o.winner), l = topIdOf(mods, o.loser);
+        if (sameId(w, l)) continue;
+        auto it = std::find_if(out.begin(), out.end(), [&](const TopOverlap& t) { return t.winner == w && t.loser == l; });
+        if (it == out.end()) out.push_back({w, l, o.items});
+        else it->items += o.items;
+    }
+    cachedKey = key, cached = out;
+    return out;
+}
+// the rules' issues of a list entry (a pack: its members' too, said as the pack's), the others as list entries
+std::vector<ModIssue> entryIssues(const LaunchConfig& c, const std::vector<ModPack>& mods, const ModPack& p)
+{
+    std::vector<ModIssue> out = modIssues(c, mods, p);
+    for (const std::string& mid : p.members)
+        if (const ModPack* m = modById(mods, mid))
+            for (ModIssue is : modIssues(c, mods, *m))
+                if (is.kind != ModIssue::kIncompatible || p.incompatible.empty()) out.push_back(is);
+    for (ModIssue& is : out)
+        if (is.kind != ModIssue::kNeedsMissing) is.other = topIdOf(mods, is.other);
+    std::vector<ModIssue> uniq;
+    for (const ModIssue& is : out)
+        if (std::none_of(uniq.begin(), uniq.end(), [&](const ModIssue& u) { return u.kind == is.kind && u.other == is.other; })) uniq.push_back(is);
+    return uniq;
+}
+// the HOTD2 add-on made by an older importer than this game's (the setup builds it again)
+bool olderAddon(const ModPack& p) { return p.id == hotd2::kPackFolder && hotd2::packOlder(p.dir); }
+// the selected mod's card: its picture and texts (the mod's own words are not translated)
+std::shared_ptr<const X::Card> modCard(const LaunchConfig& c, const std::vector<ModPack>& mods, const ModPack& p)
+{
+    auto k = std::make_shared<X::Card>();
+    k->title = p.name.empty() ? p.id : p.name;
+    k->picture = p.preview;
+    if (p.builtin || p.author == "ReWrithe")
+        k->byline = lang::tr("Built-in mod");
+    else if (!p.author.empty())
+        k->byline = lang::fmt("by {author}", {{"author", p.author}});
+    if (!p.version.empty()) k->byline += std::string(k->byline.empty() ? "" : "   ") + "v" + p.version;
+    k->about = !p.description.empty() ? p.description : p.type == "textures" ? lang::tr(modelPackOnly(p) ? "A model pack" : "A texture pack") : std::string();
+    std::vector<std::string> kinds;   // (a pack: its members' kinds)
+    auto addKinds = [&](const ModPack& m) {
+        if (m.type == "pack") return;
+        for (const std::string& s : m.type == "textures" ? modKinds(m) : std::vector<std::string>{m.type == "splash" || m.type == "arena" || m.type == "character" || m.type == "scene" ? modKinds(m)[0] : std::string("Gameplay")})
+            if (std::find(kinds.begin(), kinds.end(), s) == kinds.end()) kinds.push_back(s);
+    };
+    addKinds(p);
+    for (const std::string& mid : p.members)
+        if (const ModPack* m = modById(mods, mid)) addKinds(*m);
+    for (const std::string& uid : packUsesMods(p, mods))
+        if (const ModPack* m = modById(mods, uid)) addKinds(*m);
+    std::string list;
+    for (const std::string& s : kinds) list += (list.empty() ? "" : ", ") + lang::tr(s);
+    bool weapons = p.hasWeapons;
+    for (const std::string& mid : p.members)
+        if (const ModPack* m = modById(mods, mid)) weapons |= m->hasWeapons;
+    k->changes = (list.empty() ? std::string() : lang::fmt("Changes: {what}", {{"what", list}})) +
+                 (weapons ? "  (" + lang::tr("Same files on every PC") + ")" : "");
+    // the warnings: the mod can't be used, the rules (requires / conflicts), the asset conflicts, its problems
+    if (!p.incompatible.empty()) k->warnings.push_back(lang::fmt("Too new for this game: needs version {v}", {{"v", p.gameMin}}));
+    if (olderAddon(p)) {
+        const std::string menu = lang::tr("Options") + " > " + lang::tr("System") + " > " + lang::tr("Repair / Change Files");
+        k->warnings.push_back(lang::fmt("Made by an older ReWrithe. To update it, open {menu}, then {page}.",
+                                        {{"menu", menu}, {"page", lang::tr("HOTD2 Add-on")}}));
+    }
+    for (const ModIssue& is : entryIssues(c, mods, p)) {
+        const std::string o = is.kind == ModIssue::kNeedsMissing ? is.other : modName(mods, is.other);
+        switch (is.kind) {
+        case ModIssue::kNeedsMissing: k->warnings.push_back(lang::fmt("Needs {mod}: not installed", {{"mod", o}})); break;
+        case ModIssue::kNeedsOff: k->warnings.push_back(lang::fmt("Needs {mod}: it is off", {{"mod", o}})); break;
+        case ModIssue::kHeld: k->warnings.push_back(lang::fmt("Held off: conflicts with {mod}", {{"mod", o}})); break;
+        case ModIssue::kHolds: k->warnings.push_back(lang::fmt("Conflicts with {mod} (held off)", {{"mod", o}})); break;
+        case ModIssue::kAllowed: k->warnings.push_back(lang::fmt("Conflicts with {mod} (both on)", {{"mod", o}})); break;
+        default: break;
+        }
+    }
+    for (const TopOverlap& o : topOverlaps(c, mods)) {
+        if (sameId(o.winner, p.id))
+            k->warnings.push_back(lang::fmt("Overrides {mod} ({n} shared)", {{"mod", modName(mods, o.loser)}, {"n", std::to_string(o.items)}}));
+        else if (sameId(o.loser, p.id))
+            k->warnings.push_back(lang::fmt("Overridden by {mod} ({n} shared)", {{"mod", modName(mods, o.winner)}, {"n", std::to_string(o.items)}}));
+    }
+    int probs = int(modlog::problemsFor(p).size());
+    for (const std::string& mid : p.members)
+        if (const ModPack* m = modById(mods, mid)) probs += int(modlog::problemsFor(*m).size());
+    if (probs > 0) {
+        std::vector<std::string> first = modlog::problemsFor(p);
+        for (const std::string& mid : p.members)
+            if (const ModPack* m = modById(mods, mid); m && first.empty()) first = modlog::problemsFor(*m);
+        if (!first.empty()) k->warnings.push_back(first[0]);   // (the mod's own words: the log's line)
+        if (probs > 1) k->warnings.push_back(lang::fmt("{n} more problems: see the mods log", {{"n", std::to_string(probs - 1)}}));
+    }
+    return k;
+}
+} // namespace
+
 std::vector<X> menuModRows(LaunchConfig& c, const std::vector<ModPack>& mods, std::function<void()> changed,
-                           std::function<void(const std::string& id)> openSettings)
+                           std::function<void(const std::string& id)> openSettings, std::function<void()> openFolder, std::function<void()> openLog,
+                           const std::string* sel)
 {
     auto setOrder = [&c, changed](const std::vector<std::pair<const ModPack*, bool>>& l) {
-        c.modsOn.clear();
-        c.modsOff.clear();
-        for (const auto& [p, on] : l) (on ? c.modsOn : c.modsOff).push_back(p->id);
+        modStoreOrder(c, l);
         if (changed) changed();
     };
-    auto title = [](const ModPack& p) { return p.name.size() > 22 ? util::utf8Head(p.name, 21) + "." : p.name; };
-    // the help line: the mod's description (a key of its own: the built-in mods' can be translated)
+    auto title = [](const ModPack& p) { return p.name.empty() ? p.id : p.name; };
     auto about = [](const ModPack& p) {
         return !p.description.empty() ? p.description : p.type == "textures" ? std::string(modelPackOnly(p) ? "A model pack" : "A texture pack") : p.name;
     };
     std::vector<X> r;
     // leftovers (user 2026-10-26: "clicking ragdoll mod also turns on example: green blood"): each row finds its mod by
-    // id, not by its place in the list: switching a mod on moves it up the list (the on ones first), so a row's old
-    // place pointed at another mod (its value and its click)
+    // id, not by its place in the list: switching a mod on moves it up the list (the on ones first)
     auto at = [](const std::vector<std::pair<const ModPack*, bool>>& l, const std::string& id) {
         for (size_t k = 0; k < l.size(); ++k)
             if (l[k].first->id == id) return int(k);
         return -1;
     };
-    const auto order = modOrder(c, mods);
-    int packs = 0;
-    for (const auto& [p, on] : order) packs += p->type == "textures";
+    const auto order = modOrderTop(c, mods);
+    // the list's top: the folder and the log, side by side
+    if (openFolder)
+        r.push_back({"Open Mods Folder", []() { return std::string(); }, [openFolder]() { openFolder(); },
+                     "The folder for your own mods (a mod is a folder with a mod.ini)"});
+    if (openLog) {   // modsfolder: mods.log (what each mod changes and every problem), in the settings folder
+        r.push_back({"Open Mods Log", []() { return std::string(); }, [openLog]() { openLog(); },
+                     "mods.log: every mod, what it changes and what went wrong (a broken file, a conflict)"});
+        if (openFolder) r[r.size() - 2].pair = 1, r.back().pair = 2;
+    }
+    std::vector<ModHold> held;
+    const auto eff = modsInEffect(c, mods, &held);
+    const std::vector<TopOverlap> over = topOverlaps(c, mods);
+    bool anyFolderMod = false;
+    for (const auto& [p, on] : order)   // (a mod of the player's own: not the game's built-in and example ones, which say ReWrithe)
+        anyFolderMod |= !p->builtin && !p->dir.empty() && p->author != "ReWrithe";
     for (size_t i = 0; i < order.size(); ++i) {
         const ModPack& mp = *order[i].first;
         const std::string id = mp.id;
         r.push_back({title(mp), [&c, &mods, id, at]() {
-                         const auto l = modOrder(c, mods);
+                         const auto l = modOrderTop(c, mods);
                          const int k = at(l, id);
                          return onOff(k >= 0 && l[size_t(k)].second);
                      },
                      [&c, &mods, id, at, setOrder]() {
-                         auto l = modOrder(c, mods);
+                         auto l = modOrderTop(c, mods);
                          const int k = at(l, id);
                          if (k < 0) return;
                          l[size_t(k)].second = !l[size_t(k)].second;
+                         if (l[size_t(k)].second) modPlaceAfter(l, size_t(k));   // (compat: load_after = places it above those)
                          setOrder(l);
                      },
                      about(mp)});
-        r.back().raw = true;   // (a mod's own name: not translated)
-        // leftovers (user: "the mod settings need a better experience"): who made it and its version under its name
-        // (grey: no action; its help line: the mod's description)
-        if (!mp.author.empty() || !mp.version.empty()) {
-            const std::string by = std::string(mp.type == "textures" ? (modelPackOnly(mp) ? "  Model pack" : "  Texture pack")
-                                               : mp.type == "splash" ? "  Splash screen" : "  Built-in mod") +   // (menu141)
-                                   (mp.author.empty() ? std::string() : ", by " + (mp.author.size() > 18 ? util::utf8Head(mp.author, 17) + "." : mp.author));
-            r.push_back({by, [v = mp.version]() { return v.empty() ? std::string() : "v" + v; }, nullptr, about(mp)});
-            r.back().raw = true;
-        }
-        if (!mp.settings.empty())
-            r.push_back({"  Settings", []() { return page("Open"); }, [openSettings, id]() { if (openSettings) openSettings(id); },
-                         "This mod's own settings (saved on this PC)"});
-        if (i > 0 && mp.type == "textures" && packs > 1)   // (the load order matters for the texture packs only)
-            r.push_back({"  Move Up", [&c, &mods, id, at]() {
-                             const auto l = modOrder(c, mods);
-                             const int k = at(l, id);
-                             return std::string(k > 0 && l[size_t(k)].second ? "Move" : "-");
-                         },
-                         [&c, &mods, id, at, setOrder]() {
-                             auto l = modOrder(c, mods);
-                             const int k = at(l, id);
-                             if (k <= 0 || !l[size_t(k)].second) return;
-                             std::swap(l[size_t(k)], l[size_t(k) - 1]);
-                             setOrder(l);
-                         },
-                         "Move this mod up the load order: the first texture pack's pictures win"});
+        X& row = r.back();
+        row.raw = true;   // (a mod's own name: not translated)
+        row.id = id;
+        row.tag = modTag(mp);
+        // the flag: the worst thing about it (it can't be used, it is held off, a problem, its conflicts)
+        bool isHeld = false;
+        for (const ModHold& h : held) isHeld |= !h.incompatible && sameId(topIdOf(mods, h.mod->id), id);
+        int conflicts = 0;
+        for (const TopOverlap& o : over) conflicts += sameId(o.winner, id) || sameId(o.loser, id);
+        for (const ModIssue& is : entryIssues(c, mods, mp)) conflicts += is.kind == ModIssue::kHolds || is.kind == ModIssue::kAllowed;
+        bool problem = !modlog::problemsFor(mp).empty();
+        for (const std::string& mid : mp.members)
+            if (const ModPack* m = modById(mods, mid)) problem |= !modlog::problemsFor(*m).empty();
+        if (!mp.incompatible.empty()) row.flag = lang::tr("Too new");
+        else if (isHeld) row.flag = lang::tr("Held off");
+        else if (problem || olderAddon(mp)) row.flag = "!";
+        else if (conflicts > 0) row.flag = lang::fmt("Conflicts: {n}", {{"n", std::to_string(conflicts)}});
+        (void)eff;
     }
-    if (order.size() <= 1)
-        r.push_back({"More Mods", []() { return std::string("data\\mods"); }, nullptr,
-                     "Mods go in the data\\mods folder; how to make one: docs/modding.md"});
+    if (!anyFolderMod) {   // the empty state: only the game's own mods are here
+        r.push_back({"No mods of your own yet: Open Mods Folder and drop a mod's folder into its category folder", nullptr, nullptr,
+                     "The folder for your own mods (a mod is a folder with a mod.ini)"});
+        r.back().note = 1;
+    }
+    if (!sel || order.empty()) return r;
+    const ModPack* pick = order[0].first;   // (the selected one; gone or none yet: the first)
+    for (const auto& [p, on] : order)
+        if (sameId(p->id, *sel)) pick = p;
+    X card{pick->name, nullptr, nullptr, pick->description.empty() ? pick->name : pick->description};
+    card.col = 1;
+    card.id = pick->id;
+    card.raw = true;
+    card.card = modCard(c, mods, *pick);
+    r.push_back(card);
+    if (openSettings && (pick->type == "pack" || pick->type == "hermithead")) {   // the pack's own page (game/pack_page.h)
+        r.push_back({pick->type == "pack" ? "Pack Options" : "Mod Options", []() { return page("Open"); }, [openSettings, id = pick->id]() { openSettings(id); },
+                     pick->type == "pack" ? "The pack's parts, its models and its blood" : "The mod's switch, with a live example"});
+        r.back().col = 1;
+    }
+    for (X& x : menuModSettingRows(c, *pick, changed, &mods)) r.push_back(std::move(x));
     return r;
 }
 
@@ -1358,42 +1845,63 @@ int modsPageTest()
     checks += 5, failed += modDepthTest();
     // modelpacks: [model] sections, OBJ / glTF / GLB, game:<id>, malformed files (assets/mods.h modelPackTest)
     failed += modelPackTest(checks);
+    failed += modelFitTest(checks);      // modelfit: lighting = / normals =, glTF NORMAL, colour-table pictures
+    failed += modelSourceTest(checks);   // srclook: lighting = source, scene_tint =
+    failed += modelAlphaTest(checks);    // srclook: glTF alphaMode BLEND / MASK
+    failed += backPropModTest(checks);   // totd-typewriter: the Typing of the Dead 0 back prop
+    failed += modAudioTest(checks);      // modkit: sounds\ / music\ file names and mod priority
+    failed += civ::test(checks);         // civvoices: who speaks which file
     std::printf("mods test: %d checks, %d failed\n", checks, failed);
     return failed;
 }
 
-std::vector<X> menuModSettingRows(LaunchConfig& c, const ModPack& mod, std::function<void()> changed)
+// modsui: the selected mod's controls under its card (the panel, col 1), short and in this order: what its warnings offer
+// (Turn On a needed mod, Use Both, Move Above / Below a mod it conflicts with), a pack's choices, its settings, a pack's parts
+// (a collapsible list of On / Off switches by their names), its priority (Move Up | Move Down and a line of what wins),
+// Defaults. On / Off itself is the list's check
+std::vector<X> menuModSettingRows(LaunchConfig& c, const ModPack& mod, std::function<void()> changed, const std::vector<ModPack>* all)
 {
     std::vector<X> r;
     const std::string id = mod.id;
-    // leftovers: the mod itself on / off here too (as on the Mods page: mods= / modsoff=; its own default until set),
-    // its help line the mod's description
-    {
-        auto has = [](const std::vector<std::string>& l, const std::string& k) {
-            return std::any_of(l.begin(), l.end(), [&](const std::string& s) {
-                return s.size() == k.size() && std::equal(s.begin(), s.end(), k.begin(), [](char a, char b) {
-                           return std::tolower(uint8_t(a)) == std::tolower(uint8_t(b));
-                       });
-            });
+    auto moveTo = [&c, all, changed](const std::string& who, const std::string& other, bool above) {   // (who just above / below other)
+        auto l = modOrderTop(c, *all);
+        auto find = [&](const std::string& x) {
+            for (size_t i = 0; i < l.size(); ++i)
+                if (sameId(l[i].first->id, x)) return int(i);
+            return -1;
         };
-        auto isOn = [&c, id, has, def = mod.defaultOn]() { return has(c.modsOn, id) || (!has(c.modsOff, id) && def); };
-        r.push_back({mod.name, [isOn]() { return onOff(isOn()); },
-                     [&c, id, isOn, changed]() {
-                         const bool on = isOn();
-                         auto drop = [&](std::vector<std::string>& l) {
-                             l.erase(std::remove_if(l.begin(), l.end(), [&](const std::string& s) {
-                                         return s.size() == id.size() && std::equal(s.begin(), s.end(), id.begin(), [](char a, char b) {
-                                                    return std::tolower(uint8_t(a)) == std::tolower(uint8_t(b));
-                                                });
-                                     }), l.end());
-                         };
-                         drop(c.modsOn), drop(c.modsOff);
-                         (on ? c.modsOff : c.modsOn).push_back(id);
-                         if (changed) changed();
-                     },
-                     mod.description.empty() ? mod.name : mod.description});
-        r.back().raw = true;
+        const int k = find(who);
+        if (k < 0 || find(other) < 0) return;
+        const auto e = l[size_t(k)];
+        l.erase(l.begin() + k);
+        const int o = find(other);
+        l.insert(l.begin() + (above ? o : o + 1), e);
+        modStoreOrder(c, l);
+        if (changed) changed();
+    };
+    if (all) {
+        for (const ModIssue& is : entryIssues(c, *all, mod)) {
+            const std::string other = is.other, nm = is.kind == ModIssue::kNeedsMissing ? other : modName(*all, other);
+            if (is.kind == ModIssue::kNeedsOff)
+                r.push_back({lang::fmt("Turn On {mod}", {{"mod", nm}}), []() { return std::string(); },
+                             [&c, all, other, changed]() {
+                                 modTurnOn(c, *all, other);
+                                 if (changed) changed();
+                             },
+                             lang::fmt("Needs {mod}: it is off", {{"mod", nm}})});
+            else if (is.kind == ModIssue::kHeld || is.kind == ModIssue::kAllowed)
+                r.push_back({lang::fmt("Use With {mod}", {{"mod", nm}}), [&c, id, other]() { return onOff(modConflictAllowed(c, id, other)); },
+                             [&c, id, other, changed]() {
+                                 modAllowConflict(c, id, other, !modConflictAllowed(c, id, other));
+                                 if (changed) changed();
+                             },
+                             lang::fmt("They say they conflict: On uses both anyway, Off keeps this one off while {mod} is on", {{"mod", nm}})});
+            else
+                continue;
+            r.back().raw = true;
+        }
     }
+    // the choices of a pack, then the settings: a value stepped by a click / Left / Right
     for (const ModSetting& st : mod.settings) {
         const std::string key = id + "." + st.key;
         auto value = [&c, key, st]() {
@@ -1414,14 +1922,119 @@ std::vector<X> menuModSettingRows(LaunchConfig& c, const ModPack& mod, std::func
         listed(r, st.choices);
         r.back().pick = set;
         r.back().clickBack = [stepBy]() { stepBy(-1); };
+        // (a pack's own words; bossopt: a choice's label goes through the language files like its options' names do)
+        r.back().raw = mod.type == "pack" && st.key.rfind("choice.", 0) != 0;
     }
-    r.push_back({"Defaults", []() { return std::string("Reset"); },
-                 [&c, id, changed]() {
-                     for (auto it = c.modSettings.begin(); it != c.modSettings.end();)
-                         it = it->first.rfind(id + ".", 0) == 0 ? c.modSettings.erase(it) : std::next(it);
-                     if (changed) changed();
-                 },
-                 "This mod's settings back to the mod's own defaults"});
+    if (mod.type == "pack" && all) {   // the pack's parts: its members (not a choice's options) and the game's own mods it uses
+        struct Part { std::string id, name, help; bool uses; };
+        std::vector<Part> parts;
+        for (const std::string& mid : mod.members) {
+            const ModPack* m = modById(*all, mid);
+            if (!m) continue;
+            bool inChoice = false;   // (a member of a choice group is switched by its group, above)
+            for (const ModPack::Choice& ch : mod.choices) inChoice |= std::find(ch.optionIds.begin(), ch.optionIds.end(), mid) != ch.optionIds.end();
+            if (!inChoice) parts.push_back({mid, m->name.empty() ? mid : m->name, m->description.empty() ? m->name : m->description, false});
+        }
+        for (const std::string& uid : packUsesMods(mod, *all))
+            if (const ModPack* m = modById(*all, uid)) parts.push_back({uid, m->name, m->description.empty() ? m->name : m->description, true});
+        if (!parts.empty()) {
+            static std::set<std::string> shut;   // (the packs whose parts are folded: this run's)
+            const bool open = !shut.count(id);
+            const ModPack* pk = &mod;
+            auto memberOn = [&c, all](const std::string& mid) {
+                const ModPack* m = modById(*all, mid);
+                return inList(c.modsOn, mid) || (!inList(c.modsOff, mid) && m && m->defaultOn);
+            };
+            auto onCount = [&c, pk, parts, memberOn]() {
+                int n = 0;
+                for (const Part& p : parts) n += p.uses ? packUsePartOn(c, *pk, p.id) : memberOn(p.id);
+                return n;
+            };
+            r.push_back({"Parts", [onCount, n = parts.size()]() { return lang::fmt("{on} of {n} on", {{"on", std::to_string(onCount())}, {"n", std::to_string(n)}}); },
+                         [id]() { if (!shut.erase(id)) shut.insert(id); },
+                         "The pack's parts, each its own switch (click: show or fold the list)"});
+            if (open)
+                for (const Part& p : parts) {
+                    const std::string pid = p.id;
+                    const bool uses = p.uses;
+                    r.push_back({"  " + p.name, [&c, pk, pid, uses, memberOn]() { return onOff(uses ? packUsePartOn(c, *pk, pid) : memberOn(pid)); },
+                                 [&c, pk, pid, uses, memberOn, changed]() {
+                                     if (uses)
+                                         packUsePartToggle(c, *pk, pid);
+                                     else {
+                                         const bool on = memberOn(pid);
+                                         auto drop = [&](std::vector<std::string>& l) {
+                                             l.erase(std::remove_if(l.begin(), l.end(), [&](const std::string& s) { return sameId(s, pid); }), l.end());
+                                         };
+                                         drop(c.modsOn), drop(c.modsOff);
+                                         (on ? c.modsOff : c.modsOn).push_back(pid);
+                                     }
+                                     if (changed) changed();
+                                 },
+                                 p.help});
+                    r.back().raw = true;
+                }
+        }
+    }
+    if (all) {   // the asset conflicts: a quick move above / below the other mod (by the priority, below)
+        int moves = 0;
+        for (const TopOverlap& o : topOverlaps(c, *all)) {
+            if (moves >= 2) break;
+            const bool loser = sameId(o.loser, id);
+            if (!loser && !sameId(o.winner, id)) continue;
+            const std::string other = loser ? o.winner : o.loser, nm = modName(*all, other);
+            r.push_back({lang::fmt(loser ? "Move Above {mod}" : "Move Below {mod}", {{"mod", nm}}), []() { return std::string(); },
+                         [moveTo, id, other, loser]() { moveTo(id, other, loser); },
+                         lang::fmt(loser ? "Overridden by {mod} ({n} shared)" : "Overrides {mod} ({n} shared)", {{"mod", nm}, {"n", std::to_string(o.items)}})});
+            r.back().raw = true;
+            ++moves;
+        }
+    }
+    if (all && (mod.type == "textures" || mod.type == "pack")) {   // priority: the mods with files; the higher one wins what both change
+        auto place = [&c, all, id]() {
+            const auto l = modOrderTop(c, *all);
+            int k = -1, on = 0;
+            for (size_t i = 0; i < l.size(); ++i) {
+                on += l[i].second;
+                if (l[i].first->id == id) k = int(i);
+            }
+            return std::make_pair(k, on);
+        };
+        auto swapWith = [&c, all, id, changed](int dir) {
+            auto l = modOrderTop(c, *all);
+            int k = -1;
+            for (size_t i = 0; i < l.size(); ++i)
+                if (l[i].first->id == id) k = int(i);
+            const int to = k + dir;
+            if (k < 0 || to < 0 || to >= int(l.size()) || !l[size_t(k)].second || !l[size_t(to)].second) return;
+            std::swap(l[size_t(k)], l[size_t(to)]);
+            modStoreOrder(c, l);
+            if (changed) changed();
+        };
+        const auto [k, on] = place();
+        if (k >= 0 && k < on) {   // (an Off mod has no place among the On ones)
+            r.push_back({"Move Up", []() { return std::string(); }, [swapWith]() { swapWith(-1); }, "Priority"});
+            r.back().off = [place]() { const auto [k2, on2] = place(); return std::string(k2 > 0 && k2 < on2 ? "" : "Priority"); };
+            r.back().pair = 1;
+            r.push_back({"Move Down", []() { return std::string(); }, [swapWith]() { swapWith(1); }, "Priority"});
+            r.back().off = [place]() { const auto [k2, on2] = place(); return std::string(k2 >= 0 && k2 + 1 < on2 ? "" : "Priority"); };
+            r.back().pair = 2;
+            r.push_back({lang::fmt("Priority {k} of {n}: where two mods change the same thing, the higher one wins",
+                                   {{"k", std::to_string(k + 1)}, {"n", std::to_string(on)}}),
+                         nullptr, nullptr, "Priority"});
+            r.back().note = 1;
+            r.back().raw = true;
+        }
+    }
+    if (!mod.settings.empty() && mod.type != "pack")
+        r.push_back({"Defaults", []() { return std::string("Reset"); },
+                     [&c, id, changed]() {
+                         for (auto it = c.modSettings.begin(); it != c.modSettings.end();)
+                             it = it->first.rfind(id + ".", 0) == 0 ? c.modSettings.erase(it) : std::next(it);
+                         if (changed) changed();
+                     },
+                     "This mod's settings back to the mod's own defaults"});
+    for (X& x : r) x.col = 1;
     return r;
 }
 
@@ -1530,7 +2143,7 @@ std::vector<Frontend::Extra> menuRangeRows(LaunchConfig& c, const MenuHooks& h, 
     return r;
 }
 
-// menufb: the Language page: English and every data\lang\<code>.txt by its own name (in its own script), the one in
+// menufb: the Language page: English and every languages\<code>.txt by its own name (in its own script), the one in
 // use marked Current, a sample file marked Sample; the help line shows a line of each in it (Info::preview). A pick
 // changes the language at once (the page again in it)
 std::vector<Frontend::Extra> menuLanguageRows(LaunchConfig& c, const MenuHooks& h)
@@ -1736,7 +2349,7 @@ std::vector<Frontend::Extra> menuBindRows(int p, LaunchConfig& c, BindCapture& c
     const X status{"Status", [&cap]() {
                        std::string m = cap.message.empty() ? std::string("Click a row") : cap.message;
                        if (cap.active())
-                           m += " " + std::to_string(cap.secondsLeft(SDL_GetTicks())) + "s";
+                           m += " " + std::to_string(cap.secondsLeft(util::menuTicks())) + "s";
                        return m.size() > 22 ? util::utf8Head(m, 21) + "." : m;
                    }, nullptr,
                    "A key / button the row has is taken off, a new one added; ! = used twice"};
@@ -1753,7 +2366,7 @@ std::vector<Frontend::Extra> menuBindRows(int p, LaunchConfig& c, BindCapture& c
                              clash = clash || (k.k[a][s] && !keyClash(c.keys, p, a, k.k[a][s]).empty());
                          return (clash ? "! " : "") + keyList(k, a);
                      },
-                     [&cap, p, a]() { cap.start(p, a, false, SDL_GetTicks()); },
+                     [&cap, p, a]() { cap.start(p, a, false, util::menuTicks()); },
                      std::string("Player ") + std::to_string(p + 1) + "'s " + keyActionName(a) +
                          " keys (two at most): click, then press a key (Esc: cancel)" +
                          (a == kActPause ? "; Esc always pauses" : "")});
@@ -1791,7 +2404,7 @@ std::vector<Frontend::Extra> menuBindRows(int p, LaunchConfig& c, BindCapture& c
                              if (o != a) others |= b.mask[o];
                          return ((b.mask[a] & others) ? "! " : "") + padList(b.mask[a], padType(p));
                      },
-                     [&cap, p, a]() { cap.start(p, a, true, SDL_GetTicks()); },
+                     [&cap, p, a]() { cap.start(p, a, true, util::menuTicks()); },
                      std::string("The buttons that ") + kHelp[a] + ": click, then press one on the pad (Esc: cancel)"});
     }
     r.push_back({"Reset Pad", [&c, p]() { return std::string(c.padBinds[p].custom ? "Reset" : "Auto"); },
@@ -1802,6 +2415,11 @@ std::vector<Frontend::Extra> menuBindRows(int p, LaunchConfig& c, BindCapture& c
                      padsChanged();
                  },
                  "Auto: the buttons of the pad's control style (Controller page); click to undo every change"});
+    bool pad = false;   // (setsplit: the list's groups: the keyboard's rows, then the gamepad's from its Player row)
+    for (size_t i = 0; i < r.size(); ++i) {
+        pad = pad || (i > 0 && r[i].name == r[0].name);
+        r[i].section = pad ? "Gamepad" : "Keyboard";
+    }
     return r;
 }
 
@@ -1884,6 +2502,8 @@ std::string previewBaseFile(const std::string& dir, int models, int kind, int va
     const std::string mm = models == 1 ? "pc" : "arcade";
     if (kind == kPreviewMarks || kind == kPreviewTransp)
         return dir + (kind == kPreviewMarks ? "/marks_" : "/transp_") + mm + "_" + std::to_string(variant) + ".png";
+    if (kind == kPreviewSubs)
+        return dir + "/subs_arcade_" + std::to_string(variant) + ".png";
     return dir + (kind == kPreviewModels ? "/bridge_" : "/base_") + mm + ".png";
 }
 

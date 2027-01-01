@@ -32,6 +32,7 @@ struct Pattern {
 
 struct State {
     std::vector<std::string> dirs;
+    std::string userDir;   // modsfolder: the settings folder's languages folder
     std::string code = "en", file;
     bool active = false;
     uint64_t gen = 1;
@@ -180,11 +181,30 @@ std::string fill(const std::string& value, const Pattern& p, const std::vector<s
     return o;
 }
 
+// modsfolder (2026-12-19, docs/translating.md): the folders a language file is looked for in, the first one with a code wins:
+// <game folder>\languages\custom\ (the players' own copies and fixes: searched first, never shipped, never written by an update),
+// <game folder>\languages\ (the shipped files, and the ones players drop in or fix), the old <game folder>\data\lang\, and the
+// settings folder's languages folder
+std::vector<fs::path> langFolders()
+{
+    std::vector<fs::path> all;
+    for (const std::string& d : st().dirs) all.push_back(fs::path(d) / "languages" / "custom");   // (the players' own: first, never shipped, never written by an update)
+    for (const std::string& d : st().dirs) all.push_back(fs::path(d) / "languages");
+    for (const std::string& d : st().dirs) all.push_back(fs::path(d) / "data" / "lang");
+    if (!st().userDir.empty()) all.push_back(fs::path(st().userDir));
+    std::vector<fs::path> v;   // (the same folder reached twice, e.g. the package as the root and as the exe's parent: once)
+    for (const fs::path& p : all) {
+        std::error_code ec;
+        if (std::none_of(v.begin(), v.end(), [&](const fs::path& q) { return fs::equivalent(p, q, ec) && !ec; })) v.push_back(p);
+    }
+    return v;
+}
+
 std::string langFile(const std::string& code)
 {
-    for (const std::string& d : st().dirs) {
+    for (const fs::path& dir : langFolders()) {
         std::error_code ec;
-        const fs::path p = fs::path(d) / "data" / "lang" / (code + ".txt");
+        const fs::path p = dir / (code + ".txt");
         if (fs::exists(p, ec)) return p.string();
     }
     return {};
@@ -318,6 +338,12 @@ void setDataDirs(const std::vector<std::string>& dirs)
 
 const std::vector<std::string>& dataDirs() { return st().dirs; }
 
+void setUserDir(const std::string& dir)
+{
+    std::lock_guard<std::recursive_mutex> lk(mu());
+    st().userDir = dir;
+}
+
 // menufb: the line each language shows as its preview on the Language page
 static const char* const kPreviewKey = "Difficulty, lives, volumes and all settings";
 
@@ -326,13 +352,12 @@ std::vector<Info> available()
     std::lock_guard<std::recursive_mutex> lk(mu());
     std::vector<Info> out{{"en", "English", "", false, kPreviewKey}};
     std::set<std::string> seen{"en"};
-    for (const std::string& d : st().dirs) {
+    for (const fs::path& dir : langFolders()) {
         std::error_code ec;
-        const fs::path dir = fs::path(d) / "data" / "lang";
         if (!fs::is_directory(dir, ec)) continue;
         std::vector<fs::path> files;
         for (const auto& e : fs::directory_iterator(dir, ec))
-            if (e.path().extension() == ".txt") files.push_back(e.path());
+            if (e.path().extension() == ".txt" && e.path().stem() != "README") files.push_back(e.path());   // (README: no language)
         std::sort(files.begin(), files.end());
         for (const fs::path& p : files) {
             const std::string code = p.stem().string();
@@ -396,7 +421,7 @@ bool set(const std::string& codeIn, std::string* err)
     const std::string path = langFile(code);
     std::string e;
     if (path.empty()) {
-        if (err) *err = "no data/lang/" + code + ".txt";
+        if (err) *err = "no languages/" + code + ".txt";
         return false;
     }
     if (!parseFile(path, s, e)) {
@@ -436,12 +461,28 @@ bool reload(std::string* err)
     return set(c, err);
 }
 
+namespace {
+std::set<std::string>& kept()   // (mu() held)
+{
+    static std::set<std::string> k;
+    return k;
+}
+} // namespace
+
+void keep(const std::string& text)
+{
+    std::lock_guard<std::recursive_mutex> lk(mu());
+    kept().insert(text);
+}
+
 std::string tr(const std::string& english)
 {
     State& s = st();
     if (!s.active && !s.recording)
         return english;
     std::lock_guard<std::recursive_mutex> lk(mu());
+    if (kept().count(english))
+        return english;
     if (s.recording) {
         const std::string k = trim(english);
         if (!k.empty() && s.recordedSet.insert(k).second) s.recorded.push_back(k);
@@ -613,6 +654,23 @@ std::vector<std::string> wrapBy(const std::string& s, float maxW, const std::fun
     }
     if (!line.empty() || lines.empty()) lines.push_back(trimEnd(line));
     return lines;
+}
+
+std::vector<std::string> wrapBalanced(const std::string& s, float maxW, const std::function<float(const std::string&)>& width)
+{
+    // the same number of lines as wrapBy, the narrowest width that still gives it: even lines, no short last one
+    std::vector<std::string> best = wrapBy(s, maxW, width);
+    const size_t n = best.size();
+    if (n < 2)
+        return best;
+    float lo = maxW / float(n) * 0.5f, hi = maxW;
+    for (int i = 0; i < 12 && hi - lo > 1.0f; ++i) {
+        const float mid = (lo + hi) * 0.5f;
+        std::vector<std::string> t = wrapBy(s, mid, width);
+        if (t.size() == n) { best = std::move(t); hi = mid; }
+        else lo = mid;
+    }
+    return best;
 }
 
 bool plain(const std::string& s)
@@ -799,6 +857,94 @@ std::string autoPick()
         if (c.rfind("en", 0) == 0) return "";
     }
     return "";
+}
+
+} // namespace hotd::lang
+
+namespace hotd::lang {
+
+// modsfolder: the languages\ report for the mods log (assets/mod_log.h): one line per file, PROBLEM where something is wrong
+std::vector<std::string> report()
+{
+    std::lock_guard<std::recursive_mutex> lk(mu());
+    std::vector<std::string> out;
+    std::set<std::string> seen{"en"};
+    for (const fs::path& dir : langFolders()) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) continue;
+        std::vector<fs::path> files;
+        for (const auto& e : fs::directory_iterator(dir, ec))
+            if (e.is_regular_file(ec) && e.path().extension() == ".txt" && e.path().stem() != "README") files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        for (const fs::path& p : files) {
+            const std::string code = p.stem().string();
+            const std::string where = p.string();
+            if (code == "en" || code.find('.') != std::string::npos) {
+                out.push_back(where + (code == "en" ? ": English (built in: this file lists every text the game has)" : ": an export list, not a language (ignored)"));
+                continue;
+            }
+            if (!seen.insert(code).second) {
+                out.push_back(where + ": the code \"" + code + "\" is taken by a file in an earlier folder (languages\\custom first): not used");
+                continue;
+            }
+            State tmp;
+            std::string err;
+            if (!parseFile(where, tmp, err)) {
+                out.push_back(where + ": " + err + "   PROBLEM");
+                continue;
+            }
+            // lines that are neither a comment nor key = text
+            int bad = 0, firstBad = 0, n = 0;
+            {
+                std::ifstream f(where, std::ios::binary);
+                std::string line;
+                while (std::getline(f, line)) {
+                    ++n;
+                    const std::string t = trim(line);
+                    if (t.empty() || t[0] == '#' || (n == 1 && t.size() >= 3 && uint8_t(t[0]) == 0xEF)) continue;
+                    if (t.find('=') == std::string::npos || t[0] == '=') {
+                        if (!bad) firstBad = n;
+                        ++bad;
+                    }
+                }
+            }
+            const size_t keys = tmp.exact.size() + tmp.pats.size();
+            std::string s = where + ": language \"" + code + "\"" + (tmp.meta.count("lang.name") ? " (" + tmp.meta["lang.name"] + ")" : std::string()) +
+                            ", " + std::to_string(keys) + " texts";
+            if (bad) s += "; " + std::to_string(bad) + " line(s) are not key = text (first: line " + std::to_string(firstBad) + "): skipped   PROBLEM";
+            if (!tmp.meta.count("lang.name")) s += "; no lang.name line: the code is shown   (hint)";
+            if (keys == 0) s += "; no translations in it: English is shown   PROBLEM";
+            out.push_back(s);
+        }
+    }
+    return out;
+}
+
+} // namespace hotd::lang
+
+namespace hotd::lang {
+
+// modsfolder: languages\custom\ with its README.md, made when missing (the first game folder that has a languages\ folder); never shipped
+void ensureCustomFolder()
+{
+    std::lock_guard<std::recursive_mutex> lk(mu());
+    std::error_code ec;
+    for (const std::string& d : st().dirs) {
+        const fs::path langs = fs::path(d) / "languages";
+        if (!fs::is_directory(langs, ec)) continue;
+        const fs::path custom = langs / "custom";
+        fs::create_directories(custom, ec);
+        const fs::path readme = custom / "README.md";
+        if (!fs::exists(readme, ec)) {
+            std::ofstream f(readme, std::ios::binary);
+            f << "# languages\\custom\n\n"
+                 "Your own language files go here: **this folder is never replaced or deleted by an update of the game**, and it is looked\n"
+                 "at first. To fix a language that ships, copy its file from the folder above (for example `th.txt`) into this folder, fix it\n"
+                 "here, and press F5 in the menu: a `th.txt` in this folder is the Thai the game uses. A file with a new name adds a language.\n"
+                 "An update replaces the shipped files in `languages\\`, so edit copies here, not those.\n";
+        }
+        break;
+    }
 }
 
 } // namespace hotd::lang

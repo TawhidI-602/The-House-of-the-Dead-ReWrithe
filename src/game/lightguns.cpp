@@ -580,6 +580,13 @@ uint64_t LightGuns::deviceOf(int p) const
     return 0;
 }
 
+std::string LightGuns::deviceKeyOf(int p) const
+{
+    for (const Dev& d : devs_)
+        if (d.player == p) return d.key;
+    return {};
+}
+
 void LightGuns::startCalibration()
 {
     calPlayer_ = -1;

@@ -1,13 +1,37 @@
+#include "game/modchars.h"
+#include "game/packparts.h"
+#include "game/zombie_looks.h"
+#include "game/survival_looks.h"
+#include "game/gunflash.h"
 #include "game/view.h"
+
+#include "game/blood_entry.h"
+#include "game/blood_wounds.h"
+#include "game/cut_wounds.h"
+
+#include "assets/ground_patch.h"
+#include "assets/mod_log.h"
 #include "game/gallery.h"
 #include "game/player_colours.h"
+#include "util/env_once.h"   // (HOTD_ENV: the frame's developer switches read once)
 #include "game/cosmods.h"
+#include "render/afterimage.h"
+#include "game/hotd2fx.h"
+#include "game/hotd2splash.h"
+#include "game/held_weapon.h"
+#include "game/hotd2nameentry.h"
+#include "game/hotd2magician.h"
+#include "game/blood_marks.h"
+#include "game/body_blood.h"
+#include "game/pack_blood.h"
+#include "game/typewriter.h"
 #include "assets/creature_pose.h"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +42,9 @@
 namespace hotd::game {
 
 namespace {
+const bool bellyGap = std::getenv("HOTD_BELLY_SHADOW_OFF") != nullptr;   // (testing: the cut creatures' shadows with gaps, as before)
 constexpr float kFocal = 496.0f, kHalfW = 248.0f, kHalfH = 192.0f;
+constexpr int kSurvivalXlat = 128;   // the colour tables (Renderer::setAltXlat) of Survival's walker looks: this + the slot
 
 // the coprocessor's matrix (images of the x, y, z axes, then the translation) as a 3x4 [R | t] (row-major R)
 struct M34 {
@@ -145,8 +171,18 @@ constexpr float kItemJumpMove = 40.0f, kItemJumpCos = 0.5f;  // 60 degrees
 // the game's draw fade (t1: DrawModel::fade, draw_fade_begin's level 0..0xFF, 0xFF opaque) when the runtime has it
 template <class T> auto drawFade(const T& d, int) -> decltype(float(d.fade)) { return float(d.fade) / 255.0f; }
 template <class T> float drawFade(const T&, long) { return 1.0f; }
+// #103: a PC model's fade: ReWrithe's own only (DrawModel::ownFade), THOTD.EXE ignores the game's level
+template <class T> auto drawOwnFade(const T& d, int) -> decltype(float(d.ownFade)) { return float(d.ownFade) / 255.0f; }
+template <class T> float drawOwnFade(const T&, long) { return 1.0f; }
 template <class T> auto drawFlat(const T& d, int) -> decltype(uint16_t(d.flat)) { return d.flat; }   // flash
 template <class T> uint16_t drawFlat(const T&, long) { return 0xFFFF; }
+// blood marks (game/blood_marks.h): the item drawn for this creature takes its mark's color (Rainbow Blood)
+void setBloodMark(const Runtime& rt, DrawItem& item, const DrawModel& dm)
+{
+    if (dm.shadow || dm.body == 0 || !rt.mem.mapped(dm.body) || !rt.mem.mapped(dm.body + 0xCC)) return;
+    item.markHue = bloodMarkHue(rt.mem.at<int16_t>(dm.body + 0xCC), dm.body);
+    if (item.markHue >= 0.0f) item.markEntry = int16_t(bloodMarkEntry(dm.model));
+}
 
 // perf: a stage's CPU copies after its upload (the vertices; Mesh::vertexCount still answers; the texture pages), freed
 // on a worker thread (freeing a few hundred MB took ~15 ms of the frame). Keys from keepFrom stay (the generated skins,
@@ -210,12 +246,127 @@ bool GameView::cameraCut(const float* a, const float* b)
     return jumped(invRigid(fromCopro(a)), invRigid(fromCopro(b)), kCamCutMove, kCamCutCos);
 }
 
+// #103 (3): Video > PC Renderer: Direct3D (set by the game's settings; read by prepare, which may run on a worker)
+// P41: a model's triangles (9 floats each) placed in the world: the lying ones to o.floors, the others to o.tris (RagdollWalls::Obj)
+static bool placedTriangles(const std::vector<float>& src, const float r[9], const float t[3], RagdollWalls::Obj& o)
+{
+    for (int i = 0; i < 3; ++i) o.lo[i] = 1e30f, o.hi[i] = -1e30f;
+    for (size_t v = 0; v + 8 < src.size(); v += 9) {
+        float p[9];
+        for (size_t k = 0; k < 3; ++k)
+            for (size_t i = 0; i < 3; ++i) p[k * 3 + i] = r[i * 3] * src[v + k * 3] + r[i * 3 + 1] * src[v + k * 3 + 1] + r[i * 3 + 2] * src[v + k * 3 + 2] + t[i];
+        const float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]}, e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
+        const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(l >= 1e-4f)) continue;
+        std::vector<float>& to = std::fabs(n[1]) / l >= 0.6f ? o.floors : o.tris;
+        to.insert(to.end(), p, p + 9);
+        for (int i = 0; i < 3; ++i) to.push_back(n[i] / l);
+        for (int k = 0; k < 3; ++k)
+            for (int i = 0; i < 3; ++i) o.lo[i] = std::min(o.lo[i], p[k * 3 + i]), o.hi[i] = std::max(o.hi[i], p[k * 3 + i]);
+    }
+    return !o.floors.empty();
+}
+
+static std::atomic<bool> gPcDirectTextures{false};
+void GameView::setPcDirectTextures(bool on) { gPcDirectTextures = on; }
+
 // perf (2026-10-21): the set-up in two parts: prepare (files, models, decal layers: no GL, any thread) and finish (the
 // GL part: shaders, upload). init does both at once; the game prepares the next chapter's view on a worker during the
 // chapter clear (main.cpp viewPrefetch) and finishes it at the change (was the whole load, 0.4-1.5 s, in one frame)
+namespace {
+
+// the engine's own models a stage gets before its upload: the HOTD2 effects' (drawn only with the mod or a pack's)
+void addEffectModels(StageData& sd)
+{
+    hotd2fxAddModels(sd);         // hotd2fx: the HOTD2 Effects mod's blood pool (game/hotd2fx.h; drawn only by hotd2fxFrame, with the mod on)
+    hotd2MagicianAddModels(sd);
+    hotd2splashAddModels(sd);     // around: the water splash frames under their own ids (game/hotd2splash.h; drawn only with a pack's)
+    heldWeaponAddModels(sd);      // the Burner's blowtorch without his fist (game/held_weapon.h; drawn only by a rig that keeps that part)
+    cutWoundsAddModels(sd);       // the cut creatures' wounds (game/cut_wounds.h)
+    if (sd.source == Source::Arcade) hotd2nameentryAddModels(sd);   // around: the name entry's page (game/hotd2nameentry.h)
+}
+
+// the same, taken out of the stage again: made on a worker (the cut creatures' wounds take 50 ms), put in by putEffects
+GameView::Prepared::Effects makeEffects(StageData& sd)
+{
+    GameView::Prepared::Effects e;
+    std::set<uint32_t> before;
+    for (const auto& [k, m] : sd.models) before.insert(k);
+    const std::set<uint32_t> ground = sd.groundModels;
+    addEffectModels(sd);
+    for (auto it = sd.models.begin(); it != sd.models.end();)
+        if (before.count(it->first)) ++it;
+        else e.models.insert(sd.models.extract(it++));
+    e.ground = std::exchange(sd.groundModels, ground);
+    return e;
+}
+
+void putEffects(StageData& sd, GameView::Prepared::Effects& e)
+{
+    sd.models.merge(e.models);
+    sd.groundModels = std::move(e.ground);
+}
+
+std::vector<uint32_t> modelKeys(const StageData& sd)
+{
+    std::vector<uint32_t> keys;
+    for (const auto& [k, m] : sd.models)
+        if (k != kTypewriterModel) keys.push_back(k);   // (added by finish alone; modsAhead: no mod replaces it)
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
+// the mods' build for a stage as finish will have it; the stage itself stays as loaded
+GameView::ModsMade makeMods(StageData& sd, const GameView::ModsAhead& mods)
+{
+    GameView::ModsMade out;
+    std::set<uint32_t> before;
+    for (const auto& [k, m] : sd.models) before.insert(k);
+    const std::set<uint32_t> ground = sd.groundModels;
+    addEffectModels(sd);
+    RigSwap::addSlots(sd, mods.slots);
+    zombielooks::addAliases(sd, mods.aliases);
+    TexturePacks own;
+    own.setActive(mods.on);
+    out.repl = own.build(sd);
+    out.keys = modelKeys(sd);
+    out.at = mods.at;
+    std::erase_if(sd.models, [&](const auto& kv) { return before.count(kv.first) == 0; });
+    sd.groundModels = ground;
+    return out;
+}
+
+}   // namespace
+
+std::shared_ptr<const GameView::ModsAhead> GameView::modsAhead() const
+{
+    const TexturePacks& tp = texturePacks();
+    if (tp.empty() || std::getenv("HOTD_NO_MODS") || std::getenv("HOTD_NO_MODS_AHEAD")) return nullptr;
+    for (const ModPack& p : tp.active())
+        for (const ModPack::ModelRepl& m : p.modelRepls)
+            if (m.id == kTypewriterModel) return nullptr;
+    auto a = std::make_shared<ModsAhead>();
+    a->on = tp.active(), a->at = tp.generation();
+    a->slots = rigs_.stageSlots();
+    a->aliases = zombielooks::config().models;
+    return a;
+}
+
+std::shared_ptr<const GameView::ModsAhead> GameView::modsAheadOfFirst()
+{
+    const std::shared_ptr<const ModsAhead> plain = GameView().modsAhead();
+    if (!plain) return nullptr;
+    auto a = std::make_shared<ModsAhead>(*plain);
+    a->slotsToMake = true;
+    for (size_t i = 0; i < modchars::list().size(); ++i)
+        if (modchars::picked(int(i))) a->picked.push_back({int(i), std::min(kRigSlots, 2 + packparts::uses(int(i)))});
+    return a;
+}
+
 std::unique_ptr<GameView::Prepared> GameView::prepare(const std::string& regions, const std::string& dumps,
                                                       const std::string& texsets, int chapter, const std::string& pcDir,
-                                                      int blood, bool background, ModelMix mix)
+                                                      int blood, bool background, ModelMix mix, std::shared_ptr<const ModsAhead> mods)
 {
     auto p = std::make_unique<Prepared>();
     const uint64_t tStart = SDL_GetTicks();   // perf: the parts of the set-up (the "view:" line)
@@ -233,12 +384,14 @@ std::unique_ptr<GameView::Prepared> GameView::prepare(const std::string& regions
     if (!pcDir.empty()) {
         // cosmods: Rainbow Blood on: the custom path in white, its blood texels marked for the renderer's colours
         // (PcConfig::kBloodRainbow); the player's own colour comes back at the next load with the mod off
-        const int pcBlood = rainbowBloodSettings().on ? (PcConfig::kBloodCustom | PcConfig::kBloodRainbow | 0xFFFFFF) : blood;
+        const int pcBlood = rainbowBloodSettings().blood() ? (PcConfig::kBloodCustom | PcConfig::kBloodRainbow | 0xFFFFFF) : blood;
         p->pcCfg = std::make_unique<PcConfig>(PcConfig{pcDir, pcBlood});
+        p->pcCfg->direct = gPcDirectTextures.load();
         p->pcSource = std::make_unique<PcSource>(*p->pcCfg);
     }
     std::string err;
     if (p->anim.load(regions, err)) {
+        charmaker::computeHeadFixes(p->anim);   // (makerpolish: a Character Maker head built turned in its node; once)
         std::vector<uint32_t> ids;
         for (int t = 0; t < p->anim.typeCount(); ++t)
             for (const SkeletonNode& n : p->anim.skeleton(t).nodes)
@@ -304,6 +457,25 @@ std::unique_ptr<GameView::Prepared> GameView::prepare(const std::string& regions
     // mixmodels: Models: Mixed draws from both stages (the arcade one for its rows and the PC gaps): both layered
     if (!p->pcStage || p->mix.on)
         layers(*p->stage);
+    // menulag (2026-12-22): the On mods' rig files read here (the worker), into the process's cache: the GL part's mods
+    // build (renderer upload) and the rigs then find them read (the HOTD2 pack: ~0.5-2 s of the menu's frames before)
+    const uint64_t w0 = SDL_GetTicksNS();
+    rig::warmRigFiles();
+    warmModelFiles();
+    warmRigTypes(p->anim);
+    p->warmNs = SDL_GetTicksNS() - w0;
+    if (p->pcStage) p->pcEffects = makeEffects(*p->pcStage);
+    p->effects = makeEffects(*p->stage);
+    ModsAhead first;
+    if (mods && mods->slotsToMake) {
+        first = *mods;
+        first.slots = RigSwap::slotsOfPacks(first.on, first.picked, p->anim);
+        mods = std::shared_ptr<const ModsAhead>(std::shared_ptr<void>(), &first);
+    }
+    if (mods) {   // (the stages finish uploads: with the HOTD2 pack 0.7-1.8 s of the chapter change's frame before)
+        if (p->pcStage) p->pcMods = makeMods(*p->pcStage, *mods);
+        if (!p->pcStage || p->mix.on) p->mods = makeMods(*p->stage, *mods);
+    }
     p->ok = true;
     return p;
 }
@@ -312,6 +484,72 @@ bool GameView::init(const std::string& regions, const std::string& dumps, const 
                     const std::string& pcDir, int blood, ModelMix mix)
 {
     return finish(prepare(regions, dumps, texsets, chapter, pcDir, blood, false, mix), err);
+}
+
+// creator2 (user 12-23): the wounds of the custom character in `seat`: his own Blood color, else the game's Blood Color / Rainbow Blood
+void GameView::charWounds(const Runtime& rt, DrawItem& d, int seat, uint32_t) const
+{
+    const charmaker::Preset* p = seat >= 4 ? nullptr : rt.mixSeat[seat] ? rt.mixSeat[seat] : rt.actorCustom[seat];
+    if (!p) return;
+    const double sec = double(rt.frameCount) / 60.0;
+    const RainbowBloodSettings& rb = rainbowBloodSettings();
+    const bool cycles = rb.blood() && rb.creature != 2;
+    const int option = arcadeDrawn_ ? int(rt.mem.at<uint8_t>(A::G::blood_color) & 3u) : pcCfg_ ? pcCfg_->blood : 0;
+    int game = cycles ? charmaker::bloodNow(charmaker::kBloodRainbow, sec) : rb.blood() ? -1 : bloodCustom_ >= 0 ? bloodCustom_ : charmaker::bloodPreset(option);
+    // a pack's body (its parts picked in the Creator): the pack's Creature Blood; a HOTD1 body: the frame's color
+    if (const packblood::Pick& pick = packblood::creature(); pick.on && p->packed())
+        game = packBloodNow(rt, pick.rainbow ? bodyblood::kRainbow : int(pick.rgb), uint32_t(seat) + 1);
+    d.charBlood = charmaker::woundColor(*p, game, cycles, sec);
+    if (d.charBlood < 0 && bloodCustom_ >= 0 && bodyblood::ofPreset(*p) == bodyblood::kPainted)
+        d.charBlood = bodyblood::kPaintedRed;   // (a pack's color is on the whole picture: his red said outright)
+    if (d.charBlood >= 0) d.charMode |= 32;
+}
+
+int GameView::packBloodNow(const Runtime& rt, int rgb, uint32_t creature) const
+{
+    if (rgb != bodyblood::kRainbow) return rgb;
+    float c[3] = {1, 0, 0};
+    rainbowColour(rt, float((creature * 2654435761u) >> 16 & 0xFFFF) / 65536.0f, c, false, true);
+    return int(c[0] * 255.0f + 0.5f) << 16 | int(c[1] * 255.0f + 0.5f) << 8 | int(c[2] * 255.0f + 0.5f);
+}
+
+// game/body_blood.h: a pack's creature, or a body with its own blood (mod.ini blood =): its painted wounds, its bursts,
+// drips and pool
+void GameView::bodyBlood(const Runtime& rt, DrawItem& d, const DrawModel& dm) const
+{
+    if (dm.shadow || dm.charSeat >= 0) return;
+    const bool effect = BloodOwners::effect(dm.model);
+    int rgb = -1;
+    bool ownBlood = false;
+    if (packblood::creature().on) {   // a pack's creature bleeds its Creature Blood, HOTD1's the frame's color
+        const BloodOwners::Owner o = bloodOwners_.of(rt, dm, anim_);
+        if (o.type >= 0)
+            rgb = bodyblood::drawn(o.type, !o.pack, anim_);
+        else if (o.pack)
+            rgb = bodyblood::ofPack(-1, anim_), ownBlood = true;
+        rgb = packBloodNow(rt, rgb, o.id);
+        if (rgb >= 0) d.markEntry = int16_t(bloodMarkEntry(dm.model)), d.markHue = -1.0f;
+    } else {
+        int type = dm.bloodType;
+        if (type < 0 && dm.body != 0 && rt.mem.mapped(dm.body + 0xCC)) type = rt.mem.at<int16_t>(dm.body + 0xCC);
+        if (type < 0 && effect && bodyblood::applies()) {   // a burst or a drip names no body: the one it is on (the nearest model)
+            float best = 30.0f * 30.0f;
+            for (const DrawModel& o : rt.drawList) {
+                if (o.body == 0 || o.shadow || !rt.mem.mapped(o.body + 0xCC)) continue;
+                float q = 0;
+                for (int k = 9; k < 12; ++k) q += (o.m[k] - dm.m[k]) * (o.m[k] - dm.m[k]);
+                if (q < best) best = q, type = rt.mem.at<int16_t>(o.body + 0xCC);
+            }
+        }
+        rgb = bodyblood::ofType(type, anim_);
+    }
+    if (rgb < 0) return;
+    d.charBlood = rgb, d.charRefBlood = 0.25f, d.bloodHue = -1.0f;
+    if (effect || ownBlood) {   // (ownBlood: a pack's creature with no body, its own model may hold blood shapes: the slug)
+        const uint16_t c = uint16_t((rgb >> 19 & 31) | (rgb >> 11 & 31) << 5 | (rgb >> 3 & 31) << 10);
+        d.bloodEntry = customBloodEntry(rgb);
+        if (effect && d.stage && d.stage->source == Source::PC) d.pcTint = c;
+    }
 }
 
 bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
@@ -361,6 +599,7 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
             for (int c = 0; c < 3; ++c)
                 renderer.rampStops[s][k][c] = float(kPlayerRamp[s][k][c]) / 255.0f;
     renderer.pcSortKeys = mix_.on;   // (mixmodels: the PC models' own sort keys, for the arcade world: draw)
+    if (extraAhead >= 0 && extraAhead != chapter_) prefetchExtra(extraAhead, nullptr);
     const uint64_t r0 = SDL_GetTicksNS();
     const bool rendererOk = renderer.init(err);
     const uint64_t rendererNs = SDL_GetTicksNS() - r0;
@@ -374,9 +613,16 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
         if (keepCpu) return;
         releaseStageCpu(sd, sd.source == Source::Arcade ? kSkinKey : ~0u);
     };
-    auto upload = [&](StageData& sd) {
+    const uint64_t rg0 = SDL_GetTicksNS();
+    rigs_.load(anim_);   // rigswap: the rig mods (their slots go into the stages below)
+    const uint64_t rigsNs = SDL_GetTicksNS() - rg0;
+    auto upload = [&](StageData& sd, const ModsMade& made) {
         const uint64_t u0 = SDL_GetTicksNS();
-        renderer.upload(sd);
+        rigs_.addSlots(sd);
+        zombielooks::addAliases(sd);
+        // (made ahead with these mods for these models; else here: a mod or a seat's character changed meanwhile)
+        if (made.at != 0 && made.at == texturePacks().generation() && made.keys == modelKeys(sd)) renderer.upload(sd, made.repl);
+        else renderer.upload(sd);
         uploadNs += SDL_GetTicksNS() - u0;
     };
     // leftovers: the Ragdoll mod's walls (game/ragdoll.h), from the drawn stage's world placements before their
@@ -387,6 +633,8 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
     walls_ = RagdollWalls{};
     wallOf_.clear();
     propWalls_.clear();
+    propGround_.clear();
+    propSeen_.clear();
     staticWalls_ = 0;
     {
         const uint64_t w0 = SDL_GetTicksNS();
@@ -416,6 +664,17 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
                         for (int i = 0; i < 3; ++i)
                             t.push_back(p[i]), lo[i] = std::min(lo[i], p[i]), hi[i] = std::max(hi[i], p[i]);
                 }
+            }
+            // P41: a floor to lie on: 8+ units both ways, much of it lying (water, a lift, a hanging platform; Chapter 3's lift plate stands askew in its box: 48 %)
+            if (!t.empty() && hi[0] - lo[0] >= 8.0f && hi[2] - lo[2] >= 8.0f && t.size() / 9 <= 3000) {
+                float lying = 0;
+                for (size_t q = 0; q + 8 < t.size(); q += 9) {
+                    const float* p = &t[q];
+                    const float n1 = std::fabs((p[5] - p[2]) * (p[6] - p[0]) - (p[3] - p[0]) * (p[8] - p[2])), n0 = (p[4] - p[1]) * (p[8] - p[2]) - (p[5] - p[2]) * (p[7] - p[1]),
+                                n2 = (p[3] - p[0]) * (p[7] - p[1]) - (p[4] - p[1]) * (p[6] - p[0]);
+                    if (n1 >= 0.6f * std::sqrt(n0 * n0 + n1 * n1 + n2 * n2)) lying += 0.5f * n1;
+                }
+                if (lying >= 0.35f * (hi[0] - lo[0]) * (hi[2] - lo[2])) propGround_[id] = t;
             }
             // door-sized: 10+ units high, 6+ wide, not too many triangles (a body part, a shot spark, a pickup: not)
             if (t.empty() || hi[1] - lo[1] < 10.0f || std::max(hi[0] - lo[0], hi[2] - lo[2]) < 6.0f || t.size() / 9 > 3000)
@@ -470,26 +729,31 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
         SDL_Log("view: the ragdolls' walls: %zu triangles, ground %zu, in %zu world objects (%.1f ms)", total, floors,
                 walls_.objs.size(), double(SDL_GetTicksNS() - w0) / 1e6);
     }
+    // typewriter: The Typing of the Dead 0's typewriter model in the drawn stages (drawn only by typewriterFrame)
+    if (pcStage_) typewriterAddModel(*pcStage_);
+    typewriterAddModel(*stage_);
+    if (pcStage_) putEffects(*pcStage_, p->pcEffects);
+    putEffects(*stage_, p->effects);
     if (pcStage_) {
         if (!pcStage_->textureSets.empty()) SDL_Log("PC textures: %s", pcStage_->textureSets[0].label.c_str());
-        upload(*pcStage_);
+        upload(*pcStage_, p->pcMods);
         releaseCpu(*pcStage_);
         if (mix_.on) {   // mixmodels: Models: Mixed draws the arcade rows (and the PC gaps) from the arcade stage
-            upload(*stage_);
+            upload(*stage_, p->mods);
             releaseCpu(*stage_);
         } else
             releaseStageCpu(*stage_, ~0u);   // the arcade geometry is not drawn
     } else {
         if (pcSource_)
             SDL_Log("PC models: %s (the arcade models are drawn)", pcSource_->available() ? p->pcErr.c_str() : pcSource_->status().c_str());
-        upload(*stage_);
+        upload(*stage_, p->mods);
         releaseCpu(*stage_);
     }
     SDL_Log("view: set-up %llu ms (sources, animations, skins), arcade stage loaded in %llu ms, the rest %llu ms (shaders "
-            "%.0f, PC stage %.0f, layers %.0f, upload %.0f; the GL part here %llu ms)", (unsigned long long)p->setupMs,
+            "%.0f, PC stage %.0f, layers %.0f, upload %.0f, rigs %.0f, rig files read ahead %.0f; the GL part here %llu ms)", (unsigned long long)p->setupMs,
             (unsigned long long)p->stageMs, (unsigned long long)(SDL_GetTicks() - t1 + (p->pcNs + p->layersNs) / 1000000),
             double(rendererNs) / 1e6, double(p->pcNs) / 1e6, double(p->layersNs) / 1e6, double(uploadNs) / 1e6,
-            (unsigned long long)(SDL_GetTicks() - t1));
+            double(rigsNs) / 1e6, double(p->warmNs) / 1e6, (unsigned long long)(SDL_GetTicks() - t1));
     const StageData* st[kSourceCount] = {pcStage_.get(), stage_.get()};
     SourceSelection sel;
     sel.setAll(pcWorld_ ? Source::PC : Source::Arcade);
@@ -533,10 +797,45 @@ bool GameView::finish(std::unique_ptr<Prepared> p, std::string& err)
         zoneIds_.push_back(std::move(ids));
     }
     cam.fovY = 2.0f * std::atan(kHalfH / kFocal);
+    modlog::flush();   // (menulag: the rigs' INFO lines into mods.log, once)
+    // a PC with little memory (up to 6 GB): the On mods' files as read are not kept for the next chapter, whose worker reads
+    // them again (the HOTD2 Add-on: ~0.4 GB; HOTD_LOW_MEMORY=1 / 0 for tests)
+    static const bool lowMemory = [] {
+        const char* e = std::getenv("HOTD_LOW_MEMORY");
+        return e ? *e == '1' : SDL_GetSystemRAM() <= 6144;
+    }();
+    if (lowMemory) {
+        rig::forgetRigFiles();
+        forgetModelFiles();
+        texturePacks().forgetPictures();
+    }
     return true;
 }
 
 // title-2: another stage's world for the attract (see view.h); false when it cannot be loaded (drawn without it)
+// creator: Chapter 4's stage (it has every texture area and part) and in it the set of the area roster type `type` is drawn in
+// (galleryLook), its colour rows sent as the item colour table type + 1 (Renderer::setAltXlat); null: not there
+StageData* GameView::charLookSet(int type, uint32_t model, const Runtime& rt, Renderer& renderer, int& set)
+{
+    // (type < 0: a Survival walker's look, its slot -1 - type: survival_looks.h; its colour table after the creator's)
+    const GalleryLook look = type < 0 ? survivalSlotLook(-1 - type) : galleryLook(type);
+    const int table = type < 0 ? kSurvivalXlat - 1 - type : type + 1;
+    if (look.area <= 0) return nullptr;
+    StageData* sd = chapter_ == 3 ? stage_.get() : ensureExtra(3, rt) ? extra_.get() : nullptr;
+    if (!sd || !sd->models.count(model)) return nullptr;
+    for (size_t i = 0; i < sd->textureSets.size(); ++i)
+        if (sd->textureSets[i].romArea == look.area) {
+            if (!renderer.hasAltXlat(table)) {
+                std::vector<uint8_t> xlat;
+                source_->colorXlat(look.area, parseColorRows(look.rows), xlat);
+                renderer.setAltXlat(table, xlat);
+            }
+            set = int(i);
+            return sd;
+        }
+    return nullptr;
+}
+
 bool GameView::ensureExtra(int stage, const Runtime& rt)
 {
     if (extraStage_ == stage)
@@ -561,7 +860,7 @@ bool GameView::ensureExtra(int stage, const Runtime& rt)
         SDL_Log("view: chapter %d's %sworld for the attract: %s (drawn without it)", stage + 1, r.a ? "PC " : "", r.err.c_str());
         return false;
     }
-    return finishExtra(stage, std::move(r.a), std::move(r.p), rt, t0);
+    return finishExtra(stage, std::move(r), rt, t0);
 }
 
 // the slow part of the extra stage, no GL: model source PC its PC stage, else the arcade models' decal layers (as the
@@ -583,7 +882,7 @@ GameView::ExtraLoad GameView::extraWork(int stage, std::unique_ptr<StageData> a)
 // perf (2026-10-21): all of it on a worker thread (was: the arcade stage here, ~80 ms), with the worker's own arcade /
 // PC sources (the same files and settings: the same stage; nothing is shared with the drawing, which goes on using
 // source_ / pcSource_); the ending's staff roll uses it too (GameView::draw, finishExtra)
-void GameView::prefetchExtra(int stage, const Runtime& rt)
+void GameView::prefetchExtra(int stage, const Runtime* rt)
 {
     if (stage == extraStage_ || stage == prefetchStage_ || extraTried_.count(stage) || !source_ || std::getenv("HOTD_NO_EXTRA_STAGE"))
         return;
@@ -592,8 +891,12 @@ void GameView::prefetchExtra(int stage, const Runtime& rt)
     prefetchStage_ = stage;
     const bool pc = pcWorld_ && pcSource_ && pcCfg_;
     const bool full = !pc || mix_.on;   // (mixmodels: Mixed draws the arcade stage's models too)
+    // (the mods as they are now, a copy: the worker shares nothing with the drawing)
+    const bool mods = !texturePacks().empty() && !std::getenv("HOTD_NO_MODS");
     prefetch_ = std::async(std::launch::async, [stage, pc, full, ids = extraIds(rt), skins = extraSkins(), acfg = arcadeCfg_,
-                                                pcfg = pc ? *pcCfg_ : PcConfig{}]() {
+                                                pcfg = pc ? *pcCfg_ : PcConfig{}, mix = mix_.on,
+                                                on = mods ? texturePacks().active() : std::vector<ModPack>{},
+                                                modsAt = mods ? texturePacks().generation() : 0, own1 = zombielooks::config().models]() {
         const uint64_t t0 = SDL_GetTicks();
         ExtraLoad r;
         ArcadeSource src(acfg);
@@ -604,10 +907,20 @@ void GameView::prefetchExtra(int stage, const Runtime& rt)
         r.a = src.loadStage(stage, r.err);
         if (!r.a)
             return r;
+        zombielooks::addAliases(*r.a, own1);   // (as loadExtraArcade)
+        heldWeaponAddModels(*r.a);
+        cutWoundsAddModels(*r.a);
         if (pc)
             r.p = PcSource(pcfg).loadStage(stage, r.err);
         if (full)
             markCoplanarLayersAll(r.a->models, true);
+        if (modsAt) {   // (as finishExtra uploads them)
+            TexturePacks own;
+            own.setActive(on);
+            if (r.p) r.replP = own.build(*r.p);
+            if (!r.p || mix) r.replA = own.build(*r.a);
+            r.modsAt = modsAt;
+        }
         SDL_Log("view: chapter %d's world loaded ahead on a worker in %llu ms", stage + 1, (unsigned long long)(SDL_GetTicks() - t0));
         return r;
     });
@@ -616,11 +929,12 @@ void GameView::prefetchExtra(int stage, const Runtime& rt)
 
 // the people the scene draws (every creature part model, as init requests them, and what the game draws now):
 // arcade models in the stage's texture sets
-std::vector<uint32_t> GameView::extraIds(const Runtime& rt) const
+std::vector<uint32_t> GameView::extraIds(const Runtime* rt) const
 {
     std::vector<uint32_t> ids;
-    for (const DrawModel& dm : rt.drawList)
-        ids.push_back(dm.model);
+    if (rt)
+        for (const DrawModel& dm : rt->drawList)
+            ids.push_back(dm.model);
     for (int t = 0; t < anim_.typeCount(); ++t)
         for (const SkeletonNode& n : anim_.skeleton(t).nodes)
             if (n.model)
@@ -663,19 +977,25 @@ std::unique_ptr<StageData> GameView::loadExtraArcade(int stage, const Runtime& r
         source_->requestModels(stage, ids);
         source_->requestSkins(stage, extraSkins());
     }
-    return source_->loadStage(stage, err);
+    std::unique_ptr<StageData> sd = source_->loadStage(stage, err);
+    if (sd) zombielooks::addAliases(*sd);   // (a HOTD1 character's parts stay HOTD1's here too: the Magician's are this stage's)
+    if (sd) heldWeaponAddModels(*sd);
+    if (sd) cutWoundsAddModels(*sd);
+    return sd;
 }
 
-bool GameView::finishExtra(int stage, std::unique_ptr<StageData> a, std::unique_ptr<StageData> p, const Runtime& rt, uint64_t t0)
+bool GameView::finishExtra(int stage, ExtraLoad r, const Runtime& rt, uint64_t t0)
 {
     if (extra_) renderer.release(*extra_);
     if (pcExtra_) renderer.release(*pcExtra_);
-    extra_ = std::move(a);
-    pcExtra_ = std::move(p);
+    extra_ = std::move(r.a);
+    pcExtra_ = std::move(r.p);
     extraStage_ = stage;
-    renderer.upload(pcExtra_ ? *pcExtra_ : *extra_);   // (the arcade models' decal layers: extraWork)
+    const bool made = r.modsAt != 0 && r.modsAt == texturePacks().generation();   // (the mods changed since: made again here)
+    auto upload = [&](const StageData& sd, const StageReplacements& repl) { made ? renderer.upload(sd, repl) : renderer.upload(sd); };
+    upload(pcExtra_ ? *pcExtra_ : *extra_, pcExtra_ ? r.replP : r.replA);   // (the arcade models' decal layers: extraWork)
     if (pcExtra_ && mix_.on)   // (mixmodels: Mixed draws the arcade rows from it too)
-        renderer.upload(*extra_);
+        upload(*extra_, r.replA);
     const StageData* st[kSourceCount] = {pcExtra_.get(), extra_.get()};
     SourceSelection sel;
     sel.setAll(pcExtra_ ? Source::PC : Source::Arcade);
@@ -703,7 +1023,7 @@ bool GameView::finishExtra(int stage, std::unique_ptr<StageData> a, std::unique_
             if (sd) releaseStageCpu(*sd, ~0u);
     // perf: the ending's staff roll (chapter byte 6) shows Chapters 3, 2 and 1's worlds in turn: the next one loads ahead
     if (rt.mem.at<int8_t>(A::G::chapter) == 6 && stage > 0)
-        prefetchExtra(stage - 1, rt);
+        prefetchExtra(stage - 1, &rt);
     return true;
 }
 
@@ -898,13 +1218,13 @@ void FrameSnapshot::take(const Runtime& rt)
 
 void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapshot* prev, float alpha)
 {
-    if (std::getenv("HOTD_CLEAR_KEY"))   // debugging (endfloor): magenta where nothing is drawn (coverage scans)
+    if (HOTD_ENV("HOTD_CLEAR_KEY"))   // debugging (endfloor): magenta where nothing is drawn (coverage scans)
         opt.clear[0] = 1.0f, opt.clear[1] = 0.0f, opt.clear[2] = 1.0f;
     updateCamera(rt);
     // rate: render interpolation between the previous frame (prev) and the newest one, by alpha
     alpha = std::clamp(alpha, 0.0f, 1.0f);
     interpStats = {};
-    const bool interp = prev && prev->valid && prev->frame + 1 == rt.frameCount && alpha < 1.0f && !std::getenv("HOTD_NO_INTERP");
+    const bool interp = prev && prev->valid && prev->frame + 1 == rt.frameCount && alpha < 1.0f && !HOTD_ENV("HOTD_NO_INTERP");
     const M34 camCur = invRigid(fromCopro(rt.camera));
     const M34 camPrev = interp ? invRigid(fromCopro(prev->camera)) : camCur;
     bool camCut = false;
@@ -913,7 +1233,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         camCut = jumped(camPrev, camCur, kCamCutMove, kCamCutCos);
         interpStats.cut = camCut;
         static uint64_t cutLogged = ~0ull;   // debugging (HOTD_INTERP_LIST): the camera cuts seen
-        if (camCut && cutLogged != rt.frameCount && std::getenv("HOTD_INTERP_LIST")) {
+        if (camCut && cutLogged != rt.frameCount && HOTD_ENV("HOTD_INTERP_LIST")) {
             cutLogged = rt.frameCount;
             SDL_Log("interp: frame %llu camera cut: %.1f %.1f %.1f -> %.1f %.1f %.1f", (unsigned long long)rt.frameCount,
                     camPrev.t[0], camPrev.t[1], camPrev.t[2], camCur.t[0], camCur.t[1], camCur.t[2]);
@@ -932,17 +1252,24 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     const bool blendItems = interp && !camCut;   // across a cut the whole picture is the newest frame's
     // attract2: the prologue (mode 9) ends in Chapter 4's world (kind108_zone_set slot 3): loaded ahead
     if (rt.mem.at<int16_t>(A::G::game_mode) == 9 && chapter_ != 3 && rt.mem.at<int8_t>(A::G::chapter) == 5)
-        prefetchExtra(3, rt);
+        prefetchExtra(3, &rt);
     // perf: the ending (chapter byte 6, Chapter 4's view): its staff roll's first other world, Chapter 3's, loads ahead
     // (finishExtra then starts the next); was a 1.3 s frame each with the arcade models (release hunt: "1.9 s frame")
     if (rt.mem.at<int8_t>(A::G::chapter) == 6 && chapter_ == 3 && extraStage_ < 0 && prefetchStage_ < 0)
-        prefetchExtra(2, rt);
+        prefetchExtra(2, &rt);
     // Survival Mode's cut creatures (Runtime::actorAreaLook): their texture areas from Chapter 4's stage, loaded ahead (the
     // first one seen was a 0.6 s frame)
-    if (!rt.actorAreaLook.empty() && chapter_ != 3 && extraStage_ < 0 && prefetchStage_ < 0)
-        prefetchExtra(3, rt);
+    // (the roof arena too, whose view is Chapter 4's own: the areas not in play now come from the extra copy: it was a 0.9 s
+    // frame in the fight; the story's Chapter 4 as before)
+    if ((!rt.actorAreaLook.empty() || !rt.survivalTypeLook.empty()) && (chapter_ != 3 || rt.survival.active()) && extraStage_ < 0) {
+        if (prefetchStage_ < 0) prefetchExtra(3, &rt);
+        // sent to the graphics card as soon as it is there: during the round's banner, not when the first such creature
+        // comes (a 70-180 ms frame in the middle of the fight)
+        else if (prefetchStage_ == 3 && prefetch_.valid() && prefetch_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            ensureExtra(3, rt);
+    }
     float focal = blendItems ? prev->focal + (rt.focal - prev->focal) * alpha : rt.focal;
-    if (static const char* fs = std::getenv("HOTD_FOCAL_SCALE"); fs && *fs)   // debugging: zoom the view out / in
+    if (static const char* fs = HOTD_ENV("HOTD_FOCAL_SCALE"); fs && *fs)   // debugging: zoom the view out / in
         focal *= float(std::atof(fs));
     cam.fovY = 2.0f * std::atan(kHalfH / focal);   // the camera's zoom (camera_path_eval)
     // bugs1 (#35, the hit screen shake): hit_screen_shake 0x6350 leaves the view offset in 0x51F610 (x) / 0x51F614 (y),
@@ -951,7 +1278,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // x << 16; the Model 2's y runs down), so the whole 3D picture jumps, the 2D layers stay. It was worked out but never
     // drawn. The PC (0x436EFC) moves its D3D viewport's centre by half that on both axes; our logic is the arcade's.
     // The picture only (the aim stays where it was, as the arcade's gun reads the screen). HOTD_NO_SHAKE=1: off
-    static const bool noShake = std::getenv("HOTD_NO_SHAKE") != nullptr;
+    static const bool noShake = HOTD_ENV("HOTD_NO_SHAKE") != nullptr;
     const int32_t shakeX = noShake ? 0 : int32_t(rt.mem.u32(0x51F610)), shakeY = noShake ? 0 : int32_t(rt.mem.u32(0x51F614));
     int32_t centreX = std::clamp(shakeX, -96, 96);
     // bugs1 (#34): the ending's 3D window (game_ending 0x352A0 / sky_task_ending 0x34150): its centre x is the middle
@@ -968,13 +1295,13 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // the world task (0x4B300) draws only the current draw zone's placements (BGTB; zone 0 = none). Without this every
     // alternate state (the mansion entrance 0x9E3 / 0x9E4 / 0x9E5, ...) and the pieces of other areas were drawn at once:
     // z-fighting copies and models floating in front of the mansion. The PC world is culled by the same IDs.
-    const int zone = std::getenv("HOTD_NO_ZONES") ? -1 : rt.mem.at<uint8_t>(A::G::draw_zone);   // testing: all
+    const int zone = HOTD_ENV("HOTD_NO_ZONES") ? -1 : rt.mem.at<uint8_t>(A::G::draw_zone);   // testing: all
     std::vector<DrawItem> items;
     items.reserve(world_.size());
     worldSubs_.clear();
     worldSubs_.reserve(world_.size() + 8);   // (+ the canal's extra water layers below)
     if (!pcWorld_) {   // glitch: uv_scroll_model 0x1E290's scrolling water (the canal layers 0x915-0x91C), v + frame % 1024 / 8
-        const float f = float(rt.mem.u32(A::G::frame_counter) % 1024u) / 8.0f;
+        const float f = holdWaterScroll >= 0.0f ? holdWaterScroll : float(rt.mem.u32(A::G::frame_counter) % 1024u) / 8.0f;
         std::map<uint32_t, std::array<float, 2>> scroll;
         for (uint32_t id = 0x915; id <= 0x91C; ++id) scroll[id] = {0.0f, f};
         renderer.setUVScroll(std::move(scroll));
@@ -985,7 +1312,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // texture set's captured light for every zone (the Chariot room's walls came out dark). UNVERIFIED (teaser)
     float worldLight[3] = {0, 0, 0};
     bool haveWorldLight = false;
-    if (plTable != 0 && !std::getenv("HOTD_SET_LIGHT")) {
+    if (plTable != 0 && !HOTD_ENV("HOTD_SET_LIGHT")) {
         const M34 invc = invRigid(fromCopro(rt.camera));
         const float l[3] = {rt.mem.f32(0x5430C0), rt.mem.f32(0x5430C4), rt.mem.f32(0x5430C8)};
         const float len = std::sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
@@ -1016,7 +1343,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // Drawn whole, WORLD6's scenes stood around the ending's closing room (zone 0: nothing) and hid it
     std::set<uint32_t> altZoneIds;
     const uint32_t zoneLists = rt.mem.u32(0x5430B0);
-    const bool altByTable = pcAlt && plTable != 0 && zoneLists != 0 && zone >= 0 && !std::getenv("HOTD_PC_ALT_ALL");
+    const bool altByTable = pcAlt && plTable != 0 && zoneLists != 0 && zone >= 0 && !HOTD_ENV("HOTD_PC_ALT_ALL");
     if (altByTable)
         for (uint32_t k = 0; k < 0x32; ++k) {
             const uint8_t i = rt.mem.at<uint8_t>(zoneLists + uint32_t(zone) * 0x32 + k);
@@ -1024,17 +1351,19 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 break;
             altZoneIds.insert(rt.mem.u32(plTable + uint32_t(i) * 0x18));
         }
+    walls_.props.clear();   // (P41)
+    walls_.overFloor = !pcWorld_;
     walls_.active.clear();   // (leftovers: the ragdolls' walls: the objects drawn this frame; none in the PC's later worlds)
     // endfloor (widescreen, arcade models): a draw zone's list holds what its 4:3 views show, so pieces only the wider
     // view reaches were left out: holes at the picture's sides (Chapter 1's hall walls, ...). The placements of the
     // neighbouring zones (zone +-kWideZoneReach) that the side strips can see are drawn there too, in the strips only
     // (DrawItem::sideOnly: the 4:3 picture stays as it was), none at a placement position the zone already draws (the
     // alternate states: the mansion entrance 0x9E3 / 0x9E4 / 0x9E5, ...). Draw-only. HOTD_WIDE_ZONES=0: off
-    static const int wideReach = std::getenv("HOTD_WIDE_ZONES") ? std::atoi(std::getenv("HOTD_WIDE_ZONES")) : 1;
+    static const int wideReach = HOTD_ENV("HOTD_WIDE_ZONES") ? std::atoi(HOTD_ENV("HOTD_WIDE_ZONES")) : 1;
     // vr3 (vrAround, view.h): the eyes look every way: the neighbouring zones' pieces wholly outside the game camera's
     // 4:3 view (beside, behind) are added too, as DrawItem::around (eyes only, depth-tested with the zone), also with
     // PC models (the PC world's pieces by their IDs in the neighbouring zones' lists). Reach: HOTD_VR_ZONES (default 2)
-    static const int aroundReach = std::getenv("HOTD_VR_ZONES") ? std::atoi(std::getenv("HOTD_VR_ZONES")) : 2;
+    static const int aroundReach = HOTD_ENV("HOTD_VR_ZONES") ? std::atoi(HOTD_ENV("HOTD_VR_ZONES")) : 2;
     const bool vrWide = vrAround && !pcAlt && !useMemZone && aroundReach > 0 && zone >= 0 && zone < int(zoneIndices_.size());
     const bool wideExtra = vrWide || (!pcWorld_ && !pcAlt && !useMemZone && wideReach > 0 && zone >= 0 && zone < int(zoneIndices_.size()) &&
                                         float(width) * 3.0f > float(height) * 4.0f + 1.0f);
@@ -1069,8 +1398,8 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // vr3: a piece of any other zone far away (its nearest point past HOTD_VR_FAR units, default 400: 40 m) too: the
     // landmarks (Chapter 1's mansion seen back from the bridge); never one near you (a zone's alternate dressing of the
     // room you stand in). And one piece per place among the added ones (zones repeat pieces)
-    static const bool vrSideOld = std::getenv("HOTD_VR_SIDE_OLD") != nullptr;   // (vr141: comparisons: the vr3 rule)
-    static const float aroundFar = std::getenv("HOTD_VR_FAR") ? float(std::atof(std::getenv("HOTD_VR_FAR"))) : 400.0f;
+    static const bool vrSideOld = HOTD_ENV("HOTD_VR_SIDE_OLD") != nullptr;   // (vr141: comparisons: the vr3 rule)
+    static const float aroundFar = HOTD_ENV("HOTD_VR_FAR") ? float(std::atof(HOTD_ENV("HOTD_VR_FAR"))) : 400.0f;
     std::vector<Place> aroundPlaced;
     auto samePlace = [](const Place& q, const Place& p) {
         return std::abs(q[0] - p[0]) < 0.5f && std::abs(q[1] - p[1]) < 0.5f && std::abs(q[2] - p[2]) < 0.5f;
@@ -1165,7 +1494,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             if (const uint32_t list = rt.mem.u32(pl + 0x14)) {
                 const uint32_t k = rt.mem.u32(0x5430D0 + uint32_t(ri) * 4);
                 const uint32_t id = rt.mem.u32(list + (k > 0 ? k - 1 : 0) * 4);
-                if (const char* la = std::getenv("HOTD_LIST_DRAWN_AT"); la && std::strtoull(la, nullptr, 10) == rt.frameCount)
+                if (const char* la = HOTD_ENV("HOTD_LIST_DRAWN_AT"); la && std::strtoull(la, nullptr, 10) == rt.frameCount)
                     SDL_Log("drawn: placement %d (%#x) model list %#x position %u -> %#x", ri, it.placement->id, list, k, id);
                 if (id != 0xFFFFFFFFu && id != it.placement->id) {
                     auto m = it.stage->models.find(id);
@@ -1181,7 +1510,8 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                     d.variant = m->second.preferredVariant;
                 }
             }
-            if (rt.mem.at<int16_t>(pl + 0x10) != 0xFF)
+            // (#103: THOTD.EXE's world task 0x491C48 draws its placements with no fade: the arcade's only)
+            if (rt.mem.at<int16_t>(pl + 0x10) != 0xFF && it.stage->source != Source::PC)
                 d.fade = std::clamp(float(rt.mem.u32(0x543210 + uint32_t(ri) * 4)) / 255.0f, 0.0f, 1.0f);
         }
         items.push_back(d);
@@ -1190,7 +1520,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // through uv_scroll_model 0x1E290: v scrolled frame_counter % 1024 eighths of a texel). Not drawn, the canal lost
         // its bright checker layer over the dark water (MAME snaps 0059-0060). Arcade models only
         if (chapter_ == 0 && it.stage == stage_.get() && it.stage->source == Source::Arcade && ri >= 0x1C && ri <= 0x1E &&
-            !std::getenv("HOTD_NO_CANAL_LAYERS")) {
+            !HOTD_ENV("HOTD_NO_CANAL_LAYERS")) {
             for (uint32_t extra : {0x916u + uint32_t(ri - 0x1C), 0x91Au + uint32_t(ri - 0x1C)}) {
                 auto m = it.stage->models.find(extra);
                 if (m == it.stage->models.end() || m->second.triangleCount() == 0) continue;
@@ -1220,11 +1550,22 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // title-2: that stage's world, loaded on first use (ensureExtra), its draw zone's placements, the texture set of
     // the area the scripts loaded (kind107: area 12) UNVERIFIED (teaser)
     // the custom Blood Color's blood rows (tintBloodRows): a changed colour rebuilds the translations below
-    const int xlatBlood = !rainbowBloodSettings().on && arcadeDrawn_ ? bloodCustom_ : -1;
+    const int xlatBlood = !rainbowBloodSettings().blood() && arcadeDrawn_ ? bloodCustom_ : -1;
     if (xlatBlood != xlatBlood_) {
         xlatBlood_ = xlatBlood;
         colorRowsSerial_ = rt.colorRowsSerial - 1;
         extraRowsSerial_ = ~0u;
+    }
+    if (packblood::creature().on) bloodOwners_.frame(rt, anim_);
+    // testing: HOTD_BLOOD_TABLE=1: once, what each creature type is drawn with (-1: the frame's color), its own look and HOTD1's
+    if (static bool said = false; !said && HOTD_ENV("HOTD_BLOOD_TABLE") != nullptr) {
+        said = true;
+        std::printf("blood table: pack %d frame %d\n", int(packblood::creature().on), bloodCustom_);
+        for (int t = 0; t < anim_.typeCount(); ++t)
+            for (int look = 0; look < 2; ++look) {
+                const int rgb = packblood::creature().on ? bodyblood::drawn(t, look != 0, anim_) : bodyblood::ofType(t, anim_);
+                std::printf("blood table: type %d %s color %d\n", t, look ? "hotd1" : "hotd2", rgb);
+            }
     }
     extraVariant_ = -1;   // (only while that world is drawn: the game's models come from the chapter's stage again)
     if (plTable != 0 && plTable != rt.mem.u32(0xC0BD0 + uint32_t(chapter_) * 4)) {
@@ -1232,7 +1573,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         int other = -1;
         for (int s = 0; s < 4; ++s)
             if (plTable == rt.mem.u32(0xC0BD0 + uint32_t(s) * 4)) other = s;
-        if (other >= 0 && !std::getenv("HOTD_NO_EXTRA_STAGE") && ensureExtra(other, rt)) {
+        if (other >= 0 && !HOTD_ENV("HOTD_NO_EXTRA_STAGE") && ensureExtra(other, rt)) {
             int extraVariant = -1;
             if (extra_)
                 for (size_t i = 0; i < extra_->textureSets.size(); ++i)
@@ -1240,7 +1581,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             extraVariant_ = extraVariant;
             // the colour rows the scripts swapped in (color_row_set), into the extra set's translation as for the chapter's
             if (extra_ && !pcExtra_ && extraVariant >= 0 && (rt.colorRowsSerial != extraRowsSerial_ || extraVariant != extraRowsSet_) &&
-                !std::getenv("HOTD_NO_COLOR_ROWS")) {
+                !HOTD_ENV("HOTD_NO_COLOR_ROWS")) {
                 extraRowsSerial_ = rt.colorRowsSerial;
                 extraRowsSet_ = extraVariant;
                 std::vector<std::pair<int, int>> swaps(rt.colorRows.begin(), rt.colorRows.end());
@@ -1281,7 +1622,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         if (rt.textureArea > 0 && stage_->textureSets[i].romArea == rt.textureArea) variant = int(i);
     variant_ = variant;   // (vr: placedItem's texture set)
     // the colour rows the event scripts swapped in (color_row_set) into the current set's colour translation (s1)
-    if (rt.colorRowsSerial != colorRowsSerial_ && !std::getenv("HOTD_NO_COLOR_ROWS") && variant >= 0 && stage_->textureSets[size_t(variant)].romArea > 0) {
+    if (rt.colorRowsSerial != colorRowsSerial_ && !HOTD_ENV("HOTD_NO_COLOR_ROWS") && variant >= 0 && stage_->textureSets[size_t(variant)].romArea > 0) {
         colorRowsSerial_ = rt.colorRowsSerial;
         // Runtime::colorRows is keyed by the translation table's base value: color_row_set stores 2 x row + 1 (the shadow
         // row 0x512D20 + row x 0x100 is filled from the area list entry `row`; courtyard texset rows 7, 9, 13, 21 = game
@@ -1305,13 +1646,14 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     for (DrawItem& it : items)
         pickVariant(it);
     placements_.clear();
-    placements_.reserve(2 * (rt.drawList.size() + overlay.size()) + stage_->skies.size() + rt.skinDraws.size() + 16);
+    placements_.reserve(2 * (rt.drawList.size() + overlay.size()) + stage_->skies.size() + 2 * rt.skinDraws.size() + 16);
     // the models the game drew: camera space -> world through the view's inverse
     const M34 inv = invRigid(fromCopro(rt.camera));
     struct PullTop { size_t item; uint32_t body; float top; float lo[3], hi[3]; };
     std::vector<PullTop> pullTops;
     struct HeldDecal { size_t item; float c[3]; uint32_t model; };   // sinkvr: a flat model outside the shadows (the photograph)
     std::vector<HeldDecal> heldDecals;
+    float blinkDissolve = 0.0f;   // Video > Blink Smoothing: the share of the model's pixels left out (addModel; set per drawn model)
     // mixmodels (#49): the PC stage has model `id` (with polygons)
     auto pcHas = [&](uint32_t id) {
         if (!pcStage_) return false;
@@ -1319,6 +1661,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         return m != pcStage_->models.end() && m->second.triangleCount() > 0;
     };
     // cat: the item's row (Mixed: GameView::mixCat; else any, every row is the one source)
+    bool weaponAlone = false;   // (addModel draws the weapon without the hand modeled on it: game/held_weapon.h)
     auto addModel = [&](uint32_t id, const M34& w, const DrawModel& dm, int cat) {
         // model source PC: the PC's model of the same ID (THOTD.EXE draws by ID too: geo_draw_model 0x43D7F8 ->
         // DAT_00d53080[id], filled by ID from CREAT1 / CREAT2 / WORLDn.RBH by 0x419CAC / 0x419CF4; an empty entry draws
@@ -1327,12 +1670,12 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         if (id == 0)
             return;   // model 0: nothing (both versions)
         // developer (clips): HOTD_DEV_ONLY_TYPE=t draws no body but creatures of type t (the room stays; the people go)
-        if (static const char* only = std::getenv("HOTD_DEV_ONLY_TYPE"); only && dm.body &&
+        if (static const char* only = HOTD_ENV("HOTD_DEV_ONLY_TYPE"); only && dm.body &&
             (!rt.mem.mapped(dm.body + 0xCC) || rt.mem.at<int16_t>(dm.body + 0xCC) != std::atoi(only)))
             return;
         // the sky comes from the game's sky_task (s1, chapter.cpp: SKYTB's sky_index / SKYKD's sky_mode, the dome turned
         // and lifted by its table row), no longer from the texture area's sky list (that drew a second, unlifted copy)
-        if (dm.background && (!sky || (std::getenv("HOTD_SKY_ONLY") && std::strtoul(std::getenv("HOTD_SKY_ONLY"), nullptr, 16) != id)))
+        if (dm.background && (!sky || (HOTD_ENV("HOTD_SKY_ONLY") && std::strtoul(HOTD_ENV("HOTD_SKY_ONLY"), nullptr, 16) != id)))
             return;
         const bool wantPc = pcCat(cat);
         const StageData* from = wantPc ? pcStage_.get() : stage_.get();
@@ -1355,7 +1698,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             // draws nothing for: the arcade bodies' shadows (the shadow pass, the _DD models) and the Chariot's armour
             // pieces (hyum_*_tore*); On (default): the arcade's, as every other gap. HOTD_MIX_FALLBACK_EXEMPT=1 (testing):
             // Off whatever the setting
-            static const bool exempt = std::getenv("HOTD_MIX_FALLBACK_EXEMPT") && *std::getenv("HOTD_MIX_FALLBACK_EXEMPT") == '1';
+            static const bool exempt = HOTD_ENV("HOTD_MIX_FALLBACK_EXEMPT") && *HOTD_ENV("HOTD_MIX_FALLBACK_EXEMPT") == '1';
             if (exempt || !mix_.extras) {
                 auto a = stage_->models.find(id);
                 const std::string& n = a != stage_->models.end() ? a->second.name : std::string();
@@ -1378,17 +1721,25 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // every area; loaded once as the prologue's other world, ensureExtra) with the colour rows the game gives them
         // there (the Gallery's look: galleryLook). The scene's own sets are left as they are
         int actorSet = -1;
-        if (arcadeDrawn_ && from->source == Source::Arcade && !rt.actorAreas.empty())
+        uint8_t altXlat = 0;
+        if (dm.charLook && arcadeDrawn_ && from->source == Source::Arcade)   // creator: a custom character's part: its own creature's area and colour rows
+            if (StageData* own = charLookSet(dm.charLook - 1, id, rt, renderer, actorSet))
+                from = own, altXlat = dm.charLook;
+        if (actorSet < 0 && !dm.charLook && arcadeDrawn_ && from->source == Source::Arcade)   // Survival: the walker's own look
+            if (const int slot = rt.survival_look_of(dm))
+                if (StageData* own = charLookSet(-1 - slot, id, rt, renderer, actorSet))
+                    from = own, altXlat = uint8_t(kSurvivalXlat + slot);
+        if (actorSet < 0 && arcadeDrawn_ && from->source == Source::Arcade && !rt.actorAreas.empty())
             if (const auto aa = rt.actorAreas.find(id); aa != rt.actorAreas.end()) {
                 for (size_t i = 0; i < stage_->textureSets.size(); ++i)
-                    if (aa->second == rt.textureArea && stage_->textureSets[i].romArea == aa->second)
+                    if (aa->second == rt.textureArea && stage_->textureSets[i].romArea == aa->second && (chapter_ == 3 || !rt.actorAreaLook.count(aa->second)))
                         from = stage_.get(), actorSet = int(i);
                 if (actorSet < 0 && ensureExtra(3, rt) && extra_ && extra_->models.count(id))
                     for (size_t i = 0; i < extra_->textureSets.size(); ++i)
                         if (extra_->textureSets[i].romArea == aa->second) {
                             from = extra_.get(), actorSet = int(i);
-                            if (actorRowsFor_ != extra_.get())
-                                actorRowsFor_ = extra_.get(), actorRowsSets_.clear();
+                            if (actorRowsFor_ != extra_.get() || actorLookSeen_ != rt.actorLookGen)
+                                actorRowsFor_ = extra_.get(), actorRowsSets_.clear(), actorLookSeen_ = rt.actorLookGen;
                             if (actorRowsSets_.insert(actorSet).second) {
                                 // (Survival Mode's cut creatures: their own looks, Runtime::actorAreaLook: area -> type)
                                 const auto al = rt.actorAreaLook.find(aa->second);
@@ -1415,6 +1766,9 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         if (id == kHermitHeadModel && hermitHeadSettings().on)
             if (auto fh = from->models.find(kHermitFlyHeadModel); fh != from->models.end() && fh->second.triangleCount() > 0)
                 id = kHermitFlyHeadModel;
+        // zombielook (game/zombie_looks.h): a HOTD1-look creature's part: the copy no pack model replaces
+        if (dm.hotd1Look && from->models.count(zombielooks::aliasKey(id))) id = zombielooks::aliasKey(id);
+        if (weaponAlone && from->models.count(heldWeaponOf(id))) id = heldWeaponOf(id);   // (here, after its colors and area by its own ID)
         auto m = from->models.find(id);
         if (m == from->models.end() || m->second.triangleCount() == 0) {
             if (from->source == Source::PC) logPcGap(id, "drawn by the game");
@@ -1452,13 +1806,43 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             } else if (pcRebased_.insert(id).second)
                 SDL_Log("PC world object %#x drawn by the game (frame %llu) has no arcade placement: drawn as the game places it",
                         id, (unsigned long long)rt.frameCount);
+        } else if (from == pcStage_.get()) {
+            // GitHub #103 (3, the kitchen's black walls): a PC model the game draws itself that has no placement of its
+            // own can also have its vertices in world space (the room's wall pieces r2_05_kabe01a ...: PC -122..-83,
+            // the arcade's local -40..-1 at the game's position (406, -82, 34)). THOTD.EXE draws it as it stands (the
+            // camera's matrix only), here the game's matrix put it a second offset away: black where the wall is. Told
+            // apart by its bounds: the arcade model's through the game's matrix lands on the PC model's, and the PC's
+            // is not where the arcade's is unmoved
+            const auto am = stage_->models.find(id);
+            const Model& pm = m->second;
+            if (am != stage_->models.end() && am->second.triangleCount() > 0) {
+                const Model& a = am->second;
+                float ext = 1.0f, toPlaced = 0.0f, toLocal = 0.0f;
+                for (int i = 0; i < 3; ++i) {
+                    const float ac = 0.5f * (a.boundsMin[i] + a.boundsMax[i]), pc = 0.5f * (pm.boundsMin[i] + pm.boundsMax[i]);
+                    float wc = p.pos[i];   // (the arcade model's centre through the game's matrix)
+                    for (int j = 0; j < 3; ++j)
+                        wc += p.rot[i * 3 + j] * 0.5f * (a.boundsMin[j] + a.boundsMax[j]);
+                    ext = std::max(ext, a.boundsMax[i] - a.boundsMin[i]);
+                    toPlaced = std::max(toPlaced, std::abs(pc - wc));
+                    toLocal = std::max(toLocal, std::abs(pc - ac));
+                }
+                if (toPlaced <= 0.1f * ext + 1.0f && toLocal > 0.5f * ext + 2.0f) {
+                    static const float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                    std::copy(kIdentity, kIdentity + 9, p.rot);
+                    p.pos[0] = p.pos[1] = p.pos[2] = 0.0f;
+                    if (pcRebased_.insert(id).second)
+                        SDL_Log("PC world object %#x (%s) drawn by the game has its vertices in world space: drawn as it stands",
+                                id, a.name.c_str());
+                }
+            }
         }
         placements_.push_back(p);
         DrawItem d{from, &m->second, &placements_.back(), m->second.preferredVariant};
         pickVariant(d);
         // developer (clips): HOTD_DEV_TYPE_AREA="type:area" draws the creatures of that type with the texture set of that
         // texture area (a creature in another area of its chapter: the Chariot's area-4 pictures in Curien's lab, area 12)
-        if (static const char* ta = std::getenv("HOTD_DEV_TYPE_AREA"); ta && dm.body && from == stage_.get() &&
+        if (static const char* ta = HOTD_ENV("HOTD_DEV_TYPE_AREA"); ta && dm.body && from == stage_.get() &&
             rt.mem.mapped(dm.body + 0xCC) && rt.mem.at<int16_t>(dm.body + 0xCC) == std::atoi(ta) && std::strchr(ta, ':'))
             for (size_t i = 0; i < stage_->textureSets.size(); ++i)
                 if (stage_->textureSets[i].romArea == std::atoi(std::strchr(ta, ':') + 1))
@@ -1481,7 +1865,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // (user 2026-10-26: "the car pokes out at the end of the credits"). Its depth is taken 8 units further (the
         // picture's place kept): the pillars win, the floor under it still loses (hudfix4)
         if ((dm.model == 0x950 || dm.model == 0x951) && rt.mem.at<int8_t>(A::G::chapter) == 6) {
-            static const char* push = std::getenv("HOTD_CAR_PUSH");   // (testing: another distance)
+            static const char* push = HOTD_ENV("HOTD_CAR_PUSH");   // (testing: another distance)
             // (leftovers: the PC's car (WORLD6's 0x950 / 0x951) is longer at the front: 8 still left its bumper over
             // the pillar; 20 hides it there and keeps the number plate over the floor; 28+ the floor starts to win)
             d.push = push ? float(std::atof(push)) : from->source == Source::PC ? 20.0f : 8.0f;
@@ -1493,16 +1877,24 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // textures visible in his dying animation"). Lying (the chest's own x axis, upright when he stands, flat on the
         // floor): its depth is taken 2 units nearer (the picture's place kept), so the back wins (hudfix4)
         if (dm.model == 0x1D0B && std::abs(w.r[3]) < 0.5f) {
-            static const char* pull = std::getenv("HOTD_CURIEN_PULL");   // (testing: another distance)
+            static const char* pull = HOTD_ENV("HOTD_CURIEN_PULL");   // (testing: another distance)
             d.push = -(pull ? float(std::atof(pull)) : 2.0f);
         }
-        d.fade = std::clamp(drawFade(dm, 0), 0.0f, 1.0f);
+        // GitHub #103 (2): THOTD.EXE draws a model at its full colour whatever the game's fade level: its draw_fade_begin
+        // (pc_draw_state 0x42CE70, called by body_draw, prop_draw, the bats, ...) is a bare `ret`, and its held barrel
+        // (held_object_draw 0x4E722C) does not even call it. PC models: only ReWrithe's own fades (Horde, ragdolls)
+        d.fade = std::clamp(from->source == Source::PC ? drawOwnFade(dm, 0) : drawFade(dm, 0), 0.0f, 1.0f);
         d.flat = drawFlat(dm, 0);
         d.ramp = dm.ramp;
+        d.altXlat = altXlat;
+        if (dm.push != 0) d.push = dm.push;
+        d.charMode = dm.charMode, d.charSkin = dm.charSkin, d.charOther = dm.charOther, d.charThird = dm.charThird;   // (charmaker)
+        if (dm.charSeat >= 0) charWounds(rt, d, dm.charSeat, dm.model);
+        if (d.charMode && dm.charLook) charmaker::partColors(dm.charLook - 1, dm.charCls, from->source == Source::PC, d);
         // vr4: the VR frame's kinds (assets.h DrawItem::vrKind; read only, the flat draw ignores it): the shot's flash /
         // spark by their tasks, a body's parts (not the blood bursts / drips its body draws: by model, as hideBlood)
         if (!dm.shadow && !dm.background) {
-            const uint32_t rtn = dm.task != 0 ? rt.mem.u32(dm.task) : 0;
+            const uint32_t rtn = dm.task != 0 && dm.task < 0xF0000000u ? rt.mem.u32(dm.task) : 0;
             const bool blood = (dm.model >= 7 && dm.model <= 0x23) || (dm.model >= 0x46B && dm.model <= 0x4A3) ||
                                (dm.model >= 0x1AF && dm.model <= 0x1BF);
             d.vrKind = rtn == A::F::shot_effect_flash ? 2
@@ -1511,12 +1903,28 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         }
         if (dm.body != 0)   // vr141: the creature (its parts, shadows, blood) for VR's fade-in
             d.vrBody = dm.body;
+        d.shadow = dm.shadow;
+        // (own_shadow.h; a body that stays has its type on it: bodies_stay.h)
+        d.bothSides = dm.shadow && dm.body != 0 && !bellyGap && rt.cutCreature(dm.stays ? dm.keptType : rt.mem.mapped(dm.body + 0xCC) ? rt.mem.at<int16_t>(dm.body + 0xCC) : -1);
         // pcsky (GitHub #55): the PC models keep the storm sky after the Magician explodes, as the real PC game does:
         // THOTD.EXE's death 0x4D1EE4 steps 0x12 / 0x13 are empty (the arcade's color_row_set rows 0 / 6 are not
         // there) and Chapter 4 event 4 has no SKYKD / SKYTB / TEXCHG after the fight (sky index 5, PN_skyuvst4a 0x1D20)
         // cosmods: Rainbow Blood's creature colour, for the body's own parts only (a splash or a pool drawn with a body
         // took that frame's body: its colour jumped every frame, user's clip 2026-11-03)
         d.bloodHue = dm.shadow ? -1.0f : dm.part != 0 ? creatureBloodHue(dm.body) : creatureBloodKeepsRows(dm.body) ? 6.0f : -1.0f;
+        if (dm.bloodHue >= -1.0f && !dm.shadow) d.bloodHue = dm.bloodHue;   // (h2body: a HOTD2 Effects corpse and its pool: one colour)
+        setBloodMark(rt, d, dm);
+        bodyBlood(rt, d, dm);
+        if (d.charBlood >= 0 || (dm.charSeat >= 0 && d.charMode)) d.bloodHue = -1.0f;   // (creator2: his wounds by charWounds, not by the body he plays)
+        if (d.charBlood >= 0 && dm.charSeat >= 0) d.markHue = -1.0f, d.markEntry = int16_t(bloodMarkEntry(dm.model));
+        if (dm.model == 0x1C20 && dm.task != 0 && rt.mem.mapped(dm.task + 0x2E0) && rt.mem.mapped(0x180248E)) {   // bossopt
+            const uint16_t word = rt.mem.at<uint16_t>(0x180248E) & 0x7FFF;
+            d.afterimageAge = int8_t(std::clamp(hotd1AfterimageAge(rt.mem.at<int16_t>(dm.task + 0x2E0)), 0, 120));
+            d.afterimagePhase = word == 0x7EC0 ? 0 : word == 0x001F ? 1 : 2;
+            if (dm.imageAge >= 0) d.afterimageAge = dm.imageAge;   // (h2play: HOTD2's Magician, game/hotd2magician.h)
+            if (dm.imagePhase >= 0) d.afterimagePhase = uint8_t(dm.imagePhase);
+            d.afterimageColor = magicianAfterimageItemWord(rt, dm.model, dm.task, true);   // (the mod's colour, as a PC model's)
+        }
         if (from->source == Source::PC)   // (v1.3.1: each afterimage its own colour; the PC models: their texels tinted)
             d.pcTint = magicianAfterimageItemWord(rt, dm.model, dm.task, true);
         else
@@ -1546,7 +1954,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             // feet and legs over railings, door frames and the steps in front of them (user screenshots 10-27, PC
             // models: the researcher's legs over a railing, f29164). Floor decals keep their 0.3 dip.
             // HOTD_PC_FLOOR_PULL=1: the old pull (comparisons)
-            static const bool pcPull = std::getenv("HOTD_PC_FLOOR_PULL") != nullptr;
+            static const bool pcPull = HOTD_ENV("HOTD_PC_FLOOR_PULL") != nullptr;
             // (mixmodels: Mixed: by the world: its ground decides, the PC's plain z-buffer or the arcade's sort stand-in)
             const bool pcModel = (mix_.on ? pcWorld_ : d.stage->source == Source::PC) && !pcPull;
             d.floorPull = d.decal || dm.shadow ? 2 : pcModel ? 0 : 1;
@@ -1570,7 +1978,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 }
                 pt.top = top;
                 // feet4: HOTD_FEET_DEBUG=1 lists each pulled part's world height range against the floor
-                if (std::getenv("HOTD_FEET_DEBUG"))
+                if (HOTD_ENV("HOTD_FEET_DEBUG"))
                     std::fprintf(stderr, "feet body %08x model %x floor %.2f bot %.2f top %.2f\n", dm.body, dm.model, d.floorY, bot, top);
                 // feet2: by the whole body (every part body_draw drew), not by each part model: a standing creature's
                 // per-part models (foot, shin) never reach 6 units on their own, so the opening's zombie and researcher
@@ -1593,17 +2001,36 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             for (int i = 0; i < 3; ++i)
                 d.light[i] = (inv.r[i * 3] * l[0] + inv.r[i * 3 + 1] * l[1] + inv.r[i * 3 + 2] * l[2]) / len;
         }
+        d.dissolve = std::max({d.dissolve, blinkDissolve, float(dm.dissolve) / 255.0f});
+        d.clipY = dm.clipY;   // (h2play)
+        d.alpha = float(dm.alpha) / 255.0f, d.loopAhead = dm.loopAhead, d.blendAll = dm.blendAll, d.ownLight = dm.ownLight;   // (h2body)
+        // h2body: PC models (a plain z-buffer, no pull): the pool's depth pull drew it over the body lying in it: the same pull
+        // for the body and the bubbles, so their order is by height again
+        // (and the pull of the pool's own upper layers, its soft edge over its solid middle: renderer.cpp, 0.05 x the pool's
+        // scale a layer, up to 1.28 units at 8.5: it hid every bubble lower than that)
+        if (dm.onPool && from->source == Source::PC && d.floorPull == 0) d.floorPull = 2, d.push -= kOnPoolPull;
+        if (dm.ground >= 0 && size_t(dm.ground) < rt.groundPatches.size()) {   // P41: on uneven ground: the renderer lays it there
+            Placement& at = placements_.back();
+            d.ground = rt.groundPatches[size_t(dm.ground)].get();
+            d.groundStand = dm.onPool;
+            std::copy(at.rot, at.rot + 9, d.groundRot);
+            std::copy(at.pos, at.pos + 3, d.groundPos);
+            static const float kSame[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            std::copy(kSame, kSame + 9, at.rot);
+            at.pos[0] = at.pos[1] = at.pos[2] = 0;
+            d.floorY = d.ground->hi;
+        }
         items.push_back(d);
     };
     // debugging: HOTD_TRACE_DRAWN=<file>: every frame's game-drawn models (frame, ID, world position) appended to the file
     static FILE* trace = [] {
-        const char* p = std::getenv("HOTD_TRACE_DRAWN");
+        const char* p = HOTD_ENV("HOTD_TRACE_DRAWN");
         return p ? std::fopen(p, "w") : nullptr;
     }();
     // debugging: HOTD_TRACE_TYPE_ROWS=<file>: per creature type drawn, the texture area and the colour rows the scripts
     // had swapped in (GGCOL / GGSET), counted in frames; the file is rewritten every 300 frames (the Gallery's colour
     // table, src/game/gallery.cpp kLooks, came from these)
-    if (static const char* typeRows = std::getenv("HOTD_TRACE_TYPE_ROWS"); typeRows && !pcStage_) {
+    if (static const char* typeRows = HOTD_ENV("HOTD_TRACE_TYPE_ROWS"); typeRows && !pcStage_) {
         static std::map<std::string, std::pair<uint64_t, uint64_t>> seen;   // key -> (frames, first frame)
         std::set<int> types;
         for (const DrawModel& dm : rt.drawList)
@@ -1627,7 +2054,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // debugging: HOTD_TRACE_TYPE_MOTIONS=<file>: per creature type drawn, the motions its bodies played (body +0xD0, and
     // +0xFE while the second motion is on), counted in frames; rewritten every 300 frames (the Gallery's motion lists,
     // src/game/gallery.cpp, were checked against these)
-    if (static const char* typeMotions = std::getenv("HOTD_TRACE_TYPE_MOTIONS"); typeMotions && !pcStage_) {
+    if (static const char* typeMotions = HOTD_ENV("HOTD_TRACE_TYPE_MOTIONS"); typeMotions && !pcStage_) {
         static std::map<std::pair<int, int>, uint64_t> seen;   // (type, motion) -> frames
         std::set<std::pair<int, int>> now;
         for (const DrawModel& dm : rt.drawList)
@@ -1649,31 +2076,67 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     drawn.reserve(rt.drawList.size() + overlay.size());
     for (const DrawModel& dm : rt.drawList)
         drawn.push_back(&dm);
+    // Video > Blink Smoothing (game/blink_smooth.h; off: the original's every-second-frame blink as it is): a task seen
+    // drawing every second frame is drawn every frame at half; on its off frames what it drew the frame before (that
+    // frame's camera: the models stay where they were). HOTD_BLINK_SMOOTH=0 / 1 over the setting (testing)
+    static const char* blinkEnv = std::getenv("HOTD_BLINK_SMOOTH");
+    const bool blinkSmooth = blinkEnv ? blinkEnv[0] == '1' : rt.blinkSmooth;
+    std::vector<const float*> heldCamera;   // drawn[nList + k]: a held model, seen from this camera
+    const size_t nList = rt.drawList.size();
+    if (!blinkSmooth) {
+        blink_.reset();
+        blinkHeld_.clear();
+    } else {
+        std::set<uint32_t> tasks;
+        for (const DrawModel& dm : rt.drawList)
+            if (dm.task != 0) tasks.insert(dm.task);
+        blink_.step(rt.frameCount, tasks, [&rt](uint32_t t) { return rt.mem.mapped(t) ? rt.mem.u32(t) : 0u; });
+        for (auto it = blinkHeld_.begin(); it != blinkHeld_.end();)   // (one frame kept past its last draw)
+            it = it->second.frame + 1 < rt.frameCount || it->second.frame > rt.frameCount ? blinkHeld_.erase(it) : std::next(it);
+        blink_.forEachOff([&](uint32_t t) {
+            const auto h = blinkHeld_.find(t);
+            if (h == blinkHeld_.end() || h->second.frame + 1 != rt.frameCount)
+                return;
+            for (const DrawModel& dm : h->second.models) {
+                drawn.push_back(&dm);
+                heldCamera.push_back(h->second.camera);
+            }
+        });
+        for (uint32_t t : tasks)   // (a task drawing now is never one of the held ones above: their pointers stay)
+            if (BlinkHeld& h = blinkHeld_[t]; h.models.empty() || h.frame != rt.frameCount) {
+                h.models.clear();
+                for (const DrawModel& dm : rt.drawList)
+                    if (dm.task == t) h.models.push_back(dm);
+                std::copy(rt.camera, rt.camera + 12, h.camera);
+                h.frame = rt.frameCount;
+            }
+    }
+    const size_t nHeld = heldCamera.size();
     for (const DrawModel& dm : overlay)
         drawn.push_back(&dm);
+    // a shadow draw's matrix in the world, laid on the floor (part_draw's shadow pass): projected along the shadow light onto
+    // the floor shadow_setup got: its world-space projection (copy 0x51FDF0: x' = x + m3 (y - floor) .., y' = floor), the
+    // part's world matrix premultiplied by it (the original: stored matrix 3 = that projection times the camera; UNVERIFIED
+    // (teaser)). Not set (zero) or HOTD_SHADOW_SQUASH: squashed straight down. Flat: a decal
+    const auto floorShadow = [](const DrawModel& dm, M34 w) {
+        const float* s = dm.shadowM;
+        if (s[0] != 0.0f && s[8] != 0.0f && std::abs(s[10] - dm.shadowFloor) < 1e-3f && !HOTD_ENV("HOTD_SHADOW_SQUASH"))
+            return mul(fromCopro(s), w);
+        w.r[3] = w.r[4] = w.r[5] = 0.0f;
+        w.t[1] = dm.shadowFloor;
+        return w;
+    };
     // a drawn model's world matrix seen from the camera pose I (camera to world)
     auto worldOf = [&](const DrawModel& dm, const M34& I) {
         M34 w = mul(I, fromCopro(dm.m));
-        if (dm.shadow) {
-            // the part's shadow (part_draw's shadow pass): projected along the shadow light onto the floor shadow_setup
-            // got: its world-space projection (copy 0x51FDF0: x' = x + m3 (y - floor) .., y' = floor), the part's world
-            // matrix premultiplied by it (the original: stored matrix 3 = that projection times the camera;
-            // UNVERIFIED (teaser)). Not set (zero) or HOTD_SHADOW_SQUASH: squashed straight down. Flat: a decal
-            const float* s = dm.shadowM;
-            if (s[0] != 0.0f && s[8] != 0.0f && std::abs(s[10] - dm.shadowFloor) < 1e-3f && !std::getenv("HOTD_SHADOW_SQUASH")) {
-                w = mul(fromCopro(s), w);
-            } else {
-                w.r[3] = w.r[4] = w.r[5] = 0.0f;
-                w.t[1] = dm.shadowFloor;
-            }
-        }
+        if (dm.shadow) w = floorShadow(dm, w);
         // (mixmodels: Mixed, when this item is drawn with the PC's model: its row on PC and the PC files have it)
         if (pcStage_ && (!mix_.on || (pcCat(mixCat(rt, dm)) && pcHas(dm.model)))) {
             const uint32_t id = dm.model;
             // the shot flash (shot_effect_flash, baaba00a-09a 0x2D-0x36, player 1's frames: PC table 0x5F2EC0[0] = 0x2D
             // as the arcade's 0xCA738): THOTD.EXE 0x50BE08 scales it by 0.08 (0x5A7250), the arcade's 0x95140 by 0.1
             // (pcpolish: ours drew the PC's flat flash models 25 % too big)
-            if (id >= 0x2D && id <= 0x36)
+            if (id >= 0x2D && id <= 0x36 && !packGunFlash())   // (a pack's HOTD2 flash: HOTD2's size)
                 for (float& r : w.r) r *= 0.8f;
             // the blood mark over a shot hostage / researcher (0x3F5 / 0x3F6): the PC (0x447F10 / 0x4480A0, names.tsv calls the second
             // body_pose_set_rec, it is the hostage form) places it at
@@ -1726,6 +2189,11 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 for (size_t j = 0; j < v.size(); ++j)
                     matchOf[v[j]] = p->second[j];
     }
+    // rigswap (game/rigswap.h): the bodies a rig mod replaces this frame (none without one)
+    const bool rigOn = rigs_.any();
+    if (rigOn)
+        rigs_.plan(rt);
+    partShadows_.frame(rt);
     for (size_t di = 0; di < drawn.size(); ++di) {
         const DrawModel& dm = *drawn[di];
         // bugs1 (#22, "the gun flash jumps around the crosshair when shooting fast, mostly while the camera moves"): the
@@ -1734,15 +2202,29 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // blended between two frames (Smooth Motion), a new flash stood off the aim by the camera's move since the frame
         // before (a matched one was blended in the world: off by the turn), each shot somewhere else. Like the view's
         // overlay: placed from the camera drawn, the newest frame's place, never blended
-        const bool flash = di < rt.drawList.size() && dm.task != 0 && !dm.shadow && rt.mem.u32(dm.task) == A::F::shot_effect_flash;
-        const bool own = di >= rt.drawList.size() || flash;   // the view's overlay: camera space, follows the camera drawn
-        M34 w = worldOf(dm, own ? camNow : inv);
+        const bool flash = di < rt.drawList.size() && dm.task != 0 && dm.task < 0xF0000000u && !dm.shadow && rt.mem.u32(dm.task) == A::F::shot_effect_flash;
+        const bool held = di >= nList && di < nList + nHeld;   // (Blink Smoothing: a blink's off frame, last frame's model)
+        const bool own = (di >= nList && !held) || flash;   // the view's overlay: camera space, follows the camera drawn
+        M34 w = held ? worldOf(dm, invRigid(fromCopro(heldCamera[di - nList]))) : worldOf(dm, own ? camNow : inv);
+        blinkDissolve = held || (blinkSmooth && di < nList && dm.task != 0 && blink_.blinking(dm.task)) ? 0.5f : 0.0f;
+        // GitHub #22 (testing, HOTD_FLASH_TRACE=1): each picture's shot flash: how far it is drawn from the place the game
+        // put it on the screen (camera space x / z and y / z, in pixels of a 480-line picture), and the camera's move
+        if (static const bool flashTrace = HOTD_ENV("HOTD_FLASH_TRACE") != nullptr; flashTrace && flash) {
+            const M34 drawn = mul(invRigid(camNow), w), put = fromCopro(dm.m);
+            const float fx = drawn.t[0] / drawn.t[2] - put.t[0] / put.t[2], fy = drawn.t[1] / drawn.t[2] - put.t[1] / put.t[2];
+            const float move = std::hypot(camNow.t[0] - inv.t[0], camNow.t[1] - inv.t[1]) + std::abs(camNow.t[2] - inv.t[2]) +
+                               100.0f * std::hypot(camNow.r[2] - inv.r[2], camNow.r[5] - inv.r[5]);
+            std::printf("FLASH %llu alpha %.2f off %.2f px move %.3f\n", (unsigned long long)rt.frameCount, blendItems ? alpha : 1.0f,
+                        std::hypot(fx, fy) * 480.0f, move);
+            if (std::hypot(fx, fy) * 480.0f > 2.0f)
+                std::printf("FLASH TEST assertion failed: the shot flash %.2f px off its place\n", std::hypot(fx, fy) * 480.0f);
+        }
         if (trace)
             std::fprintf(trace, "%llu %X %.2f %.2f %.2f%s r %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
                          (unsigned long long)rt.frameCount, dm.model, w.t[0], w.t[1], w.t[2], dm.shadow ? " shadow" : "", w.r[0],
                          w.r[1], w.r[2], w.r[3], w.r[4], w.r[5], w.r[6], w.r[7], w.r[8]);
-        if (blendItems && !own) {
-            static const bool listInterp = std::getenv("HOTD_INTERP_LIST") != nullptr;   // debugging: what is not blended
+        if (blendItems && !own && !held) {
+            static const bool listInterp = HOTD_ENV("HOTD_INTERP_LIST") != nullptr;   // debugging: what is not blended
             const size_t match = matchOf[di];
             if (match == SIZE_MAX) {
                 ++interpStats.unmatched;
@@ -1765,17 +2247,33 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // debugging (hangcheck): HOTD_TRACE_BLENDED=<file>[,task hex]: the models as drawn (after the blend): frame, alpha,
         // task, model, world position, the model's x and z axes
         static FILE* traceBlended = [] {
-            const char* p = std::getenv("HOTD_TRACE_BLENDED");
+            const char* p = HOTD_ENV("HOTD_TRACE_BLENDED");
             return p ? std::fopen(std::string(p, std::strcspn(p, ",")).c_str(), "w") : nullptr;
         }();
         static const uint32_t traceTask = [] {
-            const char* p = std::getenv("HOTD_TRACE_BLENDED");
+            const char* p = HOTD_ENV("HOTD_TRACE_BLENDED");
             return p && std::strchr(p, ',') ? uint32_t(std::strtoul(std::strchr(p, ',') + 1, nullptr, 16)) : 0u;
         }();
         if (traceBlended && !own && (traceTask == 0 || dm.task == traceTask))
             std::fprintf(traceBlended, "%llu %.3f %X %X %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.4f %.4f\n", (unsigned long long)rt.frameCount,
                          blendItems ? alpha : 1.0f, dm.task, dm.model, w.t[0], w.t[1], w.t[2], w.r[0], w.r[3], w.r[6], w.r[2], w.r[5], w.r[8]);
+        // rigswap: a replaced body's part poses its rig (as drawn: blended) and is not drawn itself
+        uint32_t kept = 0;   // (a part the rig keeps: its weapon without the hand, where the game models one)
+        if (rigOn && !own && rigs_.take(rt, dm, w.r, w.t, &kept))
+            continue;
         const int cat = mix_.on ? mixCat(rt, dm) : kMixWorld;   // (mixmodels: the item's row)
+        if (const uint32_t part = dm.shadow && !own ? partShadows_.modelFor(dm, pcCat(cat)) : 0) {   // a mod's part: its own shadow
+            DrawModel black = dm;
+            blackShadow(black);
+            addModel(part, w, black, cat);
+            continue;
+        }
+        if (kept && heldWeaponOf(kept) != kept) {
+            weaponAlone = true;
+            addModel(kept, w, dm, cat);
+            weaponAlone = false;
+            continue;
+        }
         if (pcCat(cat)) {
             // the opening's car (kind 181): the PC's car routines (THOTD.EXE 0x496AE0 drive-in, 0x496BE0 brake, 0x496CFC
             // stop, 0x496DFC parked, 0x496E98 skipped) draw their own models where the arcade's draw others: the body
@@ -1808,8 +2306,24 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 continue;
             }
         }
+        const size_t before = items.size();
         addModel(dm.model, w, dm, cat);
+        // P41: what a blood pool can lie on (its body may have fallen on a lift, on water): as drawn, the newest frame's
+        if (hotd2fxSettings().on && items.size() == before + 1 && dm.body == 0 && dm.bossPart == 0 && !dm.shadow && !dm.background && dm.task < 0xF0000000u &&
+            items.back().stage == (pcWorld_ ? pcStage_.get() : stage_.get()))
+            if (const auto pg = propGround_.find(items.back().placement->id); pg != propGround_.end() && ragdollPropTask(rt, dm.task)) {
+                auto& seen = propSeen_[{dm.model, dm.task}];
+                if (seen.first != rt.frameCount) seen = {rt.frameCount, seen.first + 1 == rt.frameCount ? seen.second + 1 : 1};
+                if (RagdollWalls::Prop pr{{}, dm.model, dm.task, {}}; seen.second >= 8 && placedTriangles(pg->second, items.back().placement->rot, items.back().placement->pos, pr.o)) {
+                    for (int i = 0; i < 3; ++i) {
+                        for (int j = 0; j < 3; ++j) pr.m[j * 3 + i] = w.r[i * 3 + j];
+                        pr.m[9 + i] = w.t[i];
+                    }
+                    walls_.props.push_back(std::move(pr));
+                }
+            }
     }
+    blinkDissolve = 0.0f;
     // ipolish: the Ragdoll mod's moving props (doors ...): the door-sized models the game drew this frame, outside any
     // body, placed as drawn (the newest frame's matrix): their standing triangles walls, the lying ones ground
     walls_.objs.resize(std::min(walls_.objs.size(), staticWalls_));
@@ -1847,7 +2361,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 continue;
             walls_.active.push_back(int(walls_.objs.size()));
             walls_.objs.push_back(std::move(o));
-            static const bool trace = std::getenv("HOTD_RAGDOLL_TRACE") != nullptr;
+            static const bool trace = HOTD_ENV("HOTD_RAGDOLL_TRACE") != nullptr;
             if (trace && rt.frameCount % 120 == 0)
                 SDL_Log("view: frame %llu: moving prop %X (task %X, routine %X) a ragdoll wall, %zu triangles", (unsigned long long)rt.frameCount,
                         dm.model, dm.task, dm.task ? rt.mem.u32(dm.task) : 0u, (walls_.objs.back().tris.size() + walls_.objs.back().floors.size()) / 12);
@@ -1882,7 +2396,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 bool in = true;
                 for (int k = 0; k < 3; ++k) in = in && h.c[k] >= box.first[k] - 0.5f && h.c[k] <= box.second[k] + 0.5f;
                 if (in) {
-                    if (std::getenv("HOTD_FEET_DEBUG"))
+                    if (HOTD_ENV("HOTD_FEET_DEBUG"))
                         std::fprintf(stderr, "feet held model %x at %.2f %.2f %.2f (body %08x)\n", h.model, h.c[0], h.c[1], h.c[2], body);
                     items[h.item].floorPull = 3;
                     break;
@@ -1892,6 +2406,54 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // the skins: corners from node A's space into node B's (B^-1 A), the model rebuilt and drawn with B. Arcade only:
     // the PC's body_draw (THOTD.EXE 0x477B00) calls no skin_draw / sophie_skin_draw (arcade 0x214F0 / 0x21C30); the
     // PC draws its CREAT1 / CREAT2 parts as they are (part_node_draw_rec 0x477EC4 -> geo_draw_model)
+    // rigswap: the posed rigs, each drawn where its body's parts were (the stage they came from)
+    if (rigOn)
+        rigs_.emit(
+            renderer,
+            [&](const DrawModel& d) -> const StageData* { return pcCat(mix_.on ? mixCat(rt, d) : kMixWorld) ? pcStage_.get() : stage_.get(); },
+            [&](const StageData* sd, uint32_t key, const DrawModel& d) {
+                auto m = sd->models.find(key);
+                if (m == sd->models.end() || placements_.size() == placements_.capacity())
+                    return;
+                Placement p;
+                p.id = p.modelKey = key;
+                placements_.push_back(p);
+                DrawItem it{sd, &m->second, &placements_.back(), -1};
+                pickVariant(it);
+                if (d.shadow) {   // the rig's shadow: its posed corners are in the world, the projection alone lays them down
+                    const M34 w = floorShadow(d, M34{{1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 0, 0}});
+                    std::copy(w.r, w.r + 9, placements_.back().rot);
+                    std::copy(w.t, w.t + 3, placements_.back().pos);
+                    constexpr float kBlack = 4.0f / 255.0f;
+                    it.fade = std::min(kBlack, drawFade(d, 0));
+                    it.shadow = it.decal = true;
+                    it.dissolve = float(d.dissolve) / 255.0f;
+                    it.rigFirst = d.rigFirst, it.rigCount = d.rigCount, it.rigShown = d.rigShown;
+                    it.vrBody = d.body;
+                    it.bloodHue = -1.0f;
+                    it.floorY = rt.mem.f32(A::G::floor_y);
+                    it.floorPull = 2;
+                    items.push_back(it);
+                    return;
+                }
+                it.fade = std::clamp(sd->source == Source::PC ? drawOwnFade(d, 0) : drawFade(d, 0), 0.0f, 1.0f);
+                it.flat = drawFlat(d, 0);
+                it.dissolve = float(d.dissolve) / 255.0f;
+                it.clipY = d.clipY;   // (h2play)
+                it.rigFirst = d.rigFirst, it.rigCount = d.rigCount;   // (creator)
+                it.rigShown = d.rigShown;
+                if (d.rigCount >= 0) it.charMode = d.charMode, it.charSkin = d.charSkin, it.charOther = d.charOther, it.charKind = d.charKind, it.charRefSkin = d.charRefSkin, it.charRefOther = d.charRefOther, it.charThird = d.charThird, it.charRefThird = d.charRefThird, it.push = d.push;
+                if (d.rigCount >= 0 && d.charSeat >= 0) charWounds(rt, it, d.charSeat, d.model), it.charRefBlood = 0.25f, it.markHue = it.charBlood >= 0 ? -1.0f : it.markHue;
+                it.vrKind = 1;
+                it.vrBody = d.body;
+                // h2look: Rainbow Blood's creature colour, as the body's own parts take it (the rig's painted wounds: woundBlood)
+                it.bloodHue = d.shadow || d.body == 0 ? -1.0f : d.bloodHue >= -1.0f ? d.bloodHue : creatureBloodHue(d.body);
+                setBloodMark(rt, it, d);
+                bodyBlood(rt, it, d);
+                it.floorY = rt.mem.f32(A::G::floor_y);
+                if (d.onPool && sd->source == Source::PC) it.floorPull = 2, it.push -= kOnPoolPull;   // (h2body: as its parts would)
+                items.push_back(it);
+            });
     std::map<int, int> used;
     static const std::vector<Runtime::SkinDraw> kNoSkins;
     // rate: the skins' anchors blended as the models (matched by type and order); in world space (the camera cancels
@@ -1920,7 +2482,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         return it->second;
     };
     for (const Runtime::SkinDraw& sd : pcStage_ && !mix_.on ? kNoSkins : rt.skinDraws) {
-        if (!arcadeSkin(sd.type))
+        if (!arcadeSkin(sd.type) || (rigOn && sd.body != 0 && rigs_.planned(sd.copySeat >= 0 ? kCopySeatBody + uint32_t(sd.copySeat & 3) : sd.body)))   // (rigswap: the rig covers the joints)
             continue;
         auto sk = skins_.find(sd.type);
         if (sk == skins_.end() || used[sd.type] >= kSkinSlots)
@@ -1933,9 +2495,19 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         // panel in the attract (MAME: the gold shirt) and his waist band grey in the viewer (his white shirt)
         StageData* skinStage = stage_.get();
         int skinSet = -1;
+        uint8_t skinLook = 0;
         const auto hasSkin = [&](const StageData* st) { return st && st->models.count(skinKey) != 0; };
-        if (!rt.actorAreas.empty() && (sd.type == 60 || sd.type == 78 || sd.type == 67)) {
-            const int area = sd.type == 60 ? 11 : sd.type == 67 ? 2 : 12;   // (Runtime::actor_areas_update; pmfix: 67 in area 2 as galfix3 made it)
+        // (any other character's: the area its parts are drawn from. The Magician's belly, in the chapter's textures, was not
+        // there at all outside Chapter 4: seen before a white car, 2026-12-28)
+        int partsArea = -1;
+        if (!sd.charLook && sd.type < anim_.typeCount() && sd.type >= 0 && !rt.actorAreas.empty() && !rt.survivalTypeLook.count(sd.type))
+            for (const SkeletonNode& n : anim_.skeleton(sd.type).nodes)
+                if (const auto aa = rt.actorAreas.find(n.model); n.model && aa != rt.actorAreas.end()) {
+                    partsArea = aa->second;
+                    break;
+                }
+        if (!sd.charLook && !rt.actorAreas.empty() && (sd.type == 60 || sd.type == 78 || sd.type == 67 || partsArea >= 0)) {
+            const int area = sd.type == 60 ? 11 : sd.type == 67 ? 2 : sd.type == 78 ? 12 : partsArea;   // (Runtime::actor_areas_update; pmfix: 67 in area 2 as galfix3 made it)
             for (size_t i = 0; i < stage_->textureSets.size(); ++i)
                 if (area == rt.textureArea && stage_->textureSets[i].romArea == area)
                     skinSet = int(i);
@@ -1947,6 +2519,11 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 for (size_t i = 0; i < stage_->textureSets.size(); ++i)
                     if (stage_->textureSets[i].romArea == area)
                         skinSet = int(i);
+        } else if (StageData* own = sd.charLook ? charLookSet(sd.charLook - 1, skinKey, rt, renderer, skinSet) : nullptr) {   // creator
+            skinStage = own, skinLook = sd.charLook;
+        } else if (StageData* walker = rt.survivalTypeLook.count(sd.type) && !sd.charLook
+                                           ? charLookSet(-1 - rt.survivalTypeLook.at(sd.type), skinKey, rt, renderer, skinSet) : nullptr) {
+            skinStage = walker, skinLook = uint8_t(kSurvivalXlat + rt.survivalTypeLook.at(sd.type));
         } else if (extraVariant_ >= 0 && hasSkin(extra_.get())) {
             skinStage = extra_.get();
             skinSet = extraVariant_;
@@ -1995,6 +2572,12 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         if (skinSet >= 0)
             d.variant = skinSet;
         d.flat = sd.flat;   // magflash: the hit flash (skin_draw's header 0x802400)
+        d.dissolve = float(sd.dissolve) / 255.0f;   // (Horde's copies fading in)
+        d.clipY = sd.clipY;   // (h2play)
+        d.charMode = sd.charMode, d.charSkin = sd.charSkin, d.charOther = sd.charOther;   // (charmaker)
+        d.altXlat = skinLook;
+        if (sd.charSeat >= 0) charWounds(rt, d, sd.charSeat, 0);
+        if (d.charMode && sd.charLook) charmaker::partColors(sd.charLook - 1, sd.type == Runtime::kSophieStrip ? 10 : charmaker::kClsBelly, false, d);
         d.vrKind = 4;   // questsim: a creature's skin (the joints between its parts: VR's CPU aim ray tests it too)
         if (sd.body != 0) d.vrBody = sd.body;   // (vr141: its fade-in)
         // sinkvr: a lying body's skins take its whole pull as its parts do (without it the dying researcher's chest
@@ -2004,6 +2587,23 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             d.floorPull = 3;
         }
         items.push_back(d);
+        // the cut creatures' shadows are their own parts, in black (own_shadow.h): the belly between them too (user 2026-12-30: "their
+        // shadows are missing their belly shadow")
+        if (bellyGap || !rt.cutCreature(sd.type) || placements_.size() == placements_.capacity()) continue;
+        const auto on = std::find_if(rt.drawList.begin(), rt.drawList.end(), [&](const DrawModel& o) { return o.shadow && o.body == sd.body && o.part != 0; });
+        if (sd.body == 0 || on == rt.drawList.end()) continue;
+        const M34 down = floorShadow(*on, b);
+        placements_.push_back(p);
+        std::copy(down.r, down.r + 9, placements_.back().rot);
+        std::copy(down.t, down.t + 3, placements_.back().pos);
+        DrawItem s{skinStage, &m->second, &placements_.back(), d.variant};
+        s.fade = std::min(4.0f / 255.0f, drawFade(*on, 0));
+        s.shadow = s.decal = s.bothSides = true;
+        s.dissolve = d.dissolve, s.clipY = d.clipY, s.altXlat = d.altXlat, s.vrBody = d.vrBody;
+        s.bloodHue = -1.0f;
+        s.floorY = rt.mem.f32(A::G::floor_y);
+        s.floorPull = 2;
+        items.push_back(s);
     }
     // mixmodels (#49): Mixed: the depth order follows the world. The arcade polygons' sort keys (the Depth Buffer's key
     // band, Arcade Sort) order the arcade polygons among themselves as the Model 2's sort does; the PC models had none,
@@ -2020,12 +2620,17 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             else
                 it.pcKeyed = !pcWorld_;
         }
-    if (std::getenv("HOTD_NO_CULL")) opt.cull = false;   // debugging
-    if (std::getenv("HOTD_NO_MIP")) opt.mipmap = false;   // debugging
-    if (std::getenv("HOTD_NO_LIGHT")) opt.lighting = false;   // debugging
+    if (HOTD_ENV("HOTD_NO_CULL")) opt.cull = false;   // debugging
+    if (HOTD_ENV("HOTD_NO_MIP")) opt.mipmap = false;   // debugging
+    if (HOTD_ENV("HOTD_NO_LIGHT")) opt.lighting = false;   // debugging
     // debugging: HOTD_LIST_DRAWN_AT=<frame>: every item drawn that frame (source, ID, name, position, fade)
-    const char* listAt = std::getenv("HOTD_LIST_DRAWN_AT");
-    const bool listNow = listAt && std::strtoull(listAt, nullptr, 10) == rt.frameCount;
+    const char* listAt = HOTD_ENV("HOTD_LIST_DRAWN_AT");
+    // (P41: several frames, "a,b,c": HOTD_DUMP_WORLD's file then has a line "frame <n>" before each one's)
+    const bool listNow = listAt && [&] {
+        for (const char* p = listAt; p; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : nullptr)
+            if (std::strtoull(p, nullptr, 10) == rt.frameCount) return true;
+        return false;
+    }();
     if (listNow)
         SDL_Log("drawn: texture area %d, zone %d, set %d light known %d", rt.textureArea, zone, variant,
                 variant >= 0 ? int(stage_->textureSets[size_t(variant)].lightKnown) : -1);
@@ -2049,18 +2654,30 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                 if (hist[i]) ps += " " + std::to_string(i) + "x" + std::to_string(hist[i]);
             // HOTD_DUMP_WORLD=<file> (polish2): every drawn triangle in world space ("id x y z" x 3 per line), for finding
             // what covers what
-            if (const char* dw = std::getenv("HOTD_DUMP_WORLD")) {
+            if (const char* dw = HOTD_ENV("HOTD_DUMP_WORLD")) {
                 static FILE* wf = std::fopen(dw, "w");
-                static bool camDone = false;
-                if (wf && !camDone) {
-                    camDone = true;
+                static uint64_t camFrame = ~uint64_t(0);
+                if (wf && camFrame != rt.frameCount) {
+                    camFrame = rt.frameCount;
+                    if (std::strchr(listAt, ',')) std::fprintf(wf, "frame %llu\n", (unsigned long long)rt.frameCount);
                     std::fprintf(wf, "cam %g %g %g\n", inv.t[0], inv.t[1], inv.t[2]);
                     std::fprintf(wf, "camr %g %g %g %g %g %g %g %g %g focal %g\n", inv.r[0], inv.r[1], inv.r[2], inv.r[3], inv.r[4],
                                  inv.r[5], inv.r[6], inv.r[7], inv.r[8], rt.focal);
                 }
                 const float* r = it.placement->rot;
                 const float* t = it.placement->pos;
-                for (const Mesh& me : it.model->meshes)
+                if (wf && it.ground && !it.groundStand) {   // (P41: as laid on the ground)
+                    std::vector<Vertex> all, laid;
+                    for (const Mesh& me : it.model->meshes)
+                        if (me.variant < 0 || me.variant == it.variant) all.insert(all.end(), me.vertices.begin(), me.vertices.end());
+                    layOnGround(all, it.groundRot, it.groundPos, *it.ground, laid);
+                    for (size_t v = 0; v + 2 < laid.size(); v += 3) {
+                        std::fprintf(wf, "%x", it.placement->id);
+                        for (size_t k = 0; k < 3; ++k) std::fprintf(wf, " %g %g %g", laid[v + k].pos[0], laid[v + k].pos[1], laid[v + k].pos[2]);
+                        std::fprintf(wf, "\n");
+                    }
+                }
+                for (const Mesh& me : it.ground ? std::vector<Mesh>{} : it.model->meshes)
                     if (wf && (me.variant < 0 || me.variant == it.variant))
                         for (size_t v = 0; v + 2 < me.vertices.size(); v += 3) {
                             std::fprintf(wf, "%x", it.placement->id);
@@ -2071,9 +2688,13 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                             }
                             std::fprintf(wf, "\n");
                         }
+                if (std::strchr(listAt, ',')) {   // (several frames: the triangles alone, written once a frame)
+                    if (wf && &it == &items.back()) std::fflush(wf);
+                    continue;
+                }
                 if (wf) std::fflush(wf);
             }
-            if (std::getenv("HOTD_LIST_COLOURS")) {   // the polygons' colours: palette entry / rgb base / luma table
+            if (HOTD_ENV("HOTD_LIST_COLOURS")) {   // the polygons' colours: palette entry / rgb base / luma table
                 std::map<std::string, int> combos;
                 for (const Mesh& me : it.model->meshes)
                     if (me.variant < 0 || me.variant == it.variant)
@@ -2084,7 +2705,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                                           x.color[3], int(x.flags & 1), unsigned(x.flags), x.rect[0], x.rect[1], x.rect[2], x.rect[3], int(x.layer));
                             ++combos[b];
                         }
-                if (const char* dm = std::getenv("HOTD_DUMP_MODEL"); dm && std::strtoul(dm, nullptr, 16) == it.placement->id) {
+                if (const char* dm = HOTD_ENV("HOTD_DUMP_MODEL"); dm && std::strtoul(dm, nullptr, 16) == it.placement->id) {
                     FILE* f = std::fopen("model_dump.txt", "w");
                     for (const Mesh& me : it.model->meshes)
                         if (f && (me.variant < 0 || me.variant == it.variant))
@@ -2105,7 +2726,9 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
                     ps.c_str());
         }
     // the game's grey / sepia look (fix-logic's Runtime::greyPalette: Chapter 1's opening frames ~182-242, kind 182)
-    opt.grey = rt.greyPalette.on && !std::getenv("HOTD_NO_GREY");
+    // pcgfx3: not with PC models in PC Renderer Direct3D: THOTD.EXE's Direct3D driver never loads brown.pal, a veil over
+    // the 3D instead (Hud::kD3dGrey)
+    opt.grey = rt.greyPalette.on && !HOTD_ENV("HOTD_NO_GREY") && !(pcStage_ && rt.pcModels && rt.pcD3d);
     // (team: Options > Video > Transparency; 3 Auto: the arcade models dithered as the Model 2 draws them, the PC models
     // with clean edges)
     opt.transparency = rt.transparency == 3 ? (pcStage_ && !mix_.on ? 1 : 2) : rt.transparency;
@@ -2123,13 +2746,14 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         const bool marked = pcStage_ && pcCfg_ && (pcCfg_->blood & PcConfig::kBloodRainbow);
         // the custom Blood Color (arcade models; user 2026-11-03): the same recolour in that one colour on the enemies'
         // painted wounds (entry 1023 below has it for the bursts and the gore; the PC pages are tinted at the load)
-        const int custom = !rb.on && arcadeDrawn_ ? bloodCustom_ : -1;
-        customWoundBlood() = custom;
-        opt.rainbow = rb.on ? (rb.together ? 2 : 1) : marked ? 2 : custom >= 0 ? 3 : 0;
-        opt.rainbowPhase = rb.on ? float(std::fmod(double(rt.frameCount) * rb.speed / 60.0, 1.0)) : 0.0f;
+        const int custom = !rb.blood() && arcadeDrawn_ ? bloodCustom_ : -1;
+        customWoundBlood() = bloodwounds::drawn() ? custom : -1;
+        opt.rainbow = rb.blood() ? (rb.together == 1 ? 2 : 1) : marked ? 2 : customWoundBlood() >= 0 ? 3 : 0;
+        opt.rainbowPhase = rb.blood() ? float(std::fmod(double(rt.frameCount) * rb.speed / 60.0, 1.0)) : 0.0f;
+        opt.animFrame = rt.frameCount;   // fxanim: the pack models' loops (the same frame on every machine)
         // Fast: in step with the Chapter 4 screens (user 2026-11-03): their clock, the game's frame counter, one table
         // step per 1.5 frames (palette_animation's entry 0)
-        if (rb.on && rb.speed > 0.4f) {
+        if (rb.blood() && rb.speed > 0.4f) {
             // (the screens' entry 1009 runs 24 frames of the table behind entry 0 here: matched by pictures)
             const double off = -24.0;
             opt.rainbowPhase = float(std::fmod((double(rt.mem.u32(A::G::frame_counter)) + off) / 135.0 + 1.0, 1.0));
@@ -2153,11 +2777,20 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
         }
         if (custom >= 0)
             for (int c = 0; c < 3; ++c) opt.bloodRgb[c] = float(custom >> (16 - 8 * c) & 0xFF) / 255.0f;
+        // bloodmask: the Blood Color as the tint of a pack page's blood mask texels (PC models): the custom colour as the load's
+        // tint is (its channels x the texel's brightness), the presets' hues as their pages show them (Red, Green, Blue, Purple, Yellow)
+        if (pcStage_ && pcCfg_) {
+            static const float kPreset[5][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.1f, 0.2f, 1.0f}, {0.7f, 0.0f, 1.0f}, {1.0f, 0.9f, 0.0f}};
+            const int b = pcCfg_->blood;
+            for (int c = 0; c < 3; ++c)
+                opt.pcBloodTint[c] = (b & PcConfig::kBloodCustom) ? float(b >> (16 - 8 * c) & 0xFF) / 255.0f
+                                     : kPreset[b >= 0 && b < 5 ? b : 0][c];
+        }
         // rainbow2 (user 2026-11-03: the rainbow on all the blood): the creatures' blood rows (every shade of every
         // painted wound, the people's and the bosses' too) cycle per pixel in the renderer, as the custom colour's
         // tintBloodRows recolours them; the arcade models only (the PC's blood is its marked texels)
         opt.bloodRowMask = 0;
-        if (rb.on && arcadeDrawn_)
+        if (rb.blood() && arcadeDrawn_)
             for (int row : rt.bloodRows)
                 if (row >= 0 && row < 32) opt.bloodRowMask |= 1u << row;
     }
@@ -2173,9 +2806,7 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
     // + the vblank copy 0x24E90: entries 959, 984-1021 pulse / cycle; HOTD_NO_PALANIM = the loaded values)
     if (arcadeDrawn_) {   // (mixmodels: Mixed too)
         // display: the custom colour (experimental) as the entry's RGB555 (R in the low bits, as 0x801F red)
-        const uint16_t custom = bloodCustom_ < 0 ? 0
-            : uint16_t(0x8000u | ((unsigned(bloodCustom_) & 0xFF) >> 3) << 10 | ((unsigned(bloodCustom_) >> 8 & 0xFF) >> 3) << 5 |
-                       ((unsigned(bloodCustom_) >> 16 & 0xFF) >> 3));
+        const uint16_t custom = bloodCustom_ < 0 ? uint16_t(0) : customBloodEntry(bloodCustom_);
         // arcpal (2026-10-27): entry 1023 drawn from the runtime's palette RAM bank 2 (0x18027FE), as the arcade does:
         // the area load's vblank_words_upload writes the 0xAB110 colour there and palette_grey_build /
         // palette_bank2_upload grey it with the rest of the bank (entries 24-1023; palette_anim_copy does not write
@@ -2196,8 +2827,8 @@ void GameView::draw(const Runtime& rt, int width, int height, const FrameSnapsho
             else if (other != table && bank == grey555(other) && bank != grey555(table)) bank = grey555(table);
         }
         const bool bankGrey = bank != table && bank == grey555(table);
-        const uint16_t blood = std::getenv("HOTD_NO_BLOOD_ENTRY") ? 0 : custom ? (bankGrey ? grey555(custom) : custom) : bank;
-        static const bool noAnim = std::getenv("HOTD_NO_PALANIM") != nullptr;
+        const uint16_t blood = HOTD_ENV("HOTD_NO_BLOOD_ENTRY") ? 0 : custom ? (bankGrey ? grey555(custom) : custom) : bank;
+        static const bool noAnim = HOTD_ENV("HOTD_NO_PALANIM") != nullptr;
         const uint32_t serial = noAnim ? 0 : rt.polyPaletteAnim.serial;
         if (blood != bloodEntry_ || serial != palAnimSerial_) {
             bloodEntry_ = blood;

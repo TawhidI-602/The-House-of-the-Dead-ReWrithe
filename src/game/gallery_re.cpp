@@ -307,6 +307,10 @@ void Frontend::reColumn(const GalleryText& g, int selected)
         "The four chapter bosses. Key: 4",
         "The golden frog, the items hidden in props, and props worth a look. Key: 5",
         "Creatures and models in the arcade data that the game never uses. Key: 6",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
+        "HOTD2's characters and creatures from the mods, on HOTD1's skeletons. Key: 1-4",
     };
     std::vector<std::string> cats = g.categories;
     if (cats.empty())
@@ -329,8 +333,9 @@ void Frontend::reColumn(const GalleryText& g, int selected)
                     screenScenes();
                 }, &Frontend::hitRect);
         } else {
-            w->help = k < int(sizeof kHelp / sizeof kHelp[0]) ? kHelp[k] : "";
-            setHandlers(w, [this, k](Widget&) {
+            const int cat = k < int(g.categoryIds.size()) ? g.categoryIds[size_t(k)] : k;   // gallery3: the HOTD2 section's own numbers
+            w->help = cat < int(sizeof kHelp / sizeof kHelp[0]) ? kHelp[cat] : "";
+            setHandlers(w, [this, cat](Widget&) {
                 walking_ = false;
                 if (screen_ == 19 && openGallery) {   // from the Cut-scenes page: the Gallery at that category
                     const auto og = openGallery;
@@ -338,11 +343,37 @@ void Frontend::reColumn(const GalleryText& g, int selected)
                 }
                 if (onGallery) {
                     const auto f = onGallery;
-                    f(100 + k);
+                    f(100 + cat);
                 }
                 screenGallery();
             }, &Frontend::hitRect);
         }
+    }
+    if (g.sections) {   // gallery3: the section switch (HOTD1 / HOTD2)
+        // fe2 (user 2026-12-22: "in the gallery the hotd2 button is still overlapping"): on the title's row, right-aligned
+        // in the column: under Cut-scenes it ran into the list's heading below (HOTD1's seven rows reach it)
+        const std::string sl = g.section == 0 ? "HOTD2 >" : "< HOTD1";
+        const int sw = int(rTextWidth(sl, 13.0f)) + 18;   // (its text right-aligned with the column's edge)
+        // (names, coordinator 12-22: at a narrow window (4:3: the column 128 units) "GALLERY" ran into it: never left of
+        // the title's end plus a gap; past the column's edge it goes on into the stage's empty top-left corner)
+        const int titleEnd = c.lx + int(std::ceil(rTextWidth("Gallery", 22.0f))) + 14;   // (+ the gap: 14 units)
+        const int sx = std::max(c.lx + c.lw - sw, titleEnd - 10);   // (drawReCat's text starts 10 units into its rect)
+        Widget* w = rWidget(sx, 23, sw, 22, &Frontend::drawReCat, sl);
+        w->user = 0;
+        w->seed = 31 + (n + 1) * 3;
+        w->help = "Switch between HOTD1 and the HOTD2 section (from the mods). Key: Y";
+        setHandlers(w, [this](Widget&) {
+            walking_ = false;
+            if (screen_ == 19 && openGallery) {
+                const auto og = openGallery;
+                og();
+            }
+            if (onGallery) {
+                const auto f = onGallery;
+                f(18);
+            }
+            screenGallery();
+        }, &Frontend::hitRect);
     }
 }
 
@@ -458,7 +489,10 @@ void Frontend::remakeGallery(const GalleryText& g)
         }
         return;
     }
-    reColumn(g, g.category);
+    int selRow = g.category;   // gallery3: its row in the section's column
+    for (size_t k = 0; k < g.categoryIds.size(); ++k)
+        if (g.categoryIds[k] == g.category) selRow = int(k);
+    reColumn(g, selRow);
     // the list: the category's entries, the shown one marked (kept in sight)
     const int n = int(g.entries.size()), listY = 250;
     // menus3 (user 2026-10-28: "the scroll does not work in the gallery humans section"): the list scrolls by itself
@@ -586,11 +620,14 @@ void Frontend::remakeGallery(const GalleryText& g)
         opts = {
             {"Motion", g.motion.empty() ? std::string("-") : g.motion.substr(0, g.motion.find("  (")),
              "Its next motion (or damage step). Key: M (Shift+M back), pad: Y. Click < or > (or Left / Right)", 3, 30, !g.motion.empty()},
+            // galanim: a HOTD2 rig with clips of its own (the row is only there then)
+            {"Animations", g.animations, GalleryText::kAnimationsHelp, 19, 19, g.animationsRow},
             {"Model", g.source, g.otherSource ? "The arcade's or the PC release's models. Key: S. Click < or >" : "Only one model source is there", 2, 2, g.otherSource},
             {"Light", g.light, "The light: the game's, or from the side (8 ways round). Key: L. Click < or > (or Left / Right)", 14, 31, true},
             {"Background", g.background, "The stage: dark, the game's skies, plain colors, rooms. Key: B, pad: View. Click < or >", 7, 32, true},
             {"Layout", "Remake", "The Gallery's other layouts: the portraits, the Classic page. Key: K. Click < or >", 15, 33, true},
         };
+        if (!g.animationsRow) opts.erase(opts.begin() + 1);   // (galanim: no Animations row: the page as before)
     }
     const int optH = 15, optY = 430 - int(opts.size()) * optH - 34;
     {
@@ -856,8 +893,8 @@ void Frontend::remakeScenes(const ScenesText& s, const GalleryText& g)
         for (int i = 0; i < n; ++i) {
             const std::string& r = s.rows[size_t(i)];
             const int ch = r.empty() ? 0 : r[0] - '0';
-            if (ch != chapter) {
-                lines.push_back({-1, "Chapter " + std::to_string(ch), 0});
+            if (ch != chapter || (s.mods && lines.empty())) {   // (fe2: the HOTD2 scenes under one heading)
+                lines.push_back({-1, s.mods ? std::string("HOTD2") : "Chapter " + std::to_string(ch), 0});
                 chapter = ch;
             }
             lines.push_back({i, r, 0});
@@ -987,7 +1024,8 @@ void Frontend::remakeScenes(const ScenesText& s, const GalleryText& g)
         }
     };
     struct Opt { std::string label, value, help; int action; bool on; };
-    std::vector<Opt> opts = {
+    std::vector<Opt> opts;
+    if (!s.mods) opts = {   // (fe2: a mod's scene: no options, Play only)
         {"Players", std::to_string(s.players), "1 to 4 players in the game; 3 or 4: the 4P mode. Key: P", 0, true},
         {"Models", s.pc ? "PC" : "Arcade", s.pcThere ? "The arcade's or the 1998 PC release's models. Key: M" : "Only the arcade models are there", 1, s.pcThere},
         {"Clean View", s.clean ? "On" : "Off", "On: only the picture while watching (no HUD, crosshairs or cursor; the keys show for 2 s). Key: C", 4, true},
@@ -1030,6 +1068,20 @@ void Frontend::remakeScenes(const ScenesText& s, const GalleryText& g)
     play->help = "Watch it. The game runs ahead to it first, the next time at once. Key: F5";
     setHandlers(play, [act](Widget&) { act(2)(); }, &Frontend::hitRect);
     y += 30;
+    if (s.mods) {   // fe2: the HOTD2 section's scenes: Play, the status, the keys
+        play->help = "Watch it full screen. Any key, click or button: back here. Key: F5";
+        if (!s.status.empty()) {
+            Widget* st = rWidget(c.rx, y, c.rw, 10, &Frontend::drawRText, s.status);
+            st->user = int(tint(0xE0402C)), st->id = 0, st->seed = 642;
+        }
+        reLegend({{"Q/E|LB/RB", "Scene", nullptr},
+                  {"Tab|LT/RT", "Category", nullptr},
+                  {"F5|Start", "Play", act(2)},
+                  {"Esc|B", "Back", act(3), 1}},
+                 c.lx, cw_ - c.m);
+        rScroll_ = nullptr;
+        return;
+    }
     Widget* demo = rWidget(c.rx, y, c.rw, 22, &Frontend::drawReButton, "Attract Demo");
     demo->seed = 641;
     demo->help = "The arcade's attract (title, story, demo play) full screen with sound. Any key or button: back";

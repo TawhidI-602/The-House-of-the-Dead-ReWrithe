@@ -306,7 +306,7 @@ template <class P> void Game<P>::player_scene02_shoot_three_p_sub_p_p(uint32_t t
     const uint32_t body = mem.at<Player>(G::players, p).body.a;
     if (n == 0x2D || n == 0x4D || n == 0x6C) {
         muzzle_flash_spawn(0);
-        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));   // (charsel4: by look_seat)
+        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));
     }
     if (mem.at<Obj>(body).frame == 0x9C) {
         mem.at<Player>(G::players, p).scene_routine = 0x4C320;
@@ -487,7 +487,7 @@ template <class P> void Game<P>::player_scene05_knocked_flying(uint32_t task)
     o.ang[1] = 0xC000;
     set_motion(body, p == 0 ? 0x156 : 0xBD);
     mem.at<Player>(G::players, p).scene_routine = 0x4C860;
-    sound_cue(voice_cue(int(p), p == 0 ? 0xA01457 : 0xA0145A));   // (fix141 #88)
+    sound_cue(fall_cue(int(p), p == 0 ? 0xA01457 : 0xA0145A));   // (fix141 #88)
 }
 
 // 0x4C860 / 0x4C8E0 / 0x4C960: flying (gravity 0.0272, x - 0.04 a frame); at anim_time 149 held at 148; landed (y <= 0)
@@ -556,7 +556,7 @@ template <class P> void Game<P>::player_scene06_reload_shoot_p1(uint32_t task)
     const uint32_t body = mem.at<Player>(G::players, p).body.a;
     if (n == 0x2D || n == 0x4D || n == 0x6C) {
         muzzle_flash_spawn(1);
-        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));   // (charsel4: by look_seat)
+        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));
     }
     if (mem.at<Obj>(body).frame == 0xD6) {
         mem.at<Player>(G::players, p).scene_routine = 0x4CBF0;
@@ -690,7 +690,7 @@ template <class P> void Game<P>::player_scene09_stance_shoot_p1(uint32_t task)
     const uint32_t body = mem.at<Player>(G::players, p).body.a;
     if (n == 0x2D || n == 0x4D || n == 0x6C) {
         muzzle_flash_spawn(1);
-        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));   // (charsel4: by look_seat)
+        sound_cue(shot_cue(mem.at<uint8_t>(0x51F280 + p * 0xCC) == 0 ? 0 : 1));
     }
     if (mem.at<Obj>(body).frame == 0xD6) {
         mem.at<Player>(G::players, p).scene_routine = 0x4D240;
@@ -793,7 +793,7 @@ template <class P> void Game<P>::player_scene13_knocked_flying_b(uint32_t task)
     o.ang[1] = 0xC000;
     set_motion(body, p == 0 ? 0x156 : 0xBD);
     mem.at<Player>(G::players, p).scene_routine = 0x4C860;
-    sound_cue(voice_cue(int(p), p == 0 ? 0xA01457 : 0xA0145A));   // (fix141 #88)
+    sound_cue(fall_cue(int(p), p == 0 ? 0xA01457 : 0xA0145A));   // (fix141 #88)
 }
 
 // 0x4D870 player_scene14_rattle_door: the body at the table 0xC0FB8 (y too), facing 0; the motion from 0xC0FF8

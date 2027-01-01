@@ -2,6 +2,7 @@
 // hostages, the Molb's floor modes, jump velocities, the room bounds, the camera side, picking a target player, the
 // splines the walkers follow, the demo test. First written as runtime overrides (T1, src/game/t1_bounds.cpp), read from
 // the disassembly. Arcade forms (decl/support_b.h).
+#include "port/civ_voice.h"
 #include "port/game.h"
 
 #include <cstdlib>
@@ -173,7 +174,7 @@ template <class P> void Game<P>::researcher_scream_penalty(uint32_t obj, uint32_
                 if (int32_t(mem.u32(player_rec(p))) == 5)
                     add_score(p, -100);
         }
-        sound_cue(cue);
+        civ_cue(obj, civ::kDeath, cue);
     }
 }
 

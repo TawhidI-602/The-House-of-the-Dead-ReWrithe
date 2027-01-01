@@ -2,8 +2,11 @@
 #include "game/subtitles.h"
 
 #include "game/lang.h"
+#include "render/ttf.h"
 
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -11,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 
 namespace hotd::subs {
@@ -258,6 +262,60 @@ bool trace()
         return v && *v && *v != '0';
     }();
     return on;
+}
+
+namespace {
+struct ModFont {
+    std::string file;
+    std::unique_ptr<render::TtfFont> font;
+    bool ok = false;
+    std::map<const render::TtfText*, std::unique_ptr<render::TtfText>> chains;   // (per fallback)
+};
+ModFont& modFont()
+{
+    static ModFont m;
+    return m;
+}
+} // namespace
+
+const std::string& modFontFile() { return modFont().file; }
+
+void setModFont(const std::string& file)
+{
+    ModFont& m = modFont();
+    if (file == m.file) return;
+    m.file = file;
+    m.chains.clear();
+    m.font.reset();
+    m.ok = false;
+    if (file.empty()) return;
+    std::string err;
+    m.font = std::make_unique<render::TtfFont>();
+    m.ok = m.font->load(file, err);
+    std::fprintf(stderr, "subtitles: font %s%s%s\n", file.c_str(), m.ok ? "" : ": ", m.ok ? "" : err.c_str());
+    // a mod's font draws every line, with data/fonts behind it for the letters it lacks (Hud::drawSubtitles): those are
+    // 24 MB, read here on a worker, not in the first subtitle's frame (95 ms of a cut-scene). lang's own lock guards them
+    if (m.ok) {
+        lang::fontScale();   // (lang's state made before the worker's: gone after it at the exit)
+        static std::future<void> warm;
+        if (!warm.valid()) warm = std::async(std::launch::async, [] { lang::anyFont(); });
+    }
+}
+
+bool modFontOn() { return modFont().ok; }
+
+const render::TtfText* fontChain(const render::TtfText* fallback)
+{
+    ModFont& m = modFont();
+    if (!m.ok) return fallback;
+    std::unique_ptr<render::TtfText>& c = m.chains[fallback];
+    if (!c) {
+        std::vector<const render::TtfFont*> f{m.font.get()};
+        if (fallback)
+            for (const render::TtfFont* g : fallback->fonts()) f.push_back(g);
+        c = std::make_unique<render::TtfText>(f);
+    }
+    return c.get();
 }
 
 } // namespace hotd::subs

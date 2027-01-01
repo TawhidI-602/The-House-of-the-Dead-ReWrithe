@@ -22,6 +22,7 @@ template <class P> void Game<P>::part_child_sever(uint32_t part, uint32_t i, boo
     mem.at<uint8_t>(part + 0x28 + i) |= 1;
     if (drip) {
         const uint32_t c = mem.u32(mem.u32(part + 0x24) + 4 * i);
+        bloodSizes.next = mem.f32(c + 0x74);   // (sprays)
         blood_drip_at(mem.f32(c + 0x5C), mem.f32(c + 0x60), mem.f32(c + 0x64));
     }
 }

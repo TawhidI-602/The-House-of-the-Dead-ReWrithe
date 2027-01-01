@@ -23,6 +23,8 @@ namespace hotd::game {
 
 struct CheckReport {
     bool ok = false;
+    bool damagedZip = false;   // the chosen .zip itself cannot be read (half downloaded or copied)
+    bool cannotWrite = false;  // the files are right, but what is built from them cannot be written
     std::vector<std::string> lines;   // what was found / wrong, one line each (for the launcher and the log)
     std::vector<std::string> notes;   // pchotfix: short notes for the setup when ok (files of another version accepted ...)
 };

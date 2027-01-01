@@ -28,6 +28,7 @@ void RuntimeState::save(game::Runtime& rt)
     std::copy(rt.gun, rt.gun + 4, gun_);
     inputFrames_ = rt.inputFrames;
     std::copy(rt.shotsIn, rt.shotsIn + 4, shotsIn_);
+    std::copy(rt.shotsFired, rt.shotsFired + 4, shotsFired_);
     std::copy(rt.reloadsIn, rt.reloadsIn + 4, reloadsIn_);
     std::copy(rt.startsIn, rt.startsIn + 4, startsIn_);
     frameCount_ = rt.frameCount;
@@ -104,6 +105,7 @@ void RuntimeState::restore(game::Runtime& rt) const
     std::copy(gun_, gun_ + 4, rt.gun);
     rt.inputFrames = inputFrames_;
     std::copy(shotsIn_, shotsIn_ + 4, rt.shotsIn);
+    std::copy(shotsFired_, shotsFired_ + 4, rt.shotsFired);
     std::copy(reloadsIn_, reloadsIn_ + 4, rt.reloadsIn);
     std::copy(startsIn_, startsIn_ + 4, rt.startsIn);
     rt.frameCount = frameCount_;

@@ -200,3 +200,70 @@ TEST(rollback, snapshot_restores_everything)
     s.restore(*w.rt);
     CHECK_EQ(w.hash(), h0);
 }
+
+// hordefix (2026-12-17): the shotgun reloads shell by shell (1 a step; Quick Reload 2, with Big Mag 3), a pull on the
+// screen interrupts it and fires the shells loaded so far; the other weapons load the whole magazine at the end
+TEST(weapons, shotgun_shell_by_shell)
+{
+    using G = port::a::G;
+    World w;
+    game::Runtime& rt = *w.rt;
+    survivalOn(rt);
+    rt.weapons.live = true;
+    rt.mem.at<int16_t>(G::game_mode) = 4;
+    rt.mem.set32(G::shot_enable, 1);
+    port::a::Player& pl = rt.mem.at<port::a::Player>(rt.player_rec(0));
+    game::Weapons& wp = rt.weapons;
+    const auto& sg = wp.def(game::kShotgun);
+    CHECK(sg.perRound);
+    game::Weapons::Seat& s = wp.seat[0];
+    s.own[game::kShotgun] = true, s.cur = game::kShotgun, s.quick = false, s.bigMag = false;
+    s.reserve[game::kShotgun] = 30, s.mag[game::kShotgun] = 0;
+    pl.state = 5, pl.rounds = 0;
+    bool trig = true;
+    wp.gunInput(rt, 0, trig, false, false, 0, 0);   // a pull off the screen: the reload starts
+    CHECK_EQ(s.reload, sg.reload);
+    for (int shell = 1; shell <= 3; ++shell) {
+        for (int f = 0; f < sg.reload; ++f) {
+            trig = false;
+            wp.gunInput(rt, 0, trig, false, false, 0, 0);
+        }
+        CHECK_EQ(int(pl.rounds), shell);   // a shell a step
+        CHECK_EQ(s.reserve[game::kShotgun], 30 - shell);
+        CHECK_EQ(s.reload, sg.reload);     // (the next shell is on its way)
+    }
+    // a pull on the screen: the reload stops, the shot is not held back (3 shells in the gun)
+    trig = true;
+    wp.gunInput(rt, 0, trig, true, false, 0, 0);
+    CHECK_EQ(s.reload, 0);
+    CHECK(trig);
+    // Quick Reload: 2 a step (the steps half as long); with Big Mag 3
+    s.quick = true, pl.rounds = 0, s.reserve[game::kShotgun] = 30;
+    trig = true;
+    wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    const int q = s.reload;
+    CHECK_EQ(q, sg.reload / 2);
+    for (int f = 0; f < q; ++f) {
+        trig = false;
+        wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    }
+    CHECK_EQ(int(pl.rounds), 2);
+    s.bigMag = true, pl.rounds = 0, s.reload = 0;
+    trig = true;
+    wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    for (int f = 0; f < q; ++f) {
+        trig = false;
+        wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    }
+    CHECK_EQ(int(pl.rounds), 3);
+    // a full magazine: no more steps
+    pl.rounds = uint8_t(wp.magazine(0, game::kShotgun) - 1), s.reload = 0, s.reserve[game::kShotgun] = 30;
+    trig = true;
+    wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    for (int f = 0; f < q; ++f) {
+        trig = false;
+        wp.gunInput(rt, 0, trig, false, false, 0, 0);
+    }
+    CHECK_EQ(int(pl.rounds), wp.magazine(0, game::kShotgun));
+    CHECK_EQ(s.reload, 0);
+}

@@ -54,7 +54,7 @@ PreviewImg previewCropFx(const std::vector<uint8_t>& rgb, int w, int h, int kind
 {
     // (render pixels of kPreviewRenderW x kPreviewRenderH; marks: 1:1 round the zombie's face, pools: 3x the bridge's)
     struct Fx { int x, y, s; };
-    const Fx c = kind == kPreviewMarks ? Fx{250, 40, 1} : Fx{350, 262, 3};
+    const Fx c = kind == kPreviewMarks ? Fx{250, 40, 1} : kind == kPreviewSubs ? Fx{kPreviewSubsX, kPreviewSubsY, 1} : Fx{350, 262, 3};
     PreviewImg o;
     const int cw = kPreviewPicW / c.s, ch = kPreviewPicH / c.s;
     if (w < c.x + cw || h < c.y + ch || rgb.size() < size_t(w) * size_t(h) * 3)

@@ -57,6 +57,12 @@ struct CustomSight {
     std::string name;       // "Custom: <name>" in the menus: the folder's or the file's name
     std::string p1, p2;     // the PNG files (p2 empty: p1 for both players)
     bool tint = false;      // p1 is a white / grey picture tinted per player
+    // h2front: sight.ini beside the pictures: lines = 240..2160: the screen height the pictures were drawn for (their pixel is
+    // a window pixel there): HOTD2's 32 x 32 sights belong to a 640 x 480 screen (480); 1080: as every set without the file
+    int lines = 1080;
+    // sight.ini: recolor = on: a chosen Crosshair Color colors the set's own p1 / p2 too (their shading, dark outlines and grey
+    // parts kept); the player's own color: the pictures untouched. Off (as every set without it): p1 / p2 always as they are
+    bool recolor = false;
 };
 // every set found in the given crosshairs folders (the first folder's wins on equal names), sorted by name
 std::vector<CustomSight> findCustomSights(const std::vector<std::string>& dirs);

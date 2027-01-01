@@ -952,7 +952,7 @@ template <class P> void Game<P>::kind32_axe_release(uint32_t obj, uint32_t row)
 // the object), then body_free_cut_parts; no camera-stop test and no killer choice (enemy_part_hits has both)
 template <class P> void Game<P>::kind32_part_hits(uint32_t obj)
 {
-    if ((of<uint8_t>(obj, 0x58) & 1) == 0)
+    if ((of<uint8_t>(obj, 0x58) & 1) == 0 || survival_immune(obj))
         return;
     const uint32_t root = of<uint32_t>(obj, 0xC8);
     mem.set32(G::body_current, obj);

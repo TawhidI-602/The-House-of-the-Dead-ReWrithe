@@ -30,6 +30,8 @@ inline constexpr uint8_t kPlayerRamp[2][5][3] = {
 // player 2's hit notices (the blood splash / claw marks) in the 3-4 player mode: the red art through a blue ramp
 // (user 2026-10-26), shadow .. core, in the shades of player 2's flames
 inline constexpr uint8_t kPlayer2BloodRamp[5][3] = {{2, 8, 36}, {12, 36, 120}, {36, 100, 225}, {120, 186, 255}, {228, 240, 255}};
+// player 1's over a HUD mod's picture in the 3-4 player mode (HOTD2's marks are orange, like player 4's yellow): red
+inline constexpr uint8_t kPlayer1BloodRamp[5][3] = {{36, 2, 2}, {112, 8, 6}, {204, 20, 14}, {255, 96, 76}, {255, 232, 226}};
 
 // the recolour of that art for player p: player 2's blue texels through the seat's ramp (none for players 1 / 2)
 // "2P" label can be drawn in the other player's colours: the label's coloured texels (red-dominant for player 1's art,

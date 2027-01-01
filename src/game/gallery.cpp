@@ -1,5 +1,23 @@
 #include "game/gallery.h"
+#include "game/rig_gap.h"
+
+#include "game/blood_entry.h"
+#include "game/cosmods.h"
+#include "game/blood_wounds.h"
+#include "game/cut_gore.h"
+#include "game/cut_stump.h"
+#include "game/cut_wounds.h"
+#include "game/gallery_clips.h"
+#include "game/h2idle.h"
+#include "game/hotd2fx.h"
 #include "game/gallery_cut.h"
+#include "game/typewriter.h"
+#include "game/modchars.h"
+#include "game/packparts.h"
+#include "game/charkind.h"
+#include "game/blood_marks.h"
+#include "game/body_blood.h"
+#include "game/pack_blood.h"
 
 #include "assets/creature_pose.h"
 #include "assets/camera_paths.h"
@@ -9,28 +27,113 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstdio>
+#include <deque>
+#include <set>
+#include <map>
 #include <cstdlib>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 
 namespace hotd::game {
 
 const char* galleryCategoryName(int c)
 {
-    static const char* const kNames[kGalCategories] = {"Players", "Humans", "Creatures", "Bosses", "Items", "Cut Content"};
+    static const char* const kNames[kGalCategories] = {"Players", "Humans", "Creatures", "Bosses", "Items", "Cut Content",
+                                                       "HOTD2 Players", "HOTD2 Humans", "HOTD2 Creatures", "HOTD2 Bosses", "HOTD2 Items"};
     return c >= 0 && c < kGalCategories ? kNames[c] : "";
 }
 
-const std::vector<GalleryEntry>& galleryEntries()
+const char* galleryCategoryLabel(int c)
+{
+    return galleryCategoryName(galleryIsHotd2(c) ? c - kGalH2Players : c);   // (the HOTD2 section: the same words)
+}
+
+static std::vector<GalleryEntry>& entriesMutable();
+
+bool galleryHasHotd2()
+{
+    for (const GalleryEntry& e : galleryEntries())
+        if (galleryIsHotd2(e.category)) return true;
+    return false;
+}
+
+std::vector<int> galleryCategoriesOf(int section)
+{
+    std::vector<int> out;
+    if (section == 0) {
+        for (int c = kGalPlayers; c <= kGalCut; ++c) out.push_back(c);
+        return out;
+    }
+    for (int c = kGalH2Players; c < kGalCategories; ++c)
+        for (const GalleryEntry& e : galleryEntries())
+            if (e.category == c) {
+                out.push_back(c);
+                break;
+            }
+    return out;
+}
+
+std::vector<int> galleryCategoryOrder()
+{
+    std::vector<int> out = galleryCategoriesOf(0);
+    for (int c : galleryCategoriesOf(1)) out.push_back(c);
+    return out;
+}
+
+void galleryColumnInfo(int category, std::vector<std::string>& names, std::vector<int>& ids, int& section, bool& sections)
+{
+    sections = galleryHasHotd2();
+    section = sections && galleryIsHotd2(category) ? 1 : 0;
+    names.clear();
+    ids.clear();
+    for (int c : galleryCategoriesOf(section)) {
+        names.push_back(galleryCategoryLabel(c));
+        ids.push_back(c);
+    }
+}
+
+int galleryStepCategory(int category, int dir)
+{
+    const std::vector<int> order = galleryCategoryOrder();
+    for (size_t i = 0; i < order.size(); ++i)
+        if (order[i] == category) {
+            const long n = long(i) + dir;
+            return n < 0 || n >= long(order.size()) ? -1 : order[size_t(n)];
+        }
+    return -1;
+}
+
+const std::vector<GalleryEntry>& galleryEntries() { return entriesMutable(); }
+
+static size_t g_baseEntryCount = 0;   // the HOTD1 entries (the registered mods' HOTD2 ones follow)
+
+static int firstChapterOf(const GalleryEntry& e)
+{
+    for (const char* p = e.where; *p; ++p)
+        if (*p >= '1' && *p <= '9') return *p - '0';
+    return 99;
+}
+
+int galleryFirstChapter(int type)
+{
+    for (const GalleryEntry& e : galleryEntries())
+        if (e.type == type && !e.rigKind) return firstChapterOf(e);
+    return 100;
+}
+
+static std::vector<GalleryEntry>& entriesMutable()
 {
     // Our own short lines (neutral descriptions, nothing quoted from either game or any other release). Names: the
     // official ones of docs/names.md (the Saturn manual / guidebook names, with the type codes); the developers' names
     // where none is known (said so). Chapters: where the game draws the type (HOTD_TRACE_TYPE_ROWS runs of Chapters 1-4,
     // the default route, 2 players, 2026-10-21) and the event scripts' spawn records (EVTALL.RBH). Hit points: the spawn
     // records' +0x22 (decompilation.md "Enemy spawn records": the standard enemies' life), the bosses' records / fights.
-    static const std::vector<GalleryEntry> kEntries = {
+    static std::vector<GalleryEntry> kEntries = {
         // ---- Players ----
         {"t2", "Thomas Rogan", kGalPlayers, 2, 0, "MO_p_ MO_tom", "Every chapter (player 1)", "",
          "AMS agent, player 1. Comes to the Curien mansion after a call for help."},
@@ -120,18 +223,20 @@ const std::vector<GalleryEntry>& galleryEntries()
         {"t48", "Taran", kGalCreatures, 48, 2, "MO_taraba", "Chapter 3", "Type G-3", "A spider-like creature."},
         {"t83", "Taalu", kGalCreatures, 83, 2, "", "Chapter 3", "Developer name (no official one known). Hit points 150",
          "A Chapter 3 creature; this is the variant the game draws (BO_taalub)."},
-        {"t38", "Kage", kGalCreatures, 38, 1, "", "Chapter 2", "Developer name (no official one known)",
-         "A monkey-like body. Not matched to an official name yet."},
+        // names (user 12-22: "could you do the same but with hotd1"): the wiki's names; types 38 and 41-43 have no official
+        // one, so the wiki gives the 2022 Remake's (kage = Hanzou, neopetit 1-3 = Ivan / Shawn / Vincent)
+        {"t38", "Hanzou", kGalCreatures, 38, 1, "", "Chapter 2", "Remake name; developer name BO_kage",
+         "A monkey-like body."},
         // bugs2 (#4): Parlor (E-4) = BO_kage2 ("kageta"): Chapters 3 / 4 and its own dagger-of-light models
         // (kagetabeem), as the official list describes him (Drake's moves, endless laser daggers, a bite)
         {"t68", "Parlor", kGalCreatures, 68, 2, "", "Chapters 3, 4", "Type E-4. Developer name BO_kage2",
          "Moves like Drake, but tougher; throws daggers of light without end and may bite."},
-        {"t41", "Neopetit", kGalCreatures, 41, 2, "", "Chapters 1-3", "Developer name (no official one known)",
+        {"t41", "Ivan", kGalCreatures, 41, 2, "", "Chapters 1-3", "Remake name; developer name BO_neopetit",
          "One of the small background creatures (three kinds)."},
         // bugs2 (#4): the other two background creatures (kind 96, BO_neopetit2 / 3), drawn in Chapter 1 (traced)
-        {"t42", "Neopetit 2", kGalCreatures, 42, 0, "", "Chapters 1-3", "Developer name BO_neopetit2",
+        {"t42", "Shawn", kGalCreatures, 42, 0, "", "Chapters 1-3", "Remake name; developer name BO_neopetit2",
          "The second of the small background creatures."},
-        {"t43", "Neopetit 3", kGalCreatures, 43, 0, "", "Chapters 1-3", "Developer name BO_neopetit3",
+        {"t43", "Vincent", kGalCreatures, 43, 0, "", "Chapters 1-3", "Remake name; developer name BO_neopetit3",
          "The third of the small background creatures."},
         // bugs2 (#4): two creatures that are no skeleton type: Devilon (F-4) = the bats (kinds 66-68, wing frames 0x54..0x67;
         // traced in Chapter 2, area 6), Name (G-2) = the slugs of Chapter 1's waterway (kind 141 crawls: models 0x971..,
@@ -180,6 +285,14 @@ const std::vector<GalleryEntry>& galleryEntries()
          "The only object reserved for the unused environment mapping (cut: it is drawn plainly)",
          "One of the fish with human faces swimming in the aquarium. The arcade has code to make it look wet and shiny, never used.",
          "1352", 6, "5:39 7:81 9:28 11:56"},
+        // twgallery (user 2026-12-18: "add it to the gallery showcasing it and crediting the author"): The Typing of the Dead 0's
+        // typewriter (typewriter.h), the synthetic model typewriterAddModel puts in the stage (arcade: the game's palette entries;
+        // PC: baked vertex colors), turning slowly. Items: it is a prop (an "Extras" category would hold this one entry).
+        // facts: the credit (Gallery::facts says the mod's instead when a model pack replaces it)
+        {"typewriter", "Typewriter", kGalItems, -1, 0, "", "Typing of the Dead 0",
+         "Model by: Jerd (OpenGameArt, 2019). License: CC0 1.0. \"Low Poly Typewriter\", modified for ReWrithe (monitor and its neck removed, recolored)",
+         "A black portable typewriter, carried on each player's back in the cut-scenes of The Typing of the Dead 0 (a nod to The Typing of the Dead, where the players carry keyboards).",
+         "F2007E57", 0, "", false, 25, -28, true},
         // ---- Cut content (arcade only: the PC files have no meshes for them; docs/cut_content.md) ----
         // (clay: their textures are in area sheets the game never draws them with; gallery_cut.cpp has where (cutrestore),
         // U shows them untextured in one light colour of Chapter 1's palette; the leech's colours are a guess)
@@ -205,7 +318,178 @@ const std::vector<GalleryEntry>& galleryEntries()
          "A second head for the Hermit next to the one the game uses; maybe a fly-eyed head (a guess).", "1AC6", 11,
          "5:53 9:81 11:11 17:98 19:83 21:23 23:17 29:23"},
     };
+    if (!g_baseEntryCount) {
+        g_baseEntryCount = kEntries.size();
+        // the creatures by the first chapter they appear in (user 2026-12-28); the people, bosses, items and cut ones as listed
+        const auto creature = [](const GalleryEntry& e) { return e.category == kGalCreatures; };
+        const auto from = std::find_if(kEntries.begin(), kEntries.end(), creature);
+        std::stable_sort(from, std::find_if_not(from, kEntries.end(), creature),
+                         [](const GalleryEntry& x, const GalleryEntry& y) { return firstChapterOf(x) < firstChapterOf(y); });
+    }
     return kEntries;
+}
+
+// gallery3: the On mods' HOTD2 entries. A [character]'s franchise is its own (franchise = HOTD2), else its mod's ([mod]
+// franchise =); a [rig]'s is its mod's. The characters are drawn on Rogan's body (people) or a zombie's (creatures) with
+// those bodies' motions; a replacing rig on the body of the type it replaces. A rig that is also a [character]'s file
+// is listed once, as the replacing rig (on its own skeleton: a boss, a researcher), with the character's name.
+void galleryRegisterMods(const std::function<std::vector<int>(const std::string&)>& rigTypesOf)
+{
+    std::vector<GalleryEntry>& es = entriesMutable();
+    es.resize(g_baseEntryCount);
+    static std::deque<std::string> keep;   // (the entries' texts: stable for the entries' const char*)
+    keep.clear();
+    auto own = [&](const std::string& s) { return keep.emplace_back(s).c_str(); };
+    auto stemOf = [](const std::string& file) {
+        std::string s = std::filesystem::path(file).stem().string();
+        for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    const std::vector<ModPack>& active = texturePacks().active();
+    auto modOf = [&](const std::string& id) -> const ModPack* {
+        for (const ModPack& p : active)
+            if (p.id == id) return &p;
+        return nullptr;
+    };
+    const auto& chars = modchars::list();
+    // fe2: the line under the name: where it comes from: a pack's member says its pack ("Characters" said little)
+    auto sourceOf = [&](const ModPack* m, const std::string& id) -> std::string {
+        if (!m) return id;
+        // h2look: the member's own copy of its pack's name (the pack container is not among the On mods: the lookup by id
+        // found nothing and the line said only "Characters")
+        const ModPack* pk = m->parent.empty() ? nullptr : modOf(m->parent);
+        const std::string packName = !m->parentName.empty() ? m->parentName : pk ? pk->name : std::string();
+        return !packName.empty() ? packName + ": " + m->name : m->name;
+    };
+    // the rig files the HOTD2 mods' replacing rigs use (stem -> the name the same file has as a [character])
+    std::map<std::string, std::string> charNameOfStem;
+    for (const modchars::Def& d : chars) charNameOfStem[stemOf(d.c.rig)] = d.c.name;
+    std::set<std::string> replacingStems;
+    auto baseOf = [&](int type) -> const GalleryEntry* {
+        for (size_t i = 0; i < g_baseEntryCount; ++i)
+            if (es[i].type == type && es[i].category != kGalItems) return &es[i];
+        return nullptr;
+    };
+    // the section a model lists under: its [character]'s group first (human / creature), the HOTD2 file families of the
+    // agents (HOTD2's and the recap Rogan / G, the police, the tutorial agent) and of the bosses, else the HOTD1 body it replaces
+    // (a rig that replaces the civilians / hostages is Humans; replacing type15 does not make it a player)
+    // fe2 (user 2026-12-22: "structured and work like hotd1 side"): a [character]'s type is game/charkind.h's (the one
+    // Character Select's HOTD2 tab uses): Players only the playable agents, the other people Humans; a replacing rig with
+    // no [character] lists under the HOTD1 body it replaces
+    std::map<std::string, const ModPack::CharDef*> charOfStem;
+    for (const modchars::Def& d : chars) charOfStem[stemOf(d.c.rig)] = &d.c;
+    auto h2Category = [&](const std::string& stem, int baseCategory) {
+        static const int kOfKind[charkind::kCount] = {kGalH2Players, kGalH2Humans, kGalH2Creatures, kGalH2Bosses};
+        const auto c = charOfStem.find(stem);
+        if (c != charOfStem.end()) return kOfKind[charkind::kindOf(c->second->kind, c->second->group, c->second->rig)];
+        if (stem.rfind("boss", 0) == 0 || stem.rfind("b6boss", 0) == 0 || baseCategory == kGalBosses) return int(kGalH2Bosses);
+        if (baseCategory == kGalCreatures || baseCategory == kGalCut) return int(kGalH2Creatures);
+        return baseCategory == kGalPlayers ? int(kGalH2Players) : int(kGalH2Humans);
+    };
+    // its chapters (the Appears line; the first one: the order inside a category; none: -1, last)
+    static const std::vector<int> kNone;
+    auto h2Chapters = [&](const std::string& stem) -> const std::vector<int>& {
+        const auto c = charOfStem.find(stem);
+        return c != charOfStem.end() ? c->second->chapters : kNone;
+    };
+    auto whereOf = [&](const std::vector<int>& chapters) { return own(charkind::appears(chapters)); };
+    std::vector<int> chapterOf(es.size(), -1);   // (per entry; the HOTD1 entries' slots unused)
+    // the replacing rigs: the Nth rig of the On mods is rigKey(N) (the mods' build numbers them the same way)
+    int ri = 0;
+    for (const ModPack& p : active)
+        for (const ModPack::RigRepl& rg : p.rigs) {
+            const int index = ri++;
+            if (p.franchise != 2 && !(p.mixLooks && modIsHotd2(p, active))) continue;   // (the pack's zombies: their rigs carry the wounds, the playable ones' none: user 2026-12-28)
+            std::vector<int> types;
+            for (const std::string& n : rg.replaces)
+                for (int t : rigTypesOf(n)) types.push_back(t);
+            const GalleryEntry* base = nullptr;
+            for (int t : types)
+                if ((base = baseOf(t))) break;
+            if (!base) continue;
+            const std::string stem = stemOf(rg.file);
+            if (!replacingStems.insert(stem).second) continue;   // (the same file twice: one entry)
+            const auto cn = charNameOfStem.find(stem);
+            std::string name = cn != charNameOfStem.end() ? cn->second : std::string(base->name) + " (HOTD2)";   // (no [character] of that file: the HOTD1 body's name)
+            GalleryEntry e = *base;
+            e.key = own("h2_" + stem);   // (stable: launcher.ini gallery= remembers it)
+            e.name = own(name);
+            e.category = h2Category(stem, base->category);
+            e.where = whereOf(h2Chapters(stem));
+            chapterOf.push_back(charkind::first(h2Chapters(stem)));
+            e.facts = own(sourceOf(&p, p.id));
+            e.text = "A HOTD2 model from a mod, drawn on HOTD1's skeleton with its motions.";
+            e.rigKind = 2, e.rigIndex = index;
+            es.push_back(e);
+        }
+    for (size_t i = 0; i < chars.size(); ++i) {
+        const modchars::Def& d = chars[i];
+        const ModPack* mp = modOf(d.mod);
+        const int fr = d.c.franchise ? d.c.franchise : mp ? mp->franchise : 0;
+        if (fr != 2 || replacingStems.count(stemOf(d.c.rig))) continue;
+        const bool creature = d.c.group == "creature";
+        const GalleryEntry* base = baseOf(creature ? 11 : 2);
+        if (!base) continue;
+        // the HOTD2 file families (the user's pack): the agents and the police, the bosses
+        const std::string stem = stemOf(d.c.rig);
+        const int cat = h2Category(stem, creature ? int(kGalCreatures) : int(kGalHumans));
+        GalleryEntry e = *base;
+        e.key = own("h2_" + stem);
+        e.name = own(d.c.name);
+        e.category = cat;
+        e.where = whereOf(d.c.chapters);
+        chapterOf.push_back(charkind::first(d.c.chapters));
+        e.facts = own(sourceOf(mp, d.mod));
+        e.text = "A HOTD2 model from a mod, drawn on HOTD1's skeleton with its motions.";
+        e.yaw = h2IdleYaw(d.c.rig);
+        e.rigKind = 1, e.rigIndex = int(i);
+        es.push_back(e);
+    }
+    // h2front: the HOTD2 mods' [item]s (their models only: nothing in the game is replaced by them)
+    uint32_t itemId = kGalItemModel;
+    for (const ModPack& p : active)
+        for (const ModPack::ItemDef& it : p.items) {
+            if (!modIsHotd2(p, active)) break;
+            // (a model's ID each: the file, then the steps; e.file holds them one a line, in the IDs' order)
+            std::string ids, files;
+            std::vector<std::string> all{it.file};
+            all.insert(all.end(), it.steps.begin(), it.steps.end());
+            for (const std::string& f : all) {
+                char hex[16];
+                std::snprintf(hex, sizeof hex, "%X", itemId++);
+                ids += std::string(ids.empty() ? "" : " ") + hex;
+                files += std::string(files.empty() ? "" : "\n") + f;
+            }
+            GalleryEntry e{};
+            e.key = own("h2_item_" + stemOf(it.file));
+            e.name = own(it.name);
+            e.category = it.creature ? kGalH2Creatures : kGalH2Items;
+            e.type = -1, e.chapter = 0;
+            e.motions = "";
+            e.where = whereOf(it.chapters);
+            chapterOf.push_back(charkind::first(it.chapters));
+            e.facts = own(sourceOf(&p, p.id));
+            e.text = own(it.text);
+            e.models = own(ids);
+            e.file = own(files);
+            es.push_back(e);
+        }
+    // (the order a section lists them in: by category, then chapter (fe2: HOTD1's order inside its categories), the
+    // mods' own order kept inside)
+    // HOTD2's own first (user 12-24): the recap's bodies (their cards say "(RECAP)") after them; inside each, the cards
+    // with an order = line first, as in Character Select
+    std::vector<std::pair<GalleryEntry, int>> h2;
+    for (size_t i = g_baseEntryCount; i < es.size(); ++i) h2.push_back({es[i], chapterOf[i]});
+    std::stable_sort(h2.begin(), h2.end(), [&](const auto& a, const auto& b) {
+        auto key = [&](const std::pair<GalleryEntry, int>& x) {
+            const GalleryEntry& g = x.first;
+            const int order = g.rigKind == 1 ? chars[size_t(g.rigIndex)].c.order : 0;
+            const bool recap = std::string_view(g.name).find("(RECAP)") != std::string_view::npos;
+            return std::make_tuple(g.category, recap, order > 0 ? order : 1000, charkind::orderKey(0, x.second));
+        };
+        return key(a) < key(b);
+    });
+    for (size_t i = 0; i < h2.size(); ++i) es[g_baseEntryCount + i] = h2[i].first;
 }
 
 GalleryLook galleryLook(int type)
@@ -413,6 +697,11 @@ std::vector<uint32_t> damageModelIds(const std::vector<uint8_t>& rom, int type)
             if (const uint32_t m = romU32(rom, kPartReplacement + uint32_t(type) * 0x200 + c * 0x20 + s * 4); m > kNoModel && m < 0x2000)
                 ids.push_back(m);
     if (const uint32_t m = dkillerParentModel(type)) ids.push_back(m);
+    if (type == 64) ids.push_back(kHermitFlyHeadModel);   // (the Hermit Fly Head mod's)
+    if (cutGoreType(type)) {
+        ids.push_back(kStumpRight), ids.push_back(kStumpLeft);
+        for (uint32_t id = 0x7A0; id <= 0x7BE; ++id) ids.push_back(id);   // (Simon's: cut_wounds.cpp)
+    }
     return ids;
 }
 
@@ -439,6 +728,13 @@ constexpr int kArcadeYellow = 0xF0D000;
 
 } // namespace
 
+void galleryBloodColor(GalleryBlood& gb, int code)
+{
+    const bool custom = (code & PcConfig::kBloodCustom) != 0;
+    gb.color = custom ? 5 : std::clamp(code, 0, 4);
+    if (custom) gb.rgb = code & 0xFFFFFF;
+}
+
 const char* galleryBloodColorName(int c)
 {
     static const char* const kNames[6] = {"Red", "Green", "Blue", "Purple", "Yellow", "Custom"};
@@ -459,6 +755,16 @@ const char* galleryCreatureBloodName(int c)
     static const char* const kNames[3] = {"Own Color Each", "Rainbow Cycle", "Off"};
     return kNames[std::clamp(c, 0, 2)];
 }
+std::vector<std::pair<uint32_t, std::string>> galleryItemModels(const GalleryEntry& e)
+{
+    std::vector<std::pair<uint32_t, std::string>> out;
+    if (!*e.file) return out;
+    std::istringstream ids(e.models), files(e.file);
+    std::string h, f;
+    while (ids >> h && std::getline(files, f)) out.push_back({uint32_t(std::strtoul(h.c_str(), nullptr, 16)), f});
+    return out;
+}
+
 const char* galleryPartName(int p)
 {
     static const char* const kNames[kGalleryParts] = {"Head", "Right Arm", "Left Arm", "Body", "Legs"};
@@ -473,6 +779,7 @@ bool Gallery::open(const Paths& p, std::string& err)
         if (err.empty()) err = "the gallery needs the arcade files (the creatures' skeletons and motions)";
         return false;
     }
+    charmaker::computeHeadFixes(anim_);   // (makerpolish: Dr. Curien's head, measured from these motions)
     arcade_ = std::make_unique<ArcadeSource>(ArcadeConfig{p.regions, p.dumps, p.texsets, true, false});
     if (!arcade_->available()) arcade_.reset();
     if (!p.pc.empty()) {
@@ -527,6 +834,7 @@ void Gallery::close()
     for (auto& [k, s] : stages_)
         if (s) renderer_.release(*s);
     stages_.clear();
+    dropSubjects();
     failed_.clear();
     xlatRows_.clear();
     renderer_.shutdown();
@@ -540,66 +848,197 @@ void Gallery::close()
     open_ = false;
 }
 
-const StageData* Gallery::stage(Source s, int chapter)
+// a stage's files read and made ready, up to the upload (no GL, nothing of the Gallery's changed: a subject's runs on
+// a worker, gallery_subject.cpp)
+std::unique_ptr<StageData> Gallery::prepareStage(Source s, int chapter, AssetSource* src, ArcadeSource* arc, const Subject* one) const
 {
-    const std::pair<int, int> key{int(s), chapter};
-    if (auto it = stages_.find(key); it != stages_.end()) return it->second.get();
-    if (failed_.count(key)) return nullptr;
-    AssetSource* src = s == Source::Arcade ? static_cast<AssetSource*>(arcade_.get()) : static_cast<AssetSource*>(pc_.get());
-    if (!src) return nullptr;
-    // every entry of this chapter at once (one stage load per chapter and source)
+    // every entry of this chapter at once (one stage load per chapter and source); a subject: it alone
+    std::vector<const GalleryEntry*> list;
+    if (one) list.push_back(&one->entry);
+    else
+        for (const GalleryEntry& e : galleryEntries())
+            if (entryChapter(e) == chapter) list.push_back(&e);
     std::vector<uint32_t> ids;
     std::vector<ArcadeSource::SkinRequest> skins;
-    for (const GalleryEntry& e : galleryEntries())
-        if (entryChapter(e) == chapter && e.type >= 0 && e.type < anim_.typeCount()) {
+    for (const GalleryEntry* ep : list)
+        if (const GalleryEntry& e = *ep; e.type >= 0 && e.type < anim_.typeCount()) {
             for (const SkeletonNode& n : anim_.skeleton(e.type).nodes)
                 if (n.model) ids.push_back(n.model);
             // the models body_part_draw_hook draws in a part's place or with it (wings, veins, eyes, the gun, the coat)
             for (uint32_t id : partDrawExtraModels(e.type)) ids.push_back(id);
             // gallery dismemberment: its damage models (part_replacement; the PC files have the same IDs)
             for (uint32_t id : damageModelIds(anim_.maincpu(), e.type)) ids.push_back(id);
+            if (e.type == 12) ids.push_back(kBentleyHead);
+            for (const int d : cutWoundDonors(e.type)) {   // (whose wounds he takes: his whole parts and his damage models)
+                for (const SkeletonNode& n : anim_.skeleton(d).nodes)
+                    if (n.model) ids.push_back(n.model);
+                for (uint32_t id : damageModelIds(anim_.maincpu(), d)) ids.push_back(id);
+            }
             // the generated skin (the bellies: skin_draw, arcade only; the PC draws its parts as they are)
             ArcadeSource::Skin sk;
-            if (s == Source::Arcade && arcade_->skinInfo(e.type, sk, 0)) skins.push_back({kSkinKey + uint32_t(e.type), e.type, 0});
-        } else if (entryChapter(e) == chapter && e.type < 0) {   // still models (items, props, the cut head)
+            if (s == Source::Arcade && arc->skinInfo(e.type, sk, 0)) skins.push_back({kSkinKey + uint32_t(e.type), e.type, 0});
+        } else if (e.type < 0) {   // still models (items, props, the cut head)
             std::istringstream ms(e.models);
-            for (std::string h; ms >> h;) ids.push_back(uint32_t(std::strtoul(h.c_str(), nullptr, 16)));
+            for (std::string h; ms >> h;) {
+                const uint32_t id = uint32_t(std::strtoul(h.c_str(), nullptr, 16));
+                if (id != kTypewriterModel && !*e.file) ids.push_back(id);   // (twgallery: not a game model; typewriterAddModel adds it below)
+                if (id == kGunOnlyKey) ids.push_back(kPlayerGunHand), ids.push_back(kPlayerEmptyHand);   // (made from these)
+            }
         }
     // pmfix2: the PC Mode extras without an entry of their own (Researcher (5) / (6), Dr. Curien (Dead): makePortrait)
-    for (int t : {22, 49, 78})
+    std::vector<int> also = one ? std::vector<int>{} : std::vector<int>{22, 49, 78};
+    if (chapter == 3 && !one)   // charmaker: the maker's preview draws any roster body's parts from Chapter 4's stage (setCustom)
+        for (const charmaker::Body& b : charmaker::bodies()) also.push_back(b.type);
+    for (int t : also)
         if (t < anim_.typeCount()) {
             for (const SkeletonNode& n : anim_.skeleton(t).nodes)
                 if (n.model) ids.push_back(n.model);
+            if (chapter == 3) for (uint32_t id : partDrawExtraModels(t)) ids.push_back(id);   // (charmaker: the coat, the gun hand)
             ArcadeSource::Skin sk;
-            if (s == Source::Arcade && arcade_->skinInfo(t, sk, 0)) skins.push_back({kSkinKey + uint32_t(t), t, 0});
+            if (s == Source::Arcade && arc->skinInfo(t, sk, 0)) skins.push_back({kSkinKey + uint32_t(t), t, 0});
+            if (s == Source::Arcade && chapter == 3 && arc->skinInfo(t, sk, 1)) skins.push_back({kSkinKey + 100 + uint32_t(t), t, 1});   // creator: Sophie's skirt between her thighs
         }
+    // twgallery: a model pack that draws one of the stage's own models as the typewriter (id = totd-typewriter, file = game:<id>)
+    // needs that model loaded too (play has the whole stage; the Gallery only the models it asks for)
+    for (const GalleryEntry* ep : list)
+        if (const GalleryEntry& e = *ep; e.type < 0 && std::strtoul(e.models, nullptr, 16) == kTypewriterModel)
+            for (const ModPack& p : (one ? one->view : texturePacks().active()))
+                for (const ModPack::ModelRepl& r : p.modelRepls)
+                    if (r.id == kTypewriterModel && r.gameId && (p.targets & r.targets & (s == Source::PC ? 1 : 2))) ids.push_back(r.gameId);
     for (const Backdrop& b : kBackdrops)   // the skies of this chapter
-        if (b.chapter == chapter)
+        if (b.chapter == chapter && !one)
             for (uint32_t id : b.ids) ids.push_back(id);
     // gallery blood: the blood burst's and the drip's frames (blood_burst 0x44EF0: 7..0x23; blood_drip 0x44E70: 0x46B..0x4A3)
     for (uint32_t id = kBurstFirst; id <= kBurstLast; ++id) ids.push_back(id);
+    if (one && one->blood) ids.push_back(6);   // (the pool is made from it)
     for (uint32_t id = kDripFirst; id <= kDripLast; ++id) ids.push_back(id);
     src->requestModels(chapter, ids);
-    if (s == Source::Arcade) arcade_->requestSkins(chapter, skins);
-    const uint64_t t0 = SDL_GetTicks();
+    if (s == Source::Arcade) arc->requestSkins(chapter, skins);
     std::string err;
     std::unique_ptr<StageData> sd = src->loadStage(chapter, err);
     if (!sd) {
         SDL_Log("gallery: %s Chapter %d: %s", sourceName(s), chapter + 1, err.c_str());
+        return nullptr;
+    }
+    cutWoundsAddModels(*sd);
+    // twgallery: the Typing of the Dead 0 typewriter's mesh (typewriter.cpp's loader) in the stage that holds its entry, before
+    // the upload (a model pack with id = totd-typewriter replaces it there, as in play)
+    for (const GalleryEntry* ep : list)
+        if (ep->type < 0 && std::strtoul(ep->models, nullptr, 16) == kTypewriterModel) typewriterAddModel(*sd);
+    // h2front: the mods' [item]s: a slot per model with its box (the framing); the file's own mesh is built over it at the upload
+    for (const GalleryEntry* ep : list)
+        if (const GalleryEntry& e = *ep; *e.file) {
+          for (const auto& [id, file] : galleryItemModels(e)) {
+            ImportModel im;
+            std::string ierr;
+            if (!readGltf(file, im, ierr) || im.tris.empty()) {
+                SDL_Log("gallery: item %s: %s", e.name, ierr.c_str());
+                continue;
+            }
+            Model& m = sd->models[id];
+            m.key = id, m.name = "item";
+            Mesh me;
+            me.textureSet = s == Source::PC ? 0 : -1, me.variant = -1;
+            me.vertices.assign(3, Vertex{});
+            m.meshes.push_back(std::move(me));
+            for (int k = 0; k < 3; ++k) m.boundsMin[k] = 1e30f, m.boundsMax[k] = -1e30f;
+            for (const ImportModel::Tri& t : im.tris)
+                for (int c = 0; c < 3; ++c)
+                    for (int k = 0; k < 3; ++k) m.boundsMin[k] = std::min(m.boundsMin[k], t.p[c][k]), m.boundsMax[k] = std::max(m.boundsMax[k], t.p[c][k]);
+          }
+        }
+    // rigchars: the mod characters' rigs' first slots (their meshes made by the mods' build at the upload; the Character
+    // Select cards' pictures pose them: setRigChar)
+    {
+        int charBase = 0;
+        for (const ModPack& p : (one ? one->view : texturePacks().active())) charBase += int(p.rigs.size());
+        for (size_t i = 0; mods && !one && i < modchars::list().size() && charBase + int(i) < kMaxRigs; ++i) {
+            Model& m = sd->models[rigKey(charBase + int(i), 0)];
+            m.key = rigKey(charBase + int(i), 0);
+            m.name = "rig";
+        }
+        // gallery3: the replacing rigs the HOTD2 entries of this chapter's stage draw (only those: a big pack's ~90 rigs ran
+        // the stage's picture keys out in the game, rigswap.cpp addSlots)
+        for (const GalleryEntry* ep : list)
+            if (const GalleryEntry& e = *ep; mods && e.rigKind == 2 && e.rigIndex >= 0 && e.rigIndex < kMaxRigs) {
+                Model& m = sd->models[rigKey(e.rigIndex, 0)];
+                m.key = rigKey(e.rigIndex, 0);
+                m.name = "rig";
+            }
+    }
+    if (one && one->blood) hotd2fxAddModels(*sd);   // (the pool under him)
+    for (auto& [k, m] : sd->models) markCoplanarLayers(m);
+    return sd;
+}
+
+const StageData* Gallery::stage(Source s, int chapter)
+{
+    if (subject_) return subjectStage(s, chapter);   // (gallery_subject.cpp: one model with its own mods, a stage of its own)
+    const std::pair<int, int> key{int(s), chapter};
+    if (auto it = stages_.find(key); it != stages_.end()) return it->second.get();
+    if (failed_.count(key)) return nullptr;
+    AssetSource* src = s == Source::Arcade ? static_cast<AssetSource*>(arcade_.get()) : static_cast<AssetSource*>(pc_.get());
+    if (!src) return nullptr;
+    const uint64_t t0 = SDL_GetTicks();
+    std::unique_ptr<StageData> sd = prepareStage(s, chapter, src, arcade_.get(), nullptr);
+    if (!sd) {
         failed_.insert(key);
         return nullptr;
     }
-    for (auto& [k, m] : sd->models) markCoplanarLayers(m);
-    renderer_.upload(*sd);
+    if (mods && ownHotd1 && std::any_of(texturePacks().active().begin(), texturePacks().active().end(), [](const ModPack& p) { return modIsHotd2(p, texturePacks().active()); })) {
+        // h2front (user 2026-12-22: "hotd2 modpack should not affect the hotd1 gallery side. only the other mods do"): the
+        // HOTD2 mods' pictures and models are left out of the Gallery's stages; their rigs stay (the HOTD2 section draws them,
+        // numbered over every On mod's), and the other mods change the HOTD1 side as before
+        std::vector<ModPack> view = texturePacks().active();
+        for (ModPack& p : view)
+            if (modIsHotd2(p, texturePacks().active())) p.pngs.clear(), p.rules.clear(), p.objs.clear(), p.modelRepls.clear();
+        for (const GalleryEntry& e : galleryEntries())   // (their [item]s are the section's own)
+            for (ModPack& p : view)
+                for (const auto& [id, file] : galleryItemModels(e))
+                    if (std::any_of(p.items.begin(), p.items.end(), [&](const ModPack::ItemDef& it) {
+                            return it.file == file || std::find(it.steps.begin(), it.steps.end(), file) != it.steps.end();
+                        })) {
+                        ModPack::ModelRepl r;
+                        r.id = id, r.file = file;
+                        p.modelRepls.push_back(r);
+                    }
+        TexturePacks own;
+        own.setActive(std::move(view));
+        renderer_.upload(*sd, own.build(*sd));
+    } else if (mods) renderer_.upload(*sd);
+    else renderer_.upload(*sd, StageReplacements{});   // (menulag: the game's own models only)
+    finishStage(s, chapter, *sd);
+    SDL_Log("gallery: %s Chapter %d loaded (%zu models, %llu ms)", sourceName(s), chapter + 1, sd->models.size(),
+            (unsigned long long)(SDL_GetTicks() - t0));
+    return (stages_[key] = std::move(sd)).get();
+}
+
+// after the upload: the parts' corners kept, the CPU's copies freed
+void Gallery::finishStage(Source s, int chapter, StageData& stage)
+{
+    StageData* const sd = &stage;
+    std::vector<int> also = {22, 49, 78};
+    for (const charmaker::Body& b : charmaker::bodies()) also.push_back(b.type);
+    also.erase(std::remove_if(also.begin(), also.end(), [&](int t) { return t >= anim_.typeCount(); }), also.end());
+    if (chapter == 3 && !subject_)   // creator: the roster's parts' corners kept (the exact framing of the page's character and photographs)
+        for (int t : [&] { std::vector<int> v(also.begin(), also.end()); v.push_back(charmaker::kMagicianType); return v; }()) {
+            std::vector<uint32_t> part = partDrawExtraModels(t);
+            for (const SkeletonNode& n : anim_.skeleton(t).nodes) part.push_back(n.model);
+            for (uint32_t id : part) {
+                const auto it = sd->models.find(id);
+                if (!id || it == sd->models.end() || corners_.count({int(s), id})) continue;
+                std::set<std::array<float, 3>> seen;
+                for (const Mesh& me : it->second.meshes)
+                    for (const Vertex& v : me.vertices) seen.insert({v.pos[0], v.pos[1], v.pos[2]});
+                corners_[{int(s), id}].assign(seen.begin(), seen.end());
+            }
+        }
     for (auto& [k, m] : sd->models)   // (the GPU has them; GameView frees its copies the same way)
         for (Mesh& me : m.meshes) me.releaseVertices();
     for (TextureSet& ts : sd->textureSets) {
         std::vector<std::vector<uint8_t>>().swap(ts.layers);
         std::vector<std::vector<uint8_t>>().swap(ts.layersBrown);
     }
-    SDL_Log("gallery: %s Chapter %d loaded (%zu models, %llu ms)", sourceName(s), chapter + 1, sd->models.size(),
-            (unsigned long long)(SDL_GetTicks() - t0));
-    return (stages_[key] = std::move(sd)).get();
 }
 
 void Gallery::select(int i)
@@ -607,6 +1046,10 @@ void Gallery::select(int i)
     const int n = count();
     index_ = ((i % n) + n) % n;
     lastInCategory_[size_t(category())] = index_;
+    // twgallery: an entry that spins (the typewriter) turns the slow turn on; the player's own setting comes back after it
+    if (galleryEntries()[size_t(index_)].spin && !spinForced_) autoTurnBefore_ = autoTurn, spinForced_ = true, autoTurn = true;
+    else if (!galleryEntries()[size_t(index_)].spin && spinForced_) spinForced_ = false, autoTurn = autoTurnBefore_;
+    rigFromEntry(galleryEntries()[size_t(index_)]);   // gallery3: a HOTD2 entry's rig
     pick();
     damageInit();   // (gallery dismemberment: the type's tables, every part whole; not in pick: the portraits pick others)
     resetView();
@@ -671,6 +1114,19 @@ void Gallery::selectCategory(int c)
             select(int(i));
             return;
         }
+}
+
+// gallery3: the other section (HOTD1 / HOTD2): its last-seen entry, else its first category's first
+void Gallery::selectSection(int s)
+{
+    const std::vector<int> cats = galleryCategoriesOf(s == 0 ? 0 : 1);
+    if (cats.empty()) return;
+    for (int c : cats)
+        if (const int last = lastInCategory_[size_t(c)]; last >= 0 && last < count()) {
+            selectCategory(c);
+            return;
+        }
+    selectCategory(cats.front());
 }
 
 void Gallery::cycleBackground(int dir)
@@ -742,6 +1198,7 @@ void Gallery::pick()
     motion_ = 0;
     frame_ = 1;
     framed_ = false;
+    clip_ = 0, clipT_ = 0;   // galanim
     if (e.type < 0) {   // still models: the steps
         std::istringstream ms(e.models);
         for (std::string h; ms >> h;) motions_.push_back(int(std::strtoul(h.c_str(), nullptr, 16)));
@@ -772,10 +1229,34 @@ void Gallery::pick()
     std::stable_sort(motions_.begin(), motions_.end(), [&](int a, int b) {
         return kindOrder(motionKind(anim_.motionName(a))) < kindOrder(motionKind(anim_.motionName(b)));
     });
+    if (const char* calm = subject_ && !subject_->motion.empty() ? subject_->motion.c_str() : h1IdleMotion(e.type))   // (game/h2idle.h: not an attack pose first)
+        for (int m : all)
+            if (anim_.motionName(m).rfind(calm, 0) == 0) {
+                motions_.erase(std::remove(motions_.begin(), motions_.end(), m), motions_.end());
+                motions_.insert(motions_.begin(), m);
+                break;
+            }
+}
+
+// galanim: a HOTD2 rig's own clips (game/gallery_clips.h): the shown entry's rig has clips; and they are shown (the
+// Animations row on HOTD2 (own); the Select cards' pictures stay on HOTD1's motions)
+bool Gallery::hasOwnClips() const
+{
+    return rigChar_ >= 0 && (entryNow().rigKind > 0 || rigKind_ == 3) && galleryOwnClips(rigModel_.skin.get(), kGalAnimOwn);   // (3: the Creator's mix)
+}
+
+bool Gallery::ownClips() const
+{
+    return !portraitOn_ && !(subject_ && !subject_->motion.empty()) && hasOwnClips() && galleryOwnClips(rigModel_.skin.get(), animations);
 }
 
 void Gallery::nextMotion(int dir)
 {
+    if (ownClips()) {   // galanim: the rig's next clip, from its start
+        clip_ = galleryStepClip(clip_, dir, int(rigModel_.skin->clips.size()));
+        clipT_ = 0;
+        return;
+    }
     if (motions_.empty()) return;
     const int n = int(motions_.size());
     motion_ = ((motion_ + dir) % n + n) % n;
@@ -788,7 +1269,7 @@ void Gallery::turn(float dyaw, float dpitch)
 {
     wantYaw_ += dyaw;
     wantPitch_ = std::clamp(wantPitch_ + dpitch, -1.3f, 1.3f);
-    if (dyaw != 0) autoTurn = false;
+    if (dyaw != 0) autoTurn = false, sway = false;
 }
 
 void Gallery::turnNow(float dyaw, float dpitch)
@@ -805,10 +1286,15 @@ void Gallery::resetView()
     // facing the camera (still models: their front, GalleryEntry::yaw / pitch); from where the view is now, the
     // shorter way round (the eased turn)
     const GalleryEntry& e = galleryEntries()[size_t(index_)];
-    const float twoPi = 6.2831853f, front = 3.14159265f + e.yaw * 3.14159265f / 180.0f;
+    const float twoPi = 6.2831853f, front = 3.14159265f + (e.yaw + customFront_) * 3.14159265f / 180.0f;
     wantYaw_ = front + twoPi * std::round((yaw_ - front) / twoPi);
     wantPitch_ = e.pitch != 0 ? e.pitch * 3.14159265f / 180.0f : -0.12f;
-    wantDist_ = 1;
+    if (e.spin) {   // testing: HOTD_GALLERY_TW="<yaw>,<pitch>" (degrees) replaces the typewriter's first view
+        float ty = 0, tp = 0;
+        if (const char* env = std::getenv("HOTD_GALLERY_TW"); env && std::sscanf(env, "%f,%f", &ty, &tp) == 2)
+            wantYaw_ = 3.14159265f + ty * 3.14159265f / 180.0f, wantPitch_ = tp * 3.14159265f / 180.0f;
+    }
+    wantDist_ = e.spin ? 0.75f : 1.0f;   // (twgallery: the spinning prop, the typewriter, is flat: it starts nearer)
     wantPanX_ = wantPanY_ = 0;   // (gallery3: the slow turn stays as the player set it)
 }
 
@@ -1092,11 +1578,12 @@ void Gallery::makeThumbs(int ww, int wh, int category, int most)
         const bool keepFramed = framed_;
         const std::string keepStatus = status_;
         index_ = i;
+        rigFromEntry(es[size_t(i)]);   // gallery3: a HOTD2 entry's portrait is its rig
         pick();
         yaw_ = 3.14159265f + es[size_t(i)].yaw * 3.14159265f / 180.0f;
         pitch_ = es[size_t(i)].pitch != 0 ? es[size_t(i)].pitch * 3.14159265f / 180.0f : -0.08f;
         // a portrait: the head and chest (items: the whole thing)
-        const bool whole = es[size_t(i)].category == kGalItems;
+        const bool whole = es[size_t(i)].category == kGalItems || es[size_t(i)].category == kGalH2Items;
         dist_ = whole ? 0.92f : 0.5f, panX_ = 0, panY_ = whole ? 0.0f : 0.32f;
         light = 0;
         const int w = 2 * kThumbW, h = 2 * kThumbH;
@@ -1108,6 +1595,7 @@ void Gallery::makeThumbs(int ww, int wh, int category, int most)
             std::vector<uint8_t> px(size_t(w) * h * 4);
             gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
             gl::ReadPixels(0, 0, w, h, gl::RGBA, gl::UNSIGNED_BYTE, px.data());
+            if (rigChar_ >= 0) thumbOverBlack(w, h, 0, 0, px);   // (h2front: as makePortrait)
             out.assign(size_t(kThumbW) * kThumbH * 4, 0);
             const bool shadow = es[size_t(i)].category == kGalCut;   // (cut content: a silhouette)
             for (int y = 0; y < kThumbH; ++y)
@@ -1127,6 +1615,7 @@ void Gallery::makeThumbs(int ww, int wh, int category, int most)
                 }
         }
         index_ = keepIndex, motion_ = keepMotion, background = keepBg, light = keepLight;
+        rigFromEntry(es[size_t(keepIndex)]);   // gallery3: the shown entry's own rig again
         motions_ = keepMotions;
         frame_ = keepFrame, std::copy_n(keepC, 3, center_), radius_ = keepR, halfH_ = keepH;
         yaw_ = keepView[0], pitch_ = keepView[1], dist_ = keepView[2], wantYaw_ = keepView[3], wantPitch_ = keepView[4];
@@ -1138,7 +1627,271 @@ void Gallery::makeThumbs(int ww, int wh, int category, int most)
 
 const GalleryEntry& Gallery::entryNow() const
 {
-    return portraitOn_ ? portraitEntry_ : galleryEntries()[size_t(index_)];
+    return portraitOn_ ? portraitEntry_ : customOn_ ? customEntry_ : subject_ ? subject_->entry : galleryEntries()[size_t(index_)];
+}
+
+void Gallery::setRigChar(int index) { setRig(index >= 0 ? 1 : 0, index); }
+
+// gallery3: a HOTD2 entry shows its own rig; a HOTD1 entry none (the Select cards' pictures set theirs round makePortrait)
+void Gallery::rigFromEntry(const GalleryEntry& e)
+{
+    if (e.rigKind > 0) setRig(e.rigKind, e.rigIndex, e.type);
+    else if (rigKind_ != 0 && !portraitOn_) setRig(0, -1);
+}
+
+void Gallery::setRig(int kind, int index, int bodyType)
+{
+    if (kind <= 0 || index < 0) kind = 0, index = -1;
+    if (kind == rigKind_ && index == (kind ? rigChar_ : -1)) return;
+    rigChar_ = -1;
+    rigKind_ = 0;
+    rigModel_ = rig::RigModel{};
+    rigFits_.clear();
+    rigGames_.clear();
+    rigNodes_.clear();
+    rigShown_.clear();
+    rigFramed_.clear();
+    if (kind == 0) return;
+    rig::RigOptions opt;
+    std::string file, who;
+    float fz = rig::kGameForwardZ;
+    bool noGun = false;
+    if (kind == 1) {
+        const auto& l = modchars::list();
+        if (size_t(index) >= l.size()) return;
+        const ModPack::CharDef& c = l[size_t(index)].c;
+        file = c.rig, who = c.name, noGun = !c.galleryGun;
+        opt.scale = c.opt.scale;
+        std::copy(c.opt.rotation, c.opt.rotation + 3, opt.rotation);
+        opt.joints = c.opt.joints, opt.variants = c.opt.variants, opt.roll = c.opt.roll, opt.fold = c.opt.fold, opt.blend = c.opt.blend, opt.attach = c.opt.attach;
+    } else {   // a replacing [rig]: the index-th of the On mods' rigs; its forward axis as the body it replaces
+        const ModPack::RigRepl* rg = nullptr;
+        int n = 0;
+        for (const ModPack& p : view())
+            for (const ModPack::RigRepl& r : p.rigs)
+                if (n++ == index) rg = &r;
+        if (!rg) return;
+        file = rg->file, who = rg->file;
+        opt.scale = rg->scale;
+        std::copy(rg->rotation, rg->rotation + 3, opt.rotation);
+        opt.joints = rg->joints, opt.variants = rg->variants, opt.roll = rg->roll, opt.fold = rg->fold, opt.blend = rg->blend, opt.attach = rg->attach;
+        rigNodes_ = rg->nodes;
+        if (bodyType >= 0 && bodyType < anim_.typeCount()) fz = rig::buildGameRig(anim_, bodyType).forwardZ;
+    }
+    std::string err;
+    if (!rig::loadRig(file, opt, fz, rigModel_, err)) {
+        SDL_Log("gallery: rig %s: %s", who.c_str(), err.c_str());
+        rigModel_ = rig::RigModel{};
+        return;
+    }
+    if (rigModel_.skin && h2IdleClip(file)) {   // (game/h2idle.h: a creature's walk first, a body's standing idle; the pack page's picture: the idle)
+        auto own = std::make_shared<ImportSkin>(*rigModel_.skin);
+        if (subject_) h2IdleFirst(*own, file), h2WalksNext(*own, file);
+        else h2WalkFirst(*own, file);
+        rigModel_.skin = std::move(own);
+    }
+    if (noGun) {   // h2front: gallery_gun = off: the gun it holds in play (a `gun` node, or a model hung on the hand) not shown
+        ImportModel plain;   // (the file without its attach. models: their triangles come after its own)
+        std::string e2;
+        if (rig::readRigFile(file, {}, plain, e2)) {
+            rigShown_.assign(rigModel_.triRegion.size(), 1);
+            for (size_t t = 0; t < rigShown_.size(); ++t)
+                if (t >= plain.tris.size() || (t < rigModel_.triHeld.size() && rigModel_.triHeld[t])) rigShown_[t] = 0;
+        }
+    }
+    rigKind_ = kind;
+    rigLegCorners_ = rig::legFollowCorners(rigModel_);   // galanim
+    rigChar_ = index;
+}
+
+// creator: a character of a pack's parts, drawn through those characters' meshes over a standing person's / zombie's pose
+// (paused too: the Creator opens with the character standing still, and the Magician was seen from his side: user 2027-01-01)
+void Gallery::setCustomFront(float deg)
+{
+    const float d = (deg - customFront_) * 3.14159265f / 180.0f;
+    customFront_ = deg;
+    yaw_ += d, wantYaw_ += d;
+}
+
+void Gallery::setMix(const charmaker::Preset& p, std::shared_ptr<const rig::MixedRig> m)
+{
+    mixPreset_ = p;
+    if (m->model.skin && !m->model.skin->clips.empty())   // (its own idle faces the front; the flying bosses' weak-spot one side-on)
+        swayCenter = m->model.skin->clips.front().name.rfind("still_boss", 0) == 0 ? 90.0f : 0.0f;
+    setCustomFront(swayCenter);
+    if (rigKind_ == 3 && mix_ == m) return;
+    setRig(0, -1);
+    mix_ = std::move(m);
+    rigModel_ = mix_->model;
+    rigLegCorners_.clear();
+    // (no wounds: a character's picture; the gun his top's hand holds in play only where its own card shows it: gallery_gun)
+    int d[rig::kMixSlots];
+    packparts::parts(p, d);
+    const auto& l = modchars::list();
+    const bool gun = d[rig::kMixTop] >= 0 && size_t(d[rig::kMixTop]) < l.size() && l[size_t(d[rig::kMixTop])].c.galleryGun;
+    rigShown_.assign(rigModel_.triRegion.size(), 1);
+    for (size_t t = 0; t < rigShown_.size(); ++t) {
+        const bool held = t < rigModel_.triHeld.size() && rigModel_.triHeld[t];
+        const bool bare = t < rigModel_.triBare.size() && rigModel_.triBare[t];
+        if (rigModel_.triVariant[t] >= 0 || (held && !gun) || (bare && gun)) rigShown_[t] = 0;
+    }
+    rigKind_ = 3, rigChar_ = 0;
+    clip_ = 0, clipT_ = 0;
+}
+
+int Gallery::clipAudit(const std::string& file)
+{
+    std::ofstream f(file), moves(file + ".move"), parts(file + ".parts");
+    parts << "entry\ttriangles\twounds\tdrawn\n";
+    f << "entry\tclip\tat\tlean\tforward\n";
+    moves << "entry\tclip\tlength\thips\tfeet\tlift\tloop\n";
+    int n = 0;
+    for (const GalleryEntry& e : galleryEntries()) {
+        if (!galleryIsHotd2(e.category) || e.rigKind <= 0 || e.type < 0) continue;
+        rigFromEntry(e);
+        const int hips = rigModel_.boneOfRole[rig::kHips], head = rigModel_.boneOfRole[rig::kHead];
+        if (!rigModel_.skin || hips < 0 || head < 0) continue;
+        const rig::Fit fit = rig::fitRig(rigModel_, rig::buildGameRig(anim_, e.type));
+        // <file>.parts: the entry's triangles as loaded, the wound pieces among them, and those of the body drawn (to
+        // compare with the model file's own count: a part missing shows as a number)
+        {
+            size_t wounds = 0;
+            for (int v : rigModel_.triVariant) wounds += v >= 0;
+            const size_t all = rigModel_.corners.size() / 3;
+            size_t shown = all - wounds;
+            if (!rigShown_.empty()) {
+                shown = 0;
+                for (size_t t = 0; t < rigShown_.size(); ++t) shown += rigShown_[t] != 0 && (t >= rigModel_.triVariant.size() || rigModel_.triVariant[t] < 0);
+            }
+            parts << e.key << '\t' << all << '\t' << wounds << '\t' << shown << '\n';
+        }
+        // <file>.move: how much each clip moves (which one is the waiting stance): the hips' ground travel, each foot's
+        // travel from the hips and rise, and the last frame against the first; in the rig's standing hips heights
+        for (const ImportSkin::Clip& c : rigModel_.skin->clips) {
+            const int fl = rigModel_.boneOfRole[rig::kFootL], fr = rigModel_.boneOfRole[rig::kFootR];
+            if (fl < 0 || fr < 0) break;
+            const rig::V3 h0 = rig::clipHips(rigModel_, &c, 0);
+            const float unit = std::max(0.01f, std::fabs(rigModel_.bones[size_t(hips)].rest[1] - rigModel_.bones[size_t(fl)].rest[1])) * fit.k;
+            float travel = 0, feet = 0, lift = 0, loop = 0, first[6] = {}, last[6] = {}, low[2] = {1e30f, 1e30f}, high[2] = {-1e30f, -1e30f};
+            for (int i = 0; i <= 32; ++i) {
+                const float t = c.length * float(i) / 32.0f;
+                std::vector<float> m;
+                rig::poseClip(rigModel_, c, t, rig::clipBody(rigModel_, fit, c), rig::V3{0, 0, 0}, fit.k, m);
+                const rig::V3 h = rig::clipHips(rigModel_, &c, t);
+                travel = std::max(travel, std::hypot(h[0] - h0[0], h[2] - h0[2]) * fit.k / unit);
+                int n = 0;
+                for (int b : {fl, fr}) {
+                    const float* q = &m[size_t(b) * 12];
+                    const rig::V3& r = rigModel_.bones[size_t(b)].rest;
+                    for (int k = 0; k < 3; ++k, ++n) {
+                        last[n] = (q[k * 3] * r[0] + q[k * 3 + 1] * r[1] + q[k * 3 + 2] * r[2] + q[9 + k]) / unit;
+                        if (i == 0) first[n] = last[n];
+                        feet = std::max(feet, std::fabs(last[n] - first[n]));
+                    }
+                    const int s = b == fr;
+                    low[s] = std::min(low[s], last[n - 2]), high[s] = std::max(high[s], last[n - 2]);
+                }
+            }
+            lift = std::max(high[0] - low[0], high[1] - low[1]);
+            for (int n = 0; n < 6; ++n) loop = std::max(loop, std::fabs(last[n] - first[n]));
+            moves << e.key << '\t' << c.name << '\t' << c.length << '\t' << travel << '\t' << feet << '\t' << lift << '\t' << loop << '\n';
+        }
+        for (const ImportSkin::Clip& c : rigModel_.skin->clips)
+            for (int i = 0; i < 4; ++i) {
+                const float t = c.length * float(i) / 3.0f;
+                std::vector<float> m;
+                rig::poseClip(rigModel_, c, t, rig::clipBody(rigModel_, fit, c), rig::V3{0, 0, 0}, fit.k, m);
+                auto at = [&](int b, int k) {
+                    const float* q = &m[size_t(b) * 12];
+                    const rig::V3& r = rigModel_.bones[size_t(b)].rest;
+                    return q[k * 3] * r[0] + q[k * 3 + 1] * r[1] + q[k * 3 + 2] * r[2] + q[9 + k];
+                };
+                const float v[3] = {at(head, 0) - at(hips, 0), at(head, 1) - at(hips, 1), at(head, 2) - at(hips, 2)};
+                const float k = 180.0f / 3.14159265f;
+                f << e.key << '\t' << c.name << '\t' << i << '\t' << std::atan2(std::hypot(v[0], v[2]), v[1]) * k << '\t'
+                  << std::atan2(v[2] * (rig::kGameForwardZ < 0 ? -1.0f : 1.0f), v[1]) * k << '\n';
+                ++n;
+            }
+    }
+    return n;
+}
+
+bool Gallery::rigHeadBox(const float r[3], const float u[3], const float f[3], float out[6]) const
+{
+    const int hb = rigModel_.boneOfRole[rig::kHead];
+    if (hb < 0 || rigPos_.size() < rigModel_.corners.size() * 3) return false;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    const bool own = rigModel_.fileBone.size() == rigModel_.corners.size();
+    for (size_t c = 0; c < rigModel_.corners.size(); ++c) {
+        bool head = own && rigModel_.fileBone[c] == hb;
+        if (!own)
+            for (int k = 0; k < 4; ++k) head |= rigModel_.corners[c].j[k] == hb && rigModel_.corners[c].w[k] > 0.5f;
+        if (!head || (c / 3 < rigModel_.triVariant.size() && rigModel_.triVariant[c / 3] >= 0)) continue;   // (no wound's piece)
+        const float* p = &rigPos_[c * 3];
+        const float v[3] = {r[0] * p[0] + r[1] * p[1] + r[2] * p[2], u[0] * p[0] + u[1] * p[1] + u[2] * p[2], f[0] * p[0] + f[1] * p[1] + f[2] * p[2]};
+        for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], v[k]), hi[k] = std::max(hi[k], v[k]);
+    }
+    if (hi[1] <= lo[1]) return false;
+    out[0] = lo[1], out[1] = hi[1], out[2] = (lo[0] + hi[0]) / 2, out[3] = (lo[2] + hi[2]) / 2, out[4] = hi[0] - lo[0], out[5] = hi[2] - lo[2];
+    return true;
+}
+
+void Gallery::setCustom(const charmaker::Preset* p)
+{
+    if (!p || !(p->packed() || mixing_)) setCustomFront(0);
+    if (!p) {
+        if (rigKind_ == 3) setRig(0, -1);
+        if (customOn_) customOn_ = false, pick();
+        return;
+    }
+    if (p->packed()) {   // creator: a pack's parts (not here: the plain body it stands on)
+        const charmaker::Preset q = charmaker::sanitized(*p);
+        const auto m = packparts::mixed(q);
+        charmaker::Preset stand;
+        stand.body = q.group() == charmaker::kCreature ? 11 : 2;
+        std::fill(stand.part, stand.part + charmaker::kSlots, stand.body);
+        if (!m) return setCustom(&stand);   // (not packed: its front too)
+        mixing_ = true;
+        setCustom(&stand);
+        mixing_ = false;
+        return setMix(q, m);
+    }
+    if (rigKind_ == 3 && !mixing_) setRig(0, -1), framed_ = false;
+    const charmaker::Preset q = charmaker::drawn(charmaker::sanitized(*p));
+    // creator: the sizes no longer frame it again (the camera backed off by what Height added: the slider showed nothing)
+    const bool again = !customOn_ || q.body != custom_.body;
+    if (!again && !std::equal(q.part + charmaker::kSlotHead, q.part + charmaker::kSlots, custom_.part + charmaker::kSlotHead))
+        framed_ = false;   // (another head / top / bottom: its box)
+    custom_ = q;
+    customOn_ = true;
+    swayCenter = q.special == charmaker::kMagician ? 0.0f : q.group() == charmaker::kFemale ? -20.0f : -40.0f;   // (makerpolish: the stance's front)
+    if (!again) return;
+    // the body's own entry's motions (its idle first); Chapter 4's stage: every texture area a part may need
+    customEntry_ = {};
+    for (const GalleryEntry& g : galleryEntries())
+        if (g.type == q.body && !galleryIsHotd2(g.category)) customEntry_ = g;
+    customEntry_.key = "custom";
+    customEntry_.name = "Custom";
+    customEntry_.type = q.body;
+    customEntry_.chapter = 3;
+    // (a standing pose first: the players' stand for the people, the zombies' stance; then the body's own)
+    // (the people's standing pose is the players' stand; a creature has its own entry's motions, its idle first)
+    if (q.special == charmaker::kMagician) customEntry_.motions = "MO_boss4";
+    else if (q.group() != charmaker::kCreature) customEntry_.motions = "MO_p_l_tomari MO_p_ MO_s_";
+    pick();
+}
+
+// the picture just read into px (w x h, the key colour round the model) again over black: the model's pixels get these colours
+void Gallery::thumbOverBlack(int w, int h, int x, int y, std::vector<uint8_t>& px)
+{
+    thumbMode_ = thumbBlack_ = true;
+    draw(w, h, x, y, w, h);
+    thumbMode_ = thumbBlack_ = false;
+    std::vector<uint8_t> b(px.size());
+    gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
+    gl::ReadPixels(x, y, w, h, gl::RGBA, gl::UNSIGNED_BYTE, b.data());
+    for (size_t i = 0; i + 3 < px.size(); i += 4)
+        if (!(px[i] > 240 && px[i + 1] < 16 && px[i + 2] > 240)) std::copy_n(&b[i], 3, &px[i]);
 }
 
 bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int h, float yawDeg, float pitchDeg, float dist,
@@ -1156,6 +1909,7 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
     index_ = entry;
     portraitEntry_ = es[size_t(entry)];
     portraitEntry_.type = type;
+    if (customOn_) portraitEntry_.chapter = 3;   // creator: a custom character's parts are all in Chapter 4's stage only (its card lost them)
     if (motions) portraitEntry_.motions = motions;
     // curdead (user 2026-10-30: "why does Dr. Curien (Dead) look like that?"): the arcade look's texture area must be
     // in the stage it is drawn from. Dr. Curien (Dead) (78) has no entry: drawn as another's (Chapter 1's), whose stage
@@ -1185,6 +1939,8 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
     light = 0;
     if (portraitHead.on && !motions_.empty())   // portraits2: the motion's frame
         frame_ = float(std::clamp(portraitHead.frame, 1, std::max(1, anim_.motionFrames(motions_.front()))));
+    else if (portraitFrame > 1 && !motions_.empty())
+        frame_ = float(std::clamp(portraitFrame, 1, std::max(1, anim_.motionFrames(motions_.front()))));
     const int rw = 2 * w, rh = 2 * h;   // (drawn at twice the size, 2 x 2 down: smooth edges)
     // its own framebuffer (not the window's: a hidden or covered window's pixels cannot be read back, and the menu may
     // have another framebuffer bound when this runs)
@@ -1214,6 +1970,10 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
         px.resize(size_t(rw) * rh * 4);
         gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
         gl::ReadPixels(0, 0, rw, rh, gl::RGBA, gl::UNSIGNED_BYTE, px.data());
+        // h2front (user 2026-12-22: "the emperor is pink in the character select"): a rig with see-through or added parts (the
+        // Emperor's whole body is drawn added) took the key colour behind them into its picture: drawn once more over black for
+        // the colours; the first picture only says where the model is
+        if (rigChar_ >= 0) thumbOverBlack(rw, rh, 0, 0, px);
     }
     gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
     gl::DeleteFramebuffers(1, &fbo);
@@ -1224,7 +1984,7 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
                 int sum[4] = {};
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < (oneSample ? 1 : 4); ++k) {
                     const uint8_t* p = &px[(size_t(rh - 1 - (2 * y + (k >> 1))) * rw + size_t(2 * x + (k & 1))) * 4];
                     if (p[0] > 240 && p[1] < 16 && p[2] > 240) continue;   // (the key colour round the model)
                     sum[0] += p[0], sum[1] += p[1], sum[2] += p[2], sum[3] += 255;
@@ -1233,7 +1993,7 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
                 if (!n) continue;
                 uint8_t* o = &rgba[(size_t(y) * w + size_t(x)) * 4];
                 for (int c = 0; c < 3; ++c) o[c] = uint8_t(sum[c] / n);
-                o[3] = uint8_t(sum[3] / 4);
+                o[3] = uint8_t(oneSample ? 255 : sum[3] / 4);
             }
     }
     portraitOn_ = false;
@@ -1245,6 +2005,69 @@ bool Gallery::makePortrait(int type, int entry, const char* motions, int w, int 
     framed_ = keepFramed;
     status_ = keepStatus;
     return ok;
+}
+
+bool Gallery::makeWorld(int bg, int w, int h, float yawDeg, float pitchDeg, int blur, std::vector<uint8_t>& rgba)
+{
+    rgba.clear();
+    if (!open_ || bg <= 0 || bg >= kBackdropCount || w <= 0 || h <= 0) return false;
+    const int keepBg = background;
+    const float keepYaw = yaw_, keepPitch = pitch_, keepDist = dist_, keepX = panX_, keepY = panY_;
+    const bool keepOver = overlay, keepStage = reStage, keepFramed = framed_;
+    background = bg, overlay = reStage = false, worldOnly_ = true;
+    yaw_ = 3.14159265f + yawDeg * 3.14159265f / 180.0f, pitch_ = pitchDeg * 3.14159265f / 180.0f, dist_ = 1, panX_ = panY_ = 0;
+    gl::GLuint fbo = 0, color = 0, depth = 0;
+    gl::GenFramebuffers(1, &fbo);
+    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+    gl::GenTextures(1, &color);
+    gl::BindTexture(gl::TEXTURE_2D, color);
+    gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8, w, h, 0, gl::RGBA, gl::UNSIGNED_BYTE, nullptr);
+    gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, color, 0);
+    gl::GenRenderbuffers(1, &depth);
+    gl::BindRenderbuffer(gl::RENDERBUFFER, depth);
+    gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, w, h);
+    gl::FramebufferRenderbuffer(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::RENDERBUFFER, depth);
+    bool ok = gl::CheckFramebufferStatus(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        const std::string was = status_;
+        draw(w, h, 0, 0, w, h);
+        ok = status_.empty();
+        status_ = was;
+    }
+    std::vector<uint8_t> px(size_t(w) * size_t(h) * 4);
+    if (ok) {
+        gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
+        gl::ReadPixels(0, 0, w, h, gl::RGBA, gl::UNSIGNED_BYTE, px.data());
+    }
+    gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+    gl::DeleteFramebuffers(1, &fbo);
+    gl::DeleteRenderbuffers(1, &depth);
+    gl::DeleteTextures(1, &color);
+    background = keepBg, overlay = keepOver, reStage = keepStage, worldOnly_ = false, framed_ = keepFramed;
+    yaw_ = keepYaw, pitch_ = keepPitch, dist_ = keepDist, panX_ = keepX, panY_ = keepY;
+    if (!ok) return false;
+    rgba.resize(px.size());
+    for (int y = 0; y < h; ++y)
+        std::copy_n(&px[size_t(h - 1 - y) * size_t(w) * 4], size_t(w) * 4, &rgba[size_t(y) * size_t(w) * 4]);
+    // three box blurs, across then down: near a Gaussian
+    for (int pass = 0; pass < 6 && blur > 0; ++pass) {
+        const bool across = pass % 2 == 0;
+        const int n = across ? w : h, lines = across ? h : w, step = across ? 4 : w * 4;
+        std::vector<int> line(static_cast<size_t>(n));
+        for (int l = 0; l < lines; ++l)
+            for (int c = 0; c < 3; ++c) {
+                uint8_t* p = &rgba[size_t(across ? l * w * 4 : l * 4) + size_t(c)];
+                for (int i = 0; i < n; ++i) line[size_t(i)] = p[i * step];
+                int sum = 0;
+                for (int i = -blur; i <= blur; ++i) sum += line[size_t(std::clamp(i, 0, n - 1))];
+                for (int i = 0; i < n; ++i) {
+                    p[i * step] = uint8_t(sum / (2 * blur + 1));
+                    sum += line[size_t(std::min(i + blur + 1, n - 1))] - line[size_t(std::max(i - blur, 0))];
+                }
+            }
+    }
+    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+    return true;
 }
 
 // the bosses' intro cards (the type and the weak point): the arcade sprites the boss tasks place on the HUD layer
@@ -1353,6 +2176,11 @@ void Gallery::update(float dt)
         yaw_ += dt * 0.5f;
         wantYaw_ += dt * 0.5f;
     }
+    if (sway && !autoTurn) {   // (makerpolish: 35 degrees each side of the front, about 10 s a sway)
+        swayTime += dt;
+        wantYaw_ = 3.14159265f + swayCenter * 0.017453293f + 0.6f * std::sin(swayTime * 0.6f);
+        wantDist_ = 0.87f;   // (user 12-22 "bigger live preview": the character fills more of its box; a body change resets the view)
+    }
     // smooth: the view eases to the wanted angles and distance (about 90 % of the way in a quarter second)
     const float k = 1.0f - std::exp(-dt * 10.0f);
     yaw_ += (wantYaw_ - yaw_) * k;
@@ -1362,7 +2190,10 @@ void Gallery::update(float dt)
     panY_ += (wantPanY_ - panY_) * k;
     fadeIn_ = std::min(1.0f, fadeIn_ + dt / 0.28f);
     tick_ += dt * 60.0f;   // the game's frame counter for the hook models (wings, eyes, veins, the saw)
-    if (!motions_.empty() && playing && entryNow().type >= 0) {
+    if (playing && ownClips()) {   // galanim: the rig's own clip, looping, at its own rate x clipSpeed
+        const ImportSkin::Clip& c = rigModel_.skin->clips[size_t(std::clamp(clip_, 0, int(rigModel_.skin->clips.size()) - 1))];
+        clipT_ = galleryClipAdvance(clipT_, dt, clipSpeed, c.length);
+    } else if (!motions_.empty() && playing && entryNow().type >= 0) {
         const int frames = std::max(1, anim_.motionFrames(motions_[size_t(motion_)]));
         frame_ = std::fmod(frame_ - 1 + dt * 60.0f, float(frames)) + 1;
     }
@@ -1378,12 +2209,22 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
     if (!thumbMode_) lastH_ = h;
     const GalleryEntry& e = entryNow();
     const int chapter = entryChapter(e);
+    drawnSubject_.clear();
     const StageData* sd = stage(source_, chapter);
+    if (sd && subject_) drawnSubject_ = subject_->sig;
     if (!sd) {
+        if (subject_ && job_) return;   // (still being read: nothing, not another model)
         status_ = std::string("The ") + sourceName(source_) + " files could not be read for this one";
         return;
     }
     const bool still = e.type < 0;   // items, props: models without a skeleton (motions_ = the steps' object IDs)
+    // game/body_blood.h: while the Gallery's color is the default one, a body with its own blood shows it
+    struct Restore {
+        GalleryBlood& to;
+        GalleryBlood was;
+        ~Restore() { to = was; }
+    } restore{blood_, blood_};
+    blood_ = blood();
     if (motions_.empty() || (!still && e.type >= anim_.typeCount())) {
         status_ = "No skeleton for this one";
         return;
@@ -1398,9 +2239,17 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
     int areaSet = -1;
     for (size_t i = 0; i < sd->textureSets.size(); ++i)
         if (arcade && look.area > 0 && sd->textureSets[i].romArea == look.area) areaSet = int(i);
+    const int woundDonor = !arcade || still ? 0 : e.type == kLubin ? cutStumpDonor(e.type, 1) : cutWoundDonor(e.type);   // (their wounds are another's: in his colors)
+    for (const int whose : woundDonor != 0 ? cutWoundDonors(e.type) : std::vector<int>{})
+        if (!renderer_.hasAltXlat(whose + 1)) {
+            const GalleryLook his = galleryLook(whose);
+            std::vector<uint8_t> xlat;
+            arcade_->colorXlat(his.area, parseColorRows(his.rows ? his.rows : ""), xlat);
+            renderer_.setAltXlat(whose + 1, xlat);
+        }
     bloodRowMask_ = 0;
     if (arcade && areaSet >= 0) {
-        std::string& applied = xlatRows_[{chapter, areaSet}];
+        std::string& applied = xlatRows_[{sd, areaSet}];
         // gallery blood: the look's blood rows in the blood colour (GGSET's lists), the custom colour (and the arcade's
         // yellow) recoloured over them as GameView does
         std::set<int> bloodRows;
@@ -1422,7 +2271,34 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             applied = want;
         }
     }
+    // charmaker: the parts' own looks (each slot's source type: its texture area and colour rows). creator: each type its own
+    // colour table (DrawItem::altXlat = type + 1), so two creatures of one area keep their own colours (before: the first's)
+    std::map<int, int> customSet;   // source type -> its area's texture set (-1 none)
+    if (customOn_ && !still)
+        for (int s = charmaker::kSlotBody; s < charmaker::kSlots; ++s) {
+            int t = s == charmaker::kSlotBody ? custom_.body : custom_.part[s];
+            if (!arcade) t = charmaker::pcStandIn(t);
+            if (customSet.count(t)) continue;
+            const GalleryLook lk = galleryLook(t);
+            int set = -1;
+            for (size_t i = 0; i < sd->textureSets.size(); ++i)
+                if (arcade && lk.area > 0 && sd->textureSets[i].romArea == lk.area) set = int(i);
+            customSet[t] = set;
+            if (set >= 0 && !renderer_.hasAltXlat(t + 1)) {
+                std::vector<uint8_t> xlat;
+                arcade_->colorXlat(lk.area, parseColorRows(lk.rows ? lk.rows : ""), xlat);
+                renderer_.setAltXlat(t + 1, xlat);
+            }
+        }
+    // (a node's source type: the slot of its part class)
+    auto customSource = [&](int node) {
+        if (!customOn_ || still || node < 0 || size_t(node) >= sk.nodes.size()) return e.type;
+        const int src = custom_.part[charmaker::slotOfPart(custom_.group(), anim_.partClass(e.type, sk.nodes[size_t(node)].joint))];
+        return arcade ? src : charmaker::pcStandIn(src);
+    };
     std::vector<uint32_t> models;
+    constexpr int kCaneMotion = 289;   // (MO_kyu_b)
+    int waistAt = -1;   // (creator: the placement of the top's own hips inside the bottom)
     std::vector<int> placedNode;   // placements_[i]'s skeleton node (-1: none)
     std::vector<uint32_t> partModel;   // gallery dismemberment: each node's model now
     std::vector<bool> partGone;        // (a cut part)
@@ -1431,6 +2307,62 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             scratch_.clear();
         else
             anim_.pose(e.type, motion, std::clamp(frame, 1, std::max(1, anim_.motionFrames(motion))), scratch_);
+        if (customOn_ && !still && custom_.part[charmaker::kSlotTop] == 60 && motion != kCaneMotion && kCaneMotion < anim_.motionCount()) {
+            // creator: Dr. Curien's cane arm as his own idle has it (as in play: Runtime::actor_cane_arm): the cane upright in
+            // front of him; on the players' hanging arm it went through the legs
+            std::vector<Xform> own;
+            anim_.pose(60, kCaneMotion, 1, own);
+            int hand = -1;
+            for (size_t n = 0; n < sk.nodes.size(); ++n)
+                if (anim_.partClass(e.type, sk.nodes[n].joint) == 7) hand = int(n);
+            const int fore = hand >= 0 ? sk.nodes[size_t(hand)].parent : -1, upper = fore >= 0 ? sk.nodes[size_t(fore)].parent : -1;
+            if (upper > 0 && sk.nodes[size_t(upper)].parent >= 0 && own.size() == scratch_.size())
+                for (const int n : {upper, fore, hand}) {
+                    const size_t p = size_t(sk.nodes[size_t(n)].parent);
+                    scratch_[size_t(n)] = scratch_[p] * (inverse(own[p]) * own[size_t(n)]);
+                }
+        }
+        // the Burner's feet (user 12-27: broken in the Creator): his foot models are turned the other way round from the
+        // zombies', so in the zombies' stance they point backwards; his legs' two foot joints as his own chainsaw set
+        // has them (frame 1), against the shin
+        if (const int legs = customOn_ ? custom_.part[charmaker::kSlotBottom] : e.type; !still && legs == 84 && anim_.motionName(motion).rfind("MO_z_kamae", 0) == 0) {
+            static const std::string kFeetFrom = "MO_z_chn_modoli";
+            for (int m = 0; m < anim_.motionCount(); ++m) {
+                if (anim_.motionName(m) != kFeetFrom) continue;
+                std::vector<Xform> own;
+                anim_.pose(e.type, m, 1, own);
+                if (own.size() == scratch_.size())
+                    for (size_t n = 1; n < sk.nodes.size() && n < scratch_.size(); ++n) {
+                        const int cls = anim_.partClass(e.type, sk.nodes[n].joint);
+                        const size_t p = size_t(sk.nodes[n].parent);
+                        if (cls == 14 || cls == 15) scratch_[n] = scratch_[p] * (inverse(own[p]) * own[n]);
+                    }
+                break;
+            }
+        }
+        if (customOn_ && !still) {   // creator: each part on its own creature's joints (as in play: Runtime::charmaker_fit)
+            auto treeOf = [&](int type) -> const charmaker::FitTree& {
+                auto [it, fresh] = fitTrees_.try_emplace(type);
+                if (fresh && type >= 0 && type < anim_.typeCount()) {
+                    const Skeleton& s = anim_.skeleton(type);
+                    for (size_t n = 1; n < s.nodes.size(); ++n)   // (node 0: the body itself)
+                        it->second.push_back({anim_.partClass(type, s.nodes[n].joint), s.nodes[n].joint, s.nodes[n].parent - 1, s.nodes[n].model, {s.nodes[n].offset[0], s.nodes[n].offset[1], -s.nodes[n].offset[2]}});
+                }
+                return it->second;
+            };
+            std::map<int, std::array<float, 12>> m;
+            for (size_t n = 1; n < sk.nodes.size() && n < scratch_.size(); ++n) {
+                std::array<float, 12>& a = m[sk.nodes[n].joint];
+                for (size_t r = 0; r < 3; ++r)
+                    for (size_t c = 0; c < 3; ++c) a[c * 3 + r] = scratch_[n].rot[r * 3 + c];
+                std::copy(scratch_[n].pos, scratch_[n].pos + 3, a.begin() + 9);
+            }
+            float body[9];
+            for (size_t r = 0; r < 3; ++r)
+                for (size_t c = 0; c < 3; ++c) body[c * 3 + r] = scratch_.empty() ? float(r == c) : scratch_[0].rot[r * 3 + c];
+            charmaker::fitParts(custom_, treeOf(e.type), treeOf, body, m);
+            for (size_t n = 1; n < sk.nodes.size() && n < scratch_.size(); ++n) std::copy_n(m[sk.nodes[n].joint].begin() + 9, 3, scratch_[n].pos);
+        }
         // portraits2: the head (class 1) turned round the neck, the shoulders (classes 3 / 2: left / right) dropped,
         // each with what hangs from it, in world axes (y up)
         const PortraitHead& ph = portraitHead;
@@ -1463,8 +2395,10 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         }
         placements_.clear();
         placedNode.clear();
+        waistAt = -1;
         placements_.reserve(4 * sk.nodes.size() + 2);
         auto place = [&](uint32_t id, const Xform& xf, int node = -1) {
+            if (id == kHermitHeadModel && hermitHeadSettings().on && sd->models.count(kHermitFlyHeadModel)) id = kHermitFlyHeadModel;   // (as GameView draws it)
             auto it = sd->models.find(id);
             if (it == sd->models.end() || it->second.triangleCount() == 0) return;
             Placement pl;
@@ -1477,12 +2411,54 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         };
         if (still) {   // the step's model as it is
             place(uint32_t(motion), Xform{});
+            if (e.levelGun && !placements_.empty()) {   // (a quarter turn about x: y = z, z = -y)
+                const float level[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+                std::copy(level, level + 9, placements_.back().rot);
+            }
+            if (subject_)
+                for (const SubjectAsk::Beside& s : subject_->beside) {
+                    Xform at;
+                    std::copy(s.pos, s.pos + 3, at.pos);
+                    place(s.id, at);
+                }
             return;
         }
         // gallery dismemberment: the parts' damage models, the cut parts left out
         damageModels(sk, partModel, partGone);
+        // makerpolish: a head built turned in its node (Dr. Curien's, charmaker headFix) on a body these motions pose:
+        // the head and what hangs from it turned by the fix about the head's joint
+        std::vector<char> turnHead;
+        Xform headTurn;
+        if (const float* fix = customOn_ && !still ? charmaker::headFix(custom_.part[charmaker::kSlotHead]) : nullptr) {
+            const int hn = charmaker::headNode(anim_, e.type);
+            if (hn >= 0 && size_t(hn) < scratch_.size()) {
+                turnHead.assign(sk.nodes.size(), 0);
+                for (size_t n = size_t(hn); n < sk.nodes.size(); ++n)   // (parents come before their children)
+                    turnHead[n] = n == size_t(hn) || (sk.nodes[n].parent >= 0 && turnHead[size_t(sk.nodes[n].parent)]);
+                Xform c;
+                for (int i = 0; i < 9; ++i) c.rot[i] = fix[i];
+                headTurn = scratch_[size_t(hn)] * c * inverse(scratch_[size_t(hn)]);
+            }
+        }
+        headOff_ = -1;   // (testing: the drawn head's turn off its own motions' mean; MAKER SHOT prints it)
+        if (const int hn = customOn_ && !still ? charmaker::headNode(anim_, e.type) : -1; hn > 0 && size_t(hn) < scratch_.size()) {
+            const Xform hw = turnHead.empty() ? scratch_[size_t(hn)] : headTurn * scratch_[size_t(hn)];
+            headOff_ = charmaker::headOffDeg(scratch_[size_t(sk.nodes[size_t(hn)].parent)].rot, hw.rot, custom_.part[charmaker::kSlotHead]);
+        }
         for (size_t n = 0; n < sk.nodes.size() && n < scratch_.size(); ++n) {
-            if (!sk.nodes[n].model || partGone[n] || partModel[n] <= kNoModel) continue;
+            // creator: a part the slot's creature has and the body lacks (a lab coat's lower front, the toes) is drawn too, and
+            // one it lacks is not (before: the body's own hung under another's coat)
+            uint32_t lent = 0;
+            if (const int src = customSource(int(n)); customOn_ && src != e.type && src >= 0 && src < anim_.typeCount()) {
+                const Skeleton& ss = anim_.skeleton(src);
+                if (n < ss.nodes.size() && ss.nodes[n].joint == sk.nodes[n].joint) {
+                    lent = ss.nodes[n].model;
+                    if (!lent) continue;
+                }
+            }
+            if (!lent && (!sk.nodes[n].model || partGone[n] || partModel[n] <= kNoModel)) continue;
+            if (onlySlot >= 0 && charmaker::slotOfPart(charmaker::groupOf(e.type), anim_.partClass(e.type, sk.nodes[n].joint)) != onlySlot) continue;   // creator
+            if (hideClasses && (hideClasses >> std::clamp(anim_.partClass(e.type, sk.nodes[n].joint), 0, 31) & 1u)) continue;
             // what body_part_draw_hook draws for this part (another model in its place, extras with its matrix)
             PartDrawState ps;
             ps.type = e.type;
@@ -1493,9 +2469,39 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             ps.frame = frame - 1;
             ps.tick = int(tick_);
             ps.model = partModel[n];
+            if (const int src = customSource(int(n)); src != e.type && src >= 0 && src < anim_.typeCount()) {
+                // charmaker: the slot's source type's model of the same node (the roster's trees match node for node)
+                const Skeleton& ss = anim_.skeleton(src);
+                if (n < ss.nodes.size() && ss.nodes[n].model && ss.nodes[n].joint == sk.nodes[n].joint)
+                    ps.type = src, ps.model = ss.nodes[n].model;
+            }
             ps.pcModels = !arcade;
             partDrawModels(ps, models);
-            for (uint32_t id : models) place(id, scratch_[n], int(n));
+            const uint32_t end = ps.model == kStumpRight || ps.model == kStumpLeft ? cutStumpModel(e.type, ps.cls) : 0;
+            if (const int up = sk.nodes[n].parent; end != 0 && up >= 0 && sd->models.count(end)) {   // (a head's or a hand's torn end sits on the part it hung from)
+                place(end, scratch_[size_t(up)], int(n));
+                continue;
+            }
+            Xform at = n < turnHead.size() && turnHead[n] ? headTurn * scratch_[n] : scratch_[n];
+            if (cutGoreType(e.type) && (ps.model == kStumpRight || ps.model == kStumpLeft)) {   // (Xform: its axes in columns)
+                float ax[9];
+                for (int i = 0; i < 9; ++i) ax[i] = at.rot[(i % 3) * 3 + i / 3];
+                cutGoreFit(e.type, ps.cls, ax, at.pos);
+                for (int i = 0; i < 9; ++i) at.rot[(i % 3) * 3 + i / 3] = ax[i];
+            }
+            const int woundStep = cutGoreType(e.type) && !noDamage_ && !thumbMode_ && !portraitOn_ && ps.model == sk.nodes[n].model ? std::min(damageStepOf(e.type, ps.role), cutWoundSteps(e.type, ps.cls)) : 0;
+            const uint32_t left = woundStep > 0 ? cutSkinModel(e.type, ps.cls, woundStep) : 0;
+            for (uint32_t id : models) {
+                if (id == ps.model && left != 0 && sd->models.count(left)) id = left;
+                if (const uint32_t low = ps.cls == 8 && dmg_.len[1] > 0 && dmgStep_[0] >= dmg_.len[1] && !noDamage_ && !thumbMode_ && !portraitOn_ ? cutLowNeck(e.type, id) : 0; low != 0 && sd->models.count(low)) id = low;
+                place(id, at, int(n));
+            }
+            if (woundStep > 0) place(cutWoundModel(e.type, ps.cls, woundStep), at, int(n));
+            if (const uint32_t neck = cutStumpModel(e.type, 1); ps.cls == 8 && cutNeckShows(e.type, ps.model) && dmgStep_[0] > 0 && !noDamage_ && !thumbMode_ && !portraitOn_ && sd->models.count(neck)) place(neck, at, int(n));   // (Lubin's)
+            if (const int top = custom_.part[charmaker::kSlotTop]; customOn_ && ps.cls == 9 && onlySlot < 0 && charmaker::needsWaist(top, custom_.part[charmaker::kSlotBottom])) {
+                const Skeleton& ts = anim_.skeleton(arcade ? top : charmaker::pcStandIn(top));   // creator: the waist filled
+                if (n < ts.nodes.size() && ts.nodes[n].model) waistAt = int(placements_.size()), place(ts.nodes[n].model, at, int(n));
+            }
         }
         // relfix (the v1.2.0 checklist: the Gallery never showed Big Head): the Mods page's Big Head as in play
         // (cosmods.cpp bigHeadFrame): the topmost class-1 part and every part under it scaled about its joint. Not
@@ -1521,22 +2527,63 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         }
         // the generated skin (skin_draw: the belly between the anchor parts of classes 8 / 9), arcade only
         ArcadeSource::Skin skin;
-        auto mit = arcade ? stages_.find({int(source_), chapter}) : stages_.end();
-        if (mit != stages_.end() && mit->second && arcade_->skinInfo(e.type, skin, 0)) {
-            const int a = anim_.nodeOfRole(e.type, skin.nodeA), b = anim_.nodeOfRole(e.type, skin.nodeB);
-            auto model = mit->second->models.find(kSkinKey + uint32_t(e.type));
-            if (a >= 0 && b >= 0 && size_t(std::max(a, b)) < scratch_.size() && model != mit->second->models.end()) {
-                const Xform rel = inverse(scratch_[size_t(b)]) * scratch_[size_t(a)];
-                std::vector<std::array<float, 3>> moved;
-                for (const auto& c : skin.corners) {
-                    std::array<float, 3> v;
-                    for (int i = 0; i < 3; ++i)
-                        v[i] = rel.rot[i * 3] * c[0] + rel.rot[i * 3 + 1] * c[1] + rel.rot[i * 3 + 2] * c[2] + rel.pos[i];
-                    moved.push_back(v);
+        StageData* rebuilt = nullptr;   // the stage the skins are rebuilt in
+        if (arcade && subject_) {
+            if (const auto it = subjects_.find(subject_->sig); it != subjects_.end()) rebuilt = it->second.get();
+        } else if (arcade) {
+            if (const auto it = stages_.find({int(source_), chapter}); it != stages_.end()) rebuilt = it->second.get();
+        }
+        // (charmaker: the top's belly: the clothes or skin between chest and hips; creator: none when the top has none, and
+        // Sophie's skirt between the thighs with her bottom)
+        const bool custom = customOn_ && !still;
+        auto placeSkin = [&](int type, int which) {
+            if (!rebuilt || type < 0 || !arcade_->skinInfo(type, skin, which)) return;
+            int a = anim_.nodeOfRole(e.type, skin.nodeA), b = anim_.nodeOfRole(e.type, skin.nodeB);
+            if (which == 1)   // (the skirt: the two thighs, classes 10 / 11, as Runtime::actor_dress)
+                for (size_t n = 0; n < sk.nodes.size(); ++n) {
+                    if (anim_.partClass(e.type, sk.nodes[n].joint) == 10) a = int(n);
+                    if (anim_.partClass(e.type, sk.nodes[n].joint) == 11) b = int(n);
                 }
-                arcade_->rebuildSkin(chapter, skin, moved, model->second);
-                renderer_.updateModel(*sd, model->second);
-                place(model->first, scratch_[size_t(b)]);
+            auto model = rebuilt->models.find(kSkinKey + uint32_t(which * 100 + type));
+            if (a < 0 || b < 0 || size_t(std::max(a, b)) >= scratch_.size() || model == rebuilt->models.end()) return;
+            const Xform rel = inverse(scratch_[size_t(b)]) * scratch_[size_t(a)];
+            std::vector<std::array<float, 3>> moved;
+            for (const auto& c : skin.corners) {
+                std::array<float, 3> v;
+                for (int i = 0; i < 3; ++i)
+                    v[i] = rel.rot[i * 3] * c[0] + rel.rot[i * 3 + 1] * c[1] + rel.rot[i * 3 + 2] * c[2] + rel.pos[i];
+                moved.push_back(v);
+            }
+            arcade_->rebuildSkin(chapter, skin, moved, model->second);
+            renderer_.updateModel(*sd, model->second);
+            place(model->first, scratch_[size_t(b)]);
+        };
+        if (onlySlot < 0 || onlySlot == charmaker::kSlotTop) placeSkin(custom ? custom_.part[charmaker::kSlotTop] : e.type, 0);
+        if (custom && (onlySlot < 0 || onlySlot == charmaker::kSlotBottom)) placeSkin(custom_.part[charmaker::kSlotBottom], 1);
+        // charmaker: the body shape, as in the game (Runtime::charmaker_finish): every part thicker by the build
+        // (its own y / z axes), the head about its joint, the whole body by the height about the feet
+        if (customOn_ && !plainShape_ && (!portraitOn_ || portraitShape)) {
+            const float build = float(custom_.build) / 100.0f, head = float(custom_.head) / 100.0f, height = float(custom_.height) / 100.0f;
+            float feet[3] = {0, 0, 0};
+            int nFeet = 0;
+            for (size_t i = 0; i < placements_.size(); ++i) {
+                const int n = placedNode[i];
+                if (n < 0) continue;
+                const int cls = anim_.partClass(e.type, sk.nodes[size_t(n)].joint);
+                Placement& pl = placements_[i];
+                for (int r = 0; r < 3; ++r) pl.rot[r * 3 + 1] *= build, pl.rot[r * 3 + 2] *= build;   // (its y / z: x runs along the bone)
+                if (cls == 1) for (float& v : pl.rot) v *= head;
+                if (cls == 14 || cls == 15) {
+                    for (int k = 0; k < 3; ++k) feet[k] += pl.pos[k];
+                    ++nFeet;
+                }
+            }
+            if (nFeet > 0 && height != 1.0f) {
+                for (float& f : feet) f /= float(nFeet);
+                for (Placement& pl : placements_) {
+                    for (float& v : pl.rot) v *= height;
+                    for (int k = 0; k < 3; ++k) pl.pos[k] = feet[k] + (pl.pos[k] - feet[k]) * height;
+                }
             }
         }
     };
@@ -1562,14 +2609,34 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             if (leaf && extent(nd.model) > 1.6f * extent(sk.nodes[size_t(nd.parent)].model)) skip[n] = true;
         }
         // a few frames over the whole motion (jumps, raised arms); still models: the first step (the whole one)
-        const int frames = still ? 1 : std::max(1, anim_.motionFrames(m));
+        const int frames = still || (overlay && !thumbMode_ && !playing) || onlySlot >= 0 ? 1 : std::max(1, anim_.motionFrames(m));   // (creator: the pose shown)
+        plainShape_ = !thumbMode_;
+        const bool exact = customOn_ && (onlySlot >= 0 || (overlay && !thumbMode_));
+        float ax[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};   // (onlySlot: the view's right / up / forward)
+        if (onlySlot >= 0) {
+            Camera vc;
+            vc.yaw = yaw_, vc.pitch = pitch_;
+            vc.basis(ax[0], ax[1], ax[2]);
+        }
         noDamage_ = true;   // (gallery dismemberment: framed whole, the view stays as parts come and go)
         for (int fr = 1; fr <= frames; fr += std::max(1, frames / 8)) {
             posed(still ? motions_.front() : m, fr);
             for (size_t i = 0; i < placements_.size(); ++i) {
                 const Placement& pl = placements_[i];
-                if (placedNode[i] >= 0 && skip[size_t(placedNode[i])]) continue;
+                if (placedNode[i] >= 0 && skip[size_t(placedNode[i])] && onlySlot < 0) continue;   // (creator: a photograph: the weapon whole too)
                 const Model& md = sd->models.at(pl.modelKey);
+                if (exact) {   // creator: by the drawn corners themselves (a turned part's box is larger: he stood over his shadow)
+                    if (const auto cn = corners_.find({int(source_), pl.modelKey}); cn != corners_.end())
+                        for (const auto& q : cn->second) {
+                            float w[3];
+                            for (int k = 0; k < 3; ++k) w[k] = pl.rot[k * 3] * q[0] + pl.rot[k * 3 + 1] * q[1] + pl.rot[k * 3 + 2] * q[2] + pl.pos[k];
+                            for (int k = 0; k < 3; ++k) {
+                                const float p = w[0] * ax[k][0] + w[1] * ax[k][1] + w[2] * ax[k][2];
+                                lo[k] = std::min(lo[k], p), hi[k] = std::max(hi[k], p);
+                            }
+                        }
+                    continue;   // (the generated belly lies between them)
+                }
                 for (int c = 0; c < 8; ++c) {
                     const float v[3] = {(c & 1) ? md.boundsMax[0] : md.boundsMin[0], (c & 2) ? md.boundsMax[1] : md.boundsMin[1],
                                         (c & 4) ? md.boundsMax[2] : md.boundsMin[2]};
@@ -1582,11 +2649,19 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             }
         }
         if (!placements_.empty()) {
+            if (onlySlot == charmaker::kSlotBottom && charmaker::groupOf(e.type) != charmaker::kCreature)
+                hi[1] -= 0.15f * (hi[1] - lo[1]);   // (a person's trousers are open at the top, under the jacket: that end out of the picture)
             for (int k = 0; k < 3; ++k) center_[k] = (lo[k] + hi[k]) / 2;
             halfH_ = std::max(0.5f, (hi[1] - lo[1]) / 2);
             radius_ = std::max(0.5f, 0.5f * std::hypot(hi[0] - lo[0], hi[2] - lo[2]));   // across, any way it turns
+            if (exact && onlySlot >= 0) {   // (creator: one slot's parts, seen from where the picture is taken: their own width)
+                radius_ = std::max(0.5f, 0.5f * (hi[0] - lo[0]));
+                float w[3];
+                for (int k = 0; k < 3; ++k) w[k] = ax[0][k] * center_[0] + ax[1][k] * center_[1] + ax[2][k] * center_[2];
+                std::copy(w, w + 3, center_);
+            }
         }
-        noDamage_ = false;
+        noDamage_ = plainShape_ = false;
         framed_ = true;
     }
     posed(m, int(frame_));
@@ -1595,7 +2670,20 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         return;
     }
     std::vector<DrawItem> items;
-    for (const Placement& pl : placements_) {
+    // creator2: the custom creature's own blood on his wounds (the Magician: his eye's scar), else the Blood Color's
+    int woundNow = -1;
+    if (customOn_) {
+        using Clock = std::chrono::steady_clock;
+        static const Clock::time_point t0 = Clock::now();
+        const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+        const bool rb = bloodSet_ && blood_.rainbow.on && blood_.rainbow.creature != 2;
+        const int game = !bloodSet_ ? -1 : rb ? charmaker::bloodNow(charmaker::kBloodRainbow, sec) : blood_.rainbow.on ? -1 : blood_.color == 5 ? blood_.rgb : charmaker::bloodPreset(blood_.color);
+        woundNow = gameWound == -2 ? charmaker::woundColor(rigKind_ == 3 ? mixPreset_ : custom_, game, rb, sec) : charmaker::woundColor(rigKind_ == 3 ? mixPreset_ : custom_, charmaker::bloodNow(gameWound, sec), gameWound == charmaker::kBloodRainbow, sec);
+    }
+    auto wounds = [&](DrawItem& d) { d.charBlood = woundNow; };
+    for (size_t pi = 0; pi < placements_.size(); ++pi) {
+        const Placement& pl = placements_[pi];
+        const int pn = pi < placedNode.size() ? placedNode[pi] : -1;
         DrawItem d;
         d.stage = sd;
         d.model = &sd->models.at(pl.modelKey);
@@ -1606,6 +2694,50 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         // GameView's pickVariant: the area's set for the models whose textures it holds
         const std::vector<int>& ok = d.model->validVariants;
         if (areaSet >= 0 && (ok.empty() || std::find(ok.begin(), ok.end(), areaSet) != ok.end())) d.variant = areaSet;
+        if (woundDonor != 0 && (pl.modelKey & 0xFFFF0000u) == kCutWound) d.variant = d.model->preferredVariant, d.altXlat = uint8_t((e.type == kLubin ? woundDonor : cutWoundDonor(e.type, int(pl.modelKey >> 3 & 31), int(pl.modelKey & 7))) + 1);
+        if (customOn_ && pn < 0 && !still) {   // charmaker: the belly: skin, or the top's clothes (creator: Sophie's skirt: the bottom's)
+            const bool skirt = pl.modelKey == kSkinKey + 100 + uint32_t(custom_.part[charmaker::kSlotBottom]);
+            const int src = custom_.part[skirt ? charmaker::kSlotBottom : charmaker::kSlotTop], tint = skirt ? charmaker::kTintBottom : charmaker::kTintTop;
+            const int skin = custom_.tint[charmaker::kTintSkin], cloth = custom_.tint[tint];
+            if (const auto cs = customSet.find(src); cs != customSet.end() && cs->second >= 0) d.variant = cs->second, d.altXlat = uint8_t(src + 1);
+            wounds(d);
+            d.charMode = uint8_t((skin >= 0 ? 1 : 0) | (cloth >= 0 ? 2 : 0) | (d.charBlood >= 0 ? 32 : 0));
+            d.charSkin = uint32_t(std::max(skin, 0)), d.charOther = uint32_t(std::max(cloth, 0));
+            charmaker::partColors(src, skirt ? 10 : charmaker::kClsBelly, !arcade, d);
+            if (slotColors) d.charKind = charmaker::kPartCloth;
+            if (flatColors > 1 && d.charMode) d.charMode |= flatColors == 2 ? 64 : 128;
+            else if (flatColors && d.charMode) d.charMode |= 4, d.charOther = (d.charOther & ~0xFFu) | uint32_t(skirt ? 10 : charmaker::kClsBelly);   // (its class in the blue)
+        }
+        if (customOn_ && pn >= 0) {   // charmaker: the part's source type's set; its colors
+            const auto cs = customSet.find(customSource(pn));
+            if (cs != customSet.end() && cs->second >= 0 && (ok.empty() || std::find(ok.begin(), ok.end(), cs->second) != ok.end()))
+                d.variant = cs->second, d.altXlat = uint8_t(cs->first + 1);
+            const int cls = anim_.partClass(e.type, sk.nodes[size_t(pn)].joint);
+            int skin, other;
+            charmaker::partTints(custom_, cls, skin, other);
+            wounds(d);
+            d.charThird = custom_.special == charmaker::kMagician && cls == 1 ? custom_.tint[charmaker::kTintBottom] : charmaker::hemColor(custom_, cls, !arcade);
+            d.charMode = uint8_t((skin >= 0 ? 1 : 0) | (other >= 0 ? 2 : 0) | (d.charBlood >= 0 || d.charThird >= 0 ? 32 : 0));
+            d.charSkin = uint32_t(std::max(skin, 0)), d.charOther = uint32_t(std::max(other, 0));
+            d.push = charmaker::partPush(custom_, cls);
+            charmaker::partColors(customSource(pn), cls, !arcade, d);
+            if (slotColors) d.charKind = charmaker::kPartCloth;
+            if (flatColors > 1 && d.charMode) d.charMode |= flatColors == 2 ? 64 : 128;
+            else if (flatColors && d.charMode) d.charMode |= 4, d.charOther = (d.charOther & ~0xFFu) | uint32_t(std::max(cls, 0));
+            if (int(pi) == waistAt) {
+                const int top = arcade ? custom_.part[charmaker::kSlotTop] : charmaker::pcStandIn(custom_.part[charmaker::kSlotTop]);
+                if (const auto ts = customSet.find(top); ts != customSet.end() && ts->second >= 0) d.variant = ts->second, d.altXlat = uint8_t(top + 1);
+                d.charMode = 2, d.charThird = -1, d.charOther = uint32_t(charmaker::waistColor(custom_, !arcade)), d.push = 0.6f;
+                charmaker::partColors(top, cls, !arcade, d);
+            }
+            // maker2 (testing, the skin detection's check): HOTD_MAKER_TINTCLASS=<mask>: only the parts of those part classes
+            // (bit = the role table's class byte) take the colors; the rest drawn as they are
+            static const char* tc = std::getenv("HOTD_MAKER_TINTCLASS");
+            if (tc && !((std::strtoul(tc, nullptr, 0) >> std::clamp(anim_.partClass(e.type, sk.nodes[size_t(pn)].joint), 0, 31)) & 1u))
+                d.charMode = 0;
+        }
+        if (const char* tc = std::getenv("HOTD_MAKER_TINTCLASS"); customOn_ && pn < 0 && tc && !(std::strtoul(tc, nullptr, 0) & 1u))
+            d.charMode = 0;   // (maker2 testing: the belly counts as the waist, class 0)
         // the creatures' light (object_draw: light record 1, the draw param creature_type_setup gives every body): straight
         // up in world space, as the game draws them (the world's own light points down)
         d.hasLight = true;
@@ -1613,11 +2745,285 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         if (light > 0) {   // gallery3: from the side instead, tilted 55 degrees, its way round fixed to the view
             const float a = yaw_ + float(light - 1) * 0.78539816f, s = 0.819f;
             d.light[0] = s * std::sin(a), d.light[1] = 0.574f, d.light[2] = s * std::cos(a);
+        } else if (e.spin) {   // twgallery: the typewriter is lit from the viewer's side, above (the cut-scenes show its satin bands and key rims; the game's straight-up light left its faces black)
+            const float a = yaw_, s = 0.819f;
+            d.light[0] = s * std::sin(a), d.light[1] = 0.574f, d.light[2] = s * std::cos(a);
         }
         // the cut types without textures: every polygon in one light entry of the stage's palette (Chapter 1's 700, an
         // ivory; the flash's flat drawing, DrawItem::flat)
         if (e.clay && arcade && (clayCut || !galleryCutLook(e.type))) d.flat = 700;   // (U: untextured, as first shown)
         items.push_back(d);
+    }
+    if (worldOnly_) items.clear();   // (creator: makeWorld)
+    // rigchars: a rig mod character's picture: its rig posed by the parts' placements (by role) and skinned, drawn in
+    // their place (the stage holds its mesh: rigKey, made by the mods' build at the upload)
+    rigDrawn_ = false;
+    if (rigChar_ >= 0 && !still && !rigFits_.count(e.type) && e.type >= 0 && e.type < anim_.typeCount() && !rigModel_.bones.empty()) {
+        rigGames_[e.type] = rig::buildGameRig(anim_, e.type);
+        const rig::GameRig& g0 = rigGames_[e.type];
+        // gallery3: a replacing rig is fitted as the game does (rigswap.cpp): by role when both have a human body's roles,
+        // else node by node (the bosses' and the creatures' own trees); a mod character always by role
+        bool roles = g0.ok;
+        for (int ro : {rig::kHips, rig::kChest, rig::kHead, rig::kUpperArmL, rig::kUpperArmR, rig::kThighL, rig::kThighR})
+            roles = roles && g0.nodeOfRole[size_t(ro)] >= 0 && rigModel_.boneOfRole[size_t(ro)] >= 0;
+        rigFits_[e.type] = (rigKind_ == 2 && !roles) || portraitHead.asPlaced ? rig::fitNodes(rigModel_, g0, rigNodes_) : rig::fitRig(rigModel_, g0);
+    }
+    if (rigChar_ >= 0 && !still && rigFits_.count(e.type) && !items.empty()) {
+        const rig::GameRig& g = rigGames_[e.type];
+        const rig::Fit& fit = rigFits_[e.type];
+        int charBase = 0;
+        if (rigKind_ != 2)
+            for (const ModPack& p : texturePacks().active()) charBase += int(p.rigs.size());
+        int from3[rig::kMixSlots] = {rigChar_, rigChar_, rigChar_};
+        if (rigKind_ == 3) packparts::parts(mixPreset_, from3);   // (a mesh's character: its first slot's)
+        const uint32_t key = rigKey(charBase + (rigKind_ == 3 ? from3[mix_->slotOf[0]] : rigChar_), 0);
+        auto rm = sd->models.find(key);
+        // the rig posed by the placed parts, or by its own clip at clipT: rigMats_
+        auto poseNow = [&](float clipT) -> bool {
+        rig::GamePose gp;
+        for (size_t pi = 0; pi < placements_.size() && pi < placedNode.size(); ++pi) {
+            const int pn = placedNode[pi];
+            const int role = pn >= 0 && size_t(pn) < g.roleOfNode.size() ? g.roleOfNode[size_t(pn)] : rig::kNoRole;
+            if (role == rig::kNoRole || gp.have[size_t(role)]) continue;
+            float s = 1;
+            gp.rot[size_t(role)] = rig::orthonormal(placements_[pi].rot, &s);
+            gp.pos[size_t(role)] = {placements_[pi].pos[0], placements_[pi].pos[1], placements_[pi].pos[2]};
+            gp.have[size_t(role)] = true;
+            if (role == rig::kHips) gp.scale = s;
+        }
+        // charsel6 (the cards looked down / tilted: the motion frame's own head and neck look): a card's picture holds the
+        // rig's neck and head as the family's standing reference has them on the chest (level, facing ahead), then the
+        // portrait's head turn (headYaw / headPitch / headRoll) as the game's own cards
+        if (portraitOn_ && portraitHead.on && !portraitHead.asPlaced && gp.have[size_t(rig::kChest)] && g.nodeOfRole[size_t(rig::kChest)] >= 0 &&
+            size_t(g.nodeOfRole[size_t(rig::kChest)]) < g.standRot.size()) {
+            auto mul = [](const rig::M3& a, const rig::M3& b) {
+                rig::M3 r{};
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j)
+                        r[size_t(i * 3 + j)] = a[size_t(i * 3)] * b[size_t(j)] + a[size_t(i * 3 + 1)] * b[size_t(3 + j)] + a[size_t(i * 3 + 2)] * b[size_t(6 + j)];
+                return r;
+            };
+            auto tr = [](const rig::M3& a) { return rig::M3{a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]}; };
+            rig::M3 chestFix = mul(gp.rot[size_t(rig::kChest)], tr(g.standRot[size_t(g.nodeOfRole[size_t(rig::kChest)])]));
+            // portraitfix (a card's head should be level): the chest's roll taken out (its forward kept, its right axis
+            // laid level), so the head does not lean with a motion frame's chest bent sideways
+            {
+                const rig::V3 f{chestFix[2], chestFix[5], chestFix[8]};   // (the columns: the turned axes)
+                const float uy = chestFix[4] >= 0 ? 1.0f : -1.0f;      // (the vertical on the chest's own up side)
+                rig::V3 x{uy * f[2], 0.0f, -uy * f[0]};                 // (up x forward)
+                const float xl = std::sqrt(x[0] * x[0] + x[2] * x[2]);
+                if (xl > 1e-4f) {
+                    x = {x[0] / xl, 0.0f, x[2] / xl};
+                    const rig::V3 y{f[1] * x[2] - f[2] * x[1], f[2] * x[0] - f[0] * x[2], f[0] * x[1] - f[1] * x[0]};   // (forward x right)
+                    chestFix = rig::M3{x[0], y[0], f[0], x[1], y[1], f[1], x[2], y[2], f[2]};
+                }
+            }
+            const PortraitHead& ph = portraitHead;
+            const float k = 3.14159265f / 180.0f, cy = std::cos(ph.headYaw * k), sy = std::sin(ph.headYaw * k), cp = std::cos(ph.headPitch * k),
+                        sp = std::sin(ph.headPitch * k), cr = std::cos(ph.headRoll * k), sr = std::sin(ph.headRoll * k);
+            const rig::M3 look = mul(mul(rig::M3{cy, 0, sy, 0, 1, 0, -sy, 0, cy}, rig::M3{1, 0, 0, 0, cp, -sp, 0, sp, cp}),
+                                     rig::M3{cr, -sr, 0, sr, cr, 0, 0, 0, 1});
+            for (int role : {int(rig::kNeck), int(rig::kHead)}) {
+                const int n = g.nodeOfRole[size_t(role)];
+                if (!gp.have[size_t(role)] || n < 0 || size_t(n) >= g.standRot.size()) continue;
+                const rig::M3 level = mul(chestFix, g.standRot[size_t(n)]);
+                gp.rot[size_t(role)] = level;
+            }
+            // portraitfix ("their faces are warped"): the card's head turn is given to the whole body (every part turned
+            // by it round the hips), not to the head alone: a rig's head corners blended toward the chest (the neck / jaw
+            // of the HOTD2 heads, rig.cpp smoothJoints) folded the lower face when the head turned 25 degrees against the
+            // chest. The camera still frames the head; the shoulders now face the same way as the head
+            if (gp.have[rig::kHips]) {
+                const rig::V3 c = gp.pos[rig::kHips];
+                for (int r = 0; r < rig::kRoles; ++r) {
+                    if (!gp.have[size_t(r)]) continue;
+                    gp.rot[size_t(r)] = mul(look, gp.rot[size_t(r)]);
+                    const rig::V3 d{gp.pos[size_t(r)][0] - c[0], gp.pos[size_t(r)][1] - c[1], gp.pos[size_t(r)][2] - c[2]};
+                    for (int k = 0; k < 3; ++k)
+                        gp.pos[size_t(r)][size_t(k)] = c[size_t(k)] + look[size_t(k * 3)] * d[0] + look[size_t(k * 3 + 1)] * d[1] + look[size_t(k * 3 + 2)] * d[2];
+                }
+            } else {
+                gp.rot[rig::kHead] = mul(look, gp.rot[rig::kHead]);
+            }
+            // portraitfix: the character's own card fix-up (mod.ini card_roll / card_pitch / card_yaw): the roll about the
+            // card camera's view way (as the picture shows it), the pitch / yaw in the head's frame (the chest's, turned by
+            // the look): for a rig the card cannot level by itself (Dr. Curien)
+            if (const auto& l = modchars::list(); rigKind_ == 1 && rigChar_ >= 0 && size_t(rigChar_) < l.size() && gp.have[rig::kHead]) {
+                const float* cd = l[size_t(rigChar_)].c.card;
+                if (cd[0] != 0 || cd[1] != 0 || cd[2] != 0) {
+                    const rig::M3 lf = mul(look, chestFix);
+                    Camera vc;
+                    vc.yaw = yaw_, vc.pitch = pitch_;
+                    float vr[3], vu[3], vf[3];
+                    vc.basis(vr, vu, vf);
+                    auto about = [&](int col, float deg) {   // (a turn by deg about lf's column col; -1: the view way)
+                        const float t = deg * 3.14159265f / 180.0f, c = std::cos(t), s = std::sin(t), o = 1 - c;
+                        const float x = col < 0 ? vf[0] : lf[size_t(col)], y = col < 0 ? vf[1] : lf[size_t(3 + col)], z = col < 0 ? vf[2] : lf[size_t(6 + col)];
+                        return rig::M3{o * x * x + c, o * x * y - s * z, o * x * z + s * y, o * x * y + s * z, o * y * y + c, o * y * z - s * x,
+                                       o * x * z - s * y, o * y * z + s * x, o * z * z + c};
+                    };
+                    gp.rot[rig::kHead] = mul(about(1, cd[2]), mul(about(0, cd[1]), mul(about(-1, cd[0]), gp.rot[rig::kHead])));
+                }
+            }
+        }
+        if (fit.nodeMode) {   // (node by node: each drawn part's turn and place by its game skeleton node)
+            const size_t nn = g.restPos.size();
+            gp.rotN.assign(nn, rig::M3{}), gp.posN.assign(nn, rig::V3{}), gp.haveN.assign(nn, 0), gp.scaleN.assign(nn, 1.0f);
+            for (size_t pi = 0; pi < placements_.size() && pi < placedNode.size(); ++pi) {
+                const int pn = placedNode[pi];
+                if (pn < 0 || size_t(pn) >= nn || gp.haveN[size_t(pn)]) continue;
+                float s = 1;
+                gp.rotN[size_t(pn)] = rig::orthonormal(placements_[pi].rot, &s);
+                gp.scaleN[size_t(pn)] = s;
+                gp.posN[size_t(pn)] = {placements_[pi].pos[0], placements_[pi].pos[1], placements_[pi].pos[2]};
+                gp.haveN[size_t(pn)] = 1;
+                if (!gp.have[rig::kHips] && gp.scale == 1.0f) gp.scale = s;
+            }
+        }
+        if (ownClips()) {
+            // galanim: the rig's own clip on its own skeleton (assets/clip_pose, as the scene player and the rig swaps):
+            // laid on the body as the fit lays its rest (B), at the fit's size; in place (the hips' ground travel taken
+            // out, their rise and fall kept)
+            const ImportSkin::Clip& c = rigModel_.skin->clips[size_t(std::clamp(clip_, 0, int(rigModel_.skin->clips.size()) - 1))];
+            const float k = fit.k * gp.scale;
+            const rig::V3 rest = rig::clipHips(rigModel_, nullptr, 0.0f), now = rig::clipHips(rigModel_, &c, clipT);
+            const rig::V3 h{rest[0], now[1], rest[2]};
+            const rig::M3 body = rig::clipBody(rigModel_, fit, c);   // (h2front: upright, facing the front)
+            rig::V3 hips{};
+            for (int i = 0; i < 3; ++i) hips[size_t(i)] = k * (body[size_t(i * 3)] * h[0] + body[size_t(i * 3 + 1)] * h[1] + body[size_t(i * 3 + 2)] * h[2]);
+            rig::poseClip(rigModel_, c, clipT, body, hips, k, rigMats_);
+            if (rigKind_ == 3) rig::growPose(rigModel_, float(mixPreset_.height) / 100.0f, rigMats_);
+            return true;
+        }
+        if (fit.nodeMode) return rig::poseNodes(rigModel_, fit, gp, rigMats_);
+        if (!rig::poseRig(rigModel_, fit, g, gp, rigMats_)) return false;
+        if (rigKind_ == 3 && (!portraitOn_ || portraitShape)) rig::growPose(rigModel_, float(mixPreset_.height) / 100.0f, rigMats_);
+        return true;
+        };
+        // rigPos_ / rigNrm_ from rigMats_ (galanim: the own clips skin with the hips-held panels following the legs,
+        // rig::legFollowCorners); h2front: a card with gallery_gun = off without its gun
+        auto skinNow = [&] {
+            const bool legs = ownClips() && rigLegCorners_.size() == rigModel_.corners.size();
+            if (legs) std::swap(rigModel_.corners, rigLegCorners_);
+            rig::GamePose hurt;
+            const bool wounds = rigKind_ != 3 && rigWounds(*sd, sk, g, hurt);
+            if (rigModel_.anyVariant || !rigModel_.triLoop.empty() || !rigShown_.empty()) {   // fxanim: a loop attachment's frame of the gallery's own clock
+                std::vector<char> shown = rigShown_.empty() ? std::vector<char>(rigModel_.triRegion.size(), 1) : rigShown_;
+                if (rigModel_.anyVariant) {   // (whole: none of its wound and stump pieces, which stood out all over it: user 2026-12-28)
+                    const std::vector<char> w = rig::shownTriangles(rigModel_, hurt);
+                    for (size_t t = 0; t < shown.size() && t < w.size(); ++t)
+                        shown[t] = rigModel_.triVariant[t] >= 0 ? w[t] : char(shown[t] && w[t]);   // (what is hidden in the picture stays hidden)
+                }
+                if (!rigModel_.triLoop.empty()) rig::hideLoopFrames(rigModel_, uint64_t(tick_), shown);
+                rig::skinRig(rigModel_, rigMats_, rigPos_, &shown, wounds ? &hurt : nullptr, &rigNrm_);
+                if (static const bool gaps = std::getenv("HOTD_RIG_GAP") != nullptr; gaps && wounds) rigGapTrace(entryNow().key, 0, 0, e.type, m, rigModel_, hurt, rigPos_, shown);   // (testing)
+            } else {
+                rig::skinRig(rigModel_, rigMats_, rigPos_, nullptr, nullptr, &rigNrm_);
+            }
+            if (legs) std::swap(rigModel_.corners, rigLegCorners_);
+        };
+        // the box of the drawn rig (the points a hidden triangle was folded onto are the rig's own)
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, feet = 1e30f;   // (feet: their lowest point: the floor)
+        auto slotShown = [&](size_t tri) {   // (creator: mixSlot: one part's photograph)
+            if (rigKind_ != 3 || mixSlot < 0) return true;
+            for (const rig::MixedRig::Draw& q : mix_->draws)
+                if (const size_t a = size_t(mix_->firstTri[size_t(q.mesh)]) + q.first; tri >= a && tri < a + q.count) return q.slot == mixSlot;
+            return false;
+        };
+        auto grow = [&] {
+            for (size_t c = 0; c + 2 < rigPos_.size(); c += 3)
+                if (rigKind_ != 3 || (slotShown(c / 9) && (rigShown_.empty() || rigShown_[c / 9])))
+                for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], rigPos_[c + size_t(k)]), hi[k] = std::max(hi[k], rigPos_[c + size_t(k)]);
+            const int fl = rigModel_.boneOfRole[rig::kFootL], fr = rigModel_.boneOfRole[rig::kFootR];
+            for (size_t c = 0; c < rigModel_.corners.size() && c * 3 + 2 < rigPos_.size(); ++c)
+                if (const int b = rigModel_.corners[c].j[0]; (b == fl || b == fr) && rigModel_.corners[c].w[0] > 0.5f) feet = std::min(feet, rigPos_[c * 3 + 1]);
+        };
+        // h2front (user 2026-12-22: "whenever a player is doing a running animation the camera goes in and out and its
+        // nauseous"): the picture is framed on the rig over the whole motion, once (rigFramed_: the motion shown changed),
+        // not on each frame's own box; a portrait on its one frame, as before
+        const std::string shownNow = std::to_string(index_) + "|" + std::to_string(rigKind_) + "|" + (rigKind_ == 3 ? std::to_string(mixPreset_.pack[1]) + "," + std::to_string(mixPreset_.pack[2]) + "," + std::to_string(mixPreset_.pack[3]) : std::to_string(rigChar_)) + "|" +
+                                     (ownClips() ? "c" + std::to_string(clip_) : "m" + std::to_string(m)) + "|" + std::to_string(int(source_));
+        const bool frameNow = !portraitOn_ && (rigFramed_ != shownNow || thumbMode_);
+        if (frameNow && rm != sd->models.end()) {
+            constexpr int kSteps = 24;
+            const int frames = std::max(1, anim_.motionFrames(m));
+            const float length = ownClips() ? rigModel_.skin->clips[size_t(std::clamp(clip_, 0, int(rigModel_.skin->clips.size()) - 1))].length : 0.0f;
+            const int steps = thumbMode_ ? 1 : ownClips() ? (length > 0 ? kSteps : 1) : std::min(kSteps, frames);
+            for (int i = 0; i < steps; ++i) {
+                const float at = steps > 1 ? float(i) / float(steps - 1) : 0.0f;
+                if (!ownClips() && !thumbMode_) posed(m, 1 + int(std::lround(at * float(frames - 1))));
+                if (poseNow(thumbMode_ ? clipT_ : at * length)) skinNow(), grow();
+            }
+            if (!ownClips() && !thumbMode_) posed(m, int(frame_));   // (this frame's parts again)
+        }
+        const bool rigPosed = rm != sd->models.end() && poseNow(clipT_);
+        if (rigPosed) {
+            skinNow();
+            std::vector<DrawItem> parts;   // creator: a draw a part (rig_mix.h)
+            bool sent = false;
+            if (rigKind_ == 3) {
+                mixPlace_.assign(size_t(mix_->meshes), Placement{});
+                for (int k = 0; k < mix_->meshes; ++k) {
+                    const uint32_t mk = rigKey(charBase + from3[mix_->slotOf[k]], 0);
+                    const auto mm = sd->models.find(mk);
+                    const std::ptrdiff_t a = std::ptrdiff_t(mix_->firstTri[size_t(k)]) * 9, z = std::ptrdiff_t(mix_->firstTri[size_t(k) + 1]) * 9;
+                    const std::vector<float> pos(rigPos_.begin() + a, rigPos_.begin() + z);
+                    const std::vector<float> nrm = rigNrm_.size() == rigPos_.size() ? std::vector<float>(rigNrm_.begin() + a, rigNrm_.begin() + z) : std::vector<float>();
+                    const std::vector<uint32_t> from(mix_->from.begin() + a / 3, mix_->from.begin() + z / 3);
+                    if (mm == sd->models.end() || !renderer_.updateRigModel(*sd, mk, pos, &nrm, &from)) continue;
+                    sent = true;
+                    mixPlace_[size_t(k)].id = mixPlace_[size_t(k)].modelKey = mk;
+                    for (const rig::MixedRig::Draw& q : mix_->draws) {
+                        if (q.mesh != k || (mixSlot >= 0 && q.slot != mixSlot)) continue;
+                        DrawItem d = items.front();
+                        d.model = &mm->second, d.placement = &mixPlace_[size_t(k)];
+                        d.variant = mm->second.preferredVariant >= 0 ? mm->second.preferredVariant : 0;
+                        d.flat = 0xFFFF, d.charMode = 0;
+                        d.rigFirst = int(q.first), d.rigCount = int(q.count);
+                        if (q.over) d.push = -rig::MixedRig::kOver;
+                        packparts::colors(mixPreset_, q, d.charMode, d.charSkin, d.charOther, d.charKind, d.charRefSkin, d.charRefOther, d.charThird, d.charRefThird);
+                        d.charBlood = woundNow, d.charRefBlood = 0.25f;
+                        if (woundNow >= 0) d.charMode |= 32;
+                        parts.push_back(d);
+                    }
+                }
+            } else sent = renderer_.updateRigModel(*sd, key, rigPos_, &rigNrm_);
+            if (sent) {
+                rigDrawn_ = false;
+                if (const int hb = rigModel_.boneOfRole[rig::kHead]; hb >= 0 && rigMats_.size() >= size_t(hb + 1) * 12) {
+                    const float* q = &rigMats_[size_t(hb) * 12];
+                    const rig::V3& rr = rigModel_.bones[size_t(hb)].rest;
+                    for (int k = 0; k < 3; ++k) rigHead_[k] = q[k * 3] * rr[0] + q[k * 3 + 1] * rr[1] + q[k * 3 + 2] * rr[2] + q[9 + k];
+                    rigDrawn_ = true;
+                }
+                // the picture framed on the rig (its head where the camera looks: a taller rig is not cut off)
+                if (portraitOn_) grow();
+                if (hi[1] > lo[1]) {
+                    for (int k = 0; k < 3; ++k) center_[k] = (lo[k] + hi[k]) / 2;
+                    halfH_ = std::max(0.5f, (hi[1] - lo[1]) / 2);
+                    rigFloor_ = feet < 1e29f ? std::max(0.0f, feet - lo[1]) : 0.0f;   // (a blade held low is under it)
+                    radius_ = portraitOn_ ? std::max(0.5f, 0.5f * std::hypot(hi[0] - lo[0], hi[2] - lo[2]))   // (a wide flat rig, the Hermit: the footprint's own reach, not its box's corner)
+                                          : std::max(0.5f, 0.56f * std::max(hi[0] - lo[0], hi[2] - lo[2]));
+                    rigFramed_ = portraitOn_ || thumbMode_ ? std::string() : shownNow;
+                }
+                if (std::getenv("HOTD_GALLERY_FRAMELOG")) {   // (testing: the framing, and this frame's own box)
+                    float a[3] = {1e30f, 1e30f, 1e30f}, b[3] = {-1e30f, -1e30f, -1e30f};
+                    for (size_t c = 0; c < rigPos_.size(); ++c) a[c % 3] = std::min(a[c % 3], rigPos_[c]), b[c % 3] = std::max(b[c % 3], rigPos_[c]);
+                    std::fprintf(stderr, "rigframe %s %s: centre %.3f %.3f %.3f half %.3f radius %.3f box %.2f %.2f %.2f .. %.2f %.2f %.2f\n",
+                                 entryNow().key, motionLabel().c_str(), center_[0], center_[1], center_[2], halfH_, radius_, a[0], a[1], a[2], b[0], b[1], b[2]);
+                }
+                DrawItem d = items.front();
+                rigPlace_ = Placement{};
+                rigPlace_.id = rigPlace_.modelKey = key;
+                d.model = &rm->second;
+                d.placement = &rigPlace_;
+                d.variant = rm->second.preferredVariant >= 0 ? rm->second.preferredVariant : 0;
+                d.flat = 0xFFFF;
+                d.charMode = 0;
+                items.assign(1, d);
+                if (!parts.empty()) items = parts;
+            }
+        }
     }
     Camera cam;
     cam.fovY = 0.7f;
@@ -1630,7 +3036,8 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
     const float aspect = float(w) / float(h);
     const float tanV = std::tan(cam.fovY / 2), tanH = tanV * aspect;
     const float fit = std::max(halfH_ / tanV, radius_ / tanH) * 1.06f + radius_;
-    const float d = fit * dist_;
+    // (creator: by its height alone, unless its arms reach out of a narrow page's middle)
+    const float d = overlay && !thumbMode_ ? std::max(halfH_ / tanV / kOverlayFill, 0.95f * radius_ / tanH) : fit * dist_;
     // the camera sees the window; the rectangle's centre is the window's when it is centred (the menu's picture)
     for (int k = 0; k < 3; ++k) cam.pos[k] = center_[k] - f[k] * d;
     cam.fovY = 2.0f * std::atan(std::tan(cam.fovY / 2) * float(wh) / float(h));   // the rectangle's height = fovY
@@ -1641,7 +3048,49 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
     for (int k = 0; k < 3; ++k) cam.pos[k] += -r[k] * ox * t + u[k] * oy * t;
     // gallery3: the pan (in the rectangle's heights: t * 2 is the window's height at the model)
     const float ph = 2.0f * t * float(h) / float(wh);
-    for (int k = 0; k < 3; ++k) cam.pos[k] += -r[k] * panX_ * ph + u[k] * panY_ * ph;
+    float raise = panY_ * ph;
+    if (overlay && !thumbMode_ && customOn_) {
+        // creator: his lowest point on the ground line whatever the body, the shoes and the size (before: the box at 100 % filled the
+        // rectangle, so one made smaller by his arms' reach, or by Height, stood over his shadow)
+        // (the feet and toes, classes 14 / 15: not Dr. Curien's cane or a coat's hem)
+        std::vector<std::array<float, 3>> feet;
+        float low = 1e9f;
+        for (size_t i = 0; i < placements_.size(); ++i) {
+            const Placement& pl = placements_[i];
+            const int node = i < placedNode.size() ? placedNode[i] : -1, cls = node >= 0 ? anim_.partClass(e.type, sk.nodes[size_t(node)].joint) : -1;
+            if (cls != 14 && cls != 15) continue;
+            if (const auto cn = corners_.find({int(source_), pl.modelKey}); cn != corners_.end())
+                for (const auto& q : cn->second) {
+                    std::array<float, 3> w;
+                    for (int k = 0; k < 3; ++k) w[size_t(k)] = pl.rot[k * 3] * q[0] + pl.rot[k * 3 + 1] * q[1] + pl.rot[k * 3 + 2] * q[2] + pl.pos[k];
+                    feet.push_back(w), low = std::min(low, w[1]);
+                }
+        }
+        static const bool before = std::getenv("HOTD_MAKER_OLDFLOOR") != nullptr;   // (testing: the check's mutant)
+        auto depth = [&](const std::array<float, 3>& w) {
+            float z = d;
+            for (int k = 0; k < 3; ++k) z += (w[size_t(k)] - center_[k]) * f[k];
+            return z;
+        };
+        float zFeet = 0;   // (how far away his soles are: a zombie's arms reach forward, his feet are behind his middle)
+        int soles = 0;
+        for (const auto& w : feet)
+            if (w[1] < low + 0.06f * halfH_) zFeet += depth(w), ++soles;
+        const float away = soles ? zFeet / float(soles) / d : 1.0f;
+        raise += before || feet.empty() ? ((1.0f - kOverlayFill) / 2 - kOverlayFloor) * ph : low + (0.5f - overlayGround) * ph * away - center_[1];
+        const float mid = center_[1] + raise, ground = mid - (0.5f - overlayGround) * ph;
+        overlayGap = ((low - mid) / away - (ground - mid)) / ph, overlayLow = 1e9f;
+        float zLow = d;
+        for (const auto& w : feet) {
+            const float z = depth(w);
+            if (z > 0 && ((w[1] - mid) * d / z - (ground - mid)) / ph < overlayLow) overlayLow = ((w[1] - mid) * d / z - (ground - mid)) / ph, zLow = z;
+        }
+        if (!before && overlayLow < -overlayDeep) {   // (a wide stance: the front foot no further under the shadow's middle than its own depth)
+            raise -= (-overlayDeep - overlayLow) * ph * zLow / d;
+            overlayLow = -overlayDeep;
+        }
+    }
+    for (int k = 0; k < 3; ++k) cam.pos[k] += -r[k] * panX_ * ph + u[k] * raise;
     // portraits2: the portrait's camera aimed at the head (its world box's middle), dist / pan in head heights; the light
     // from the camera's side
     if (portraitOn_ && portraitHead.on) {
@@ -1673,25 +3122,56 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
                     for (int k = 0; k < 3; ++k) aim[k] = scratch_[n].pos[k] - (k != 1 ? scratch_[0].pos[k] : 0.0f);
                     break;
                 }
+            if (rigDrawn_ && !phd.asPlaced)   // rigchars: aimed at the rig's own neck (its head bone: a taller rig's head is not cut off)
+                for (int k = 0; k < 3; ++k) aim[k] = rigHead_[k];
             for (int k = 0; k < 3; ++k)
                 cam.pos[k] = aim[k] + (r[k] * panX_ + u[k] * panY_) * unit - f[k] * dist_ * unit;
+            // h2front (user 2026-12-22: "recap g and rogan and dr curien are still too high"): a rig's head bone is at its
+            // chin, its neck or its collar, whatever its file says: the camera is put by the drawn head itself (the points the
+            // head bone holds): its top at portraitHead.rigTop and its height rigHeight, in the picture's heights, its middle
+            // where the pan puts it, so every card shows its head at the same size and place
+            float hb[6];
+            const bool haveHead = rigDrawn_ && rigHeadBox(r, u, f, hb);
+            if (haveHead && phd.rigHeight > 0) {
+                // (its size: its height, or its width where the file cut the head off at the jaw, or a long snout's part)
+                const float half = std::tan(cam.fovY / 2), size = std::max({1e-3f, hb[1] - hb[0], 1.05f * hb[4], 0.6f * hb[5]});
+                const float back = size / phd.rigHeight / (2 * half);                    // (the picture is size / rigHeight high there)
+                const float up = hb[1] + (phd.rigTop - 0.5f) * size / phd.rigHeight;     // (the picture's middle)
+                for (int k = 0; k < 3; ++k) cam.pos[k] = r[k] * (hb[2] + panX_ * unit) + u[k] * up + f[k] * (hb[3] - back);
+            }
+            if (haveHead && std::getenv("HOTD_PM_PORTRAIT_LOG")) {   // (testing: the head's place in the picture, per cent of its height from the top)
+                float c[3] = {0, 0, 0};
+                for (int k = 0; k < 3; ++k) c[0] += cam.pos[k] * r[k], c[1] += cam.pos[k] * u[k], c[2] += cam.pos[k] * f[k];
+                const float high = 2.0f * std::tan(cam.fovY / 2) * std::max(1e-3f, hb[3] - c[2]);
+                std::fprintf(stderr, "rigportrait %s: top %.1f bottom %.1f middle %.1f width %.1f\n", rigChar_ >= 0 && size_t(rigChar_) < modchars::list().size() ? modchars::list()[size_t(rigChar_)].c.name.c_str() : "?",
+                             100 * (0.5f - (hb[1] - c[1]) / high), 100 * (0.5f - (hb[0] - c[1]) / high), 100 * (0.5f + (hb[2] - c[0]) / high), 100 * hb[4] / high);
+            }
         }
         if (phd.lightDeg >= 0) {
             const float a = yaw_ + phd.lightDeg * 3.14159265f / 180.0f, s = std::sqrt(std::max(0.0f, 1 - phd.lightUp * phd.lightUp));
             for (DrawItem& di : items) di.light[0] = s * std::sin(a), di.light[1] = phd.lightUp, di.light[2] = s * std::cos(a);
         }
     }
+    const size_t modelItems = items.size();   // (what follows is its blood)
     // gallery blood: Rainbow Blood's creature colour on the parts (as GameView: an enemy's wounds and blood texels)
     if (bloodSet_ && !still) {
-        const bool enemy = e.category == kGalCreatures || e.category == kGalCut;
+        const bool enemy = e.category == kGalCreatures || e.category == kGalCut || e.category == kGalH2Creatures;
         const float own = 0.08f + 0.84f * float((uint32_t(e.type + 1) * 2654435761u) >> 16 & 0xFFFF) / 65536.0f;
         float hue = -1.0f;
         if (blood_.rainbow.on)   // (cosmods.h creatureBloodHue: 0..1 its own hue, 2 + cycling, 4 + its wounds as painted)
             hue = !enemy || blood_.rainbow.creature == 2 ? 4.0f : blood_.rainbow.creature == 1 ? 2.0f + own : own;
         else if (blood_.color == 5 && arcade && enemy)
             hue = 0.0f;   // (the custom colour on the wounds' red: renderer mode 3)
-        for (DrawItem& di : items) di.bloodHue = hue;
+        for (DrawItem& di : items) di.bloodHue = customOn_ ? -1.0f : hue;   // (creator2: a custom character: DrawItem::charBlood)
+        const float mark = bloodMarkHue(e.type, 0);   // (blood marks: the boss Magician's eye scar)
+        for (DrawItem& di : items) {
+            di.markHue = mark;
+            di.markEntry = (mark >= 0.0f || di.charBlood >= 0) && di.placement ? int16_t(bloodMarkEntry(di.placement->id)) : int16_t(-1);
+        }
     }
+    if (customOn_ && !still)   // (creator2: the Magician's scar in his own blood)
+        for (DrawItem& di : items)
+            if (di.charBlood >= 0 && di.placement) di.markHue = -1.0f, di.markEntry = int16_t(bloodMarkEntry(di.placement->id));
     // gallery blood: Blood Particles: a hit's blood burst on a part given a damage step (blood_burst: models 7..0x23 one
     // a frame, drawn in camera space at the part), and the blood dripping from the cut joints (part_bleed: a blood_drip
     // every 20 frames, models 0x46B..0x4A3 one a frame at scale 0.4; the game's bleeding ends after 100 frames, the
@@ -1715,13 +3195,44 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
                 nextDrip_ = tick_ + 20.0f;
             }
         }
+        const bool bleeds = subject_ && subject_->blood && blood_.particles;
+        if (bleeds && std::none_of(fx_.begin(), fx_.end(), [&](const Fx& x) { return x.kind == 0 && tick_ - x.start < 50.0f && tick_ >= x.start; }))
+            for (size_t i = 0; i < sk.nodes.size(); ++i)   // (hit in the chest again and again)
+                if (anim_.partClass(e.type, sk.nodes[i].joint) == 8) {
+                    fx_.push_back({0, tick_, {0, 0, 0}, int(i)});
+                    break;
+                }
         fx_.erase(std::remove_if(fx_.begin(), fx_.end(), [&](const Fx& x) {
             const uint32_t last = x.kind == 0 ? kBurstLast - kBurstFirst : kDripLast - kDripFirst;
-            return tick_ - x.start > float(last) + 1.0f || tick_ < x.start || (x.kind == 0 && size_t(x.node) >= scratch_.size());
+            return tick_ - x.start > float(bleeds && x.kind == 0 ? 50 : last) + 1.0f || tick_ < x.start || (x.kind == 0 && size_t(x.node) >= scratch_.size());
         }), fx_.end());
         const StageData* arcadeSd = hasSource(Source::Arcade) ? stage(Source::Arcade, chapter) : nullptr;
-        fxPlacements_.reserve(fx_.size());
+        fxPlacements_.reserve(fx_.size() + 2);
+        const auto given = [&](uint32_t id) -> const ModPack::ModelRepl* {
+            if (subject_)
+                for (const ModPack& p : subject_->view)
+                    for (const ModPack::ModelRepl& m : p.modelRepls)
+                        if (m.id == id) return &m;
+            return nullptr;
+        };
+        if (bleeds)   // (the pool, HOTD2's bubbles on it when the pack gives them: game/hotd2fx.h)
+            for (uint32_t id : {kBloodPoolModel, kPoolFoamModel}) {
+                const auto it = sd->models.find(id);
+                if (it == sd->models.end() || !given(id)) continue;
+                Placement pl;
+                pl.id = pl.modelKey = id;
+                pl.pos[0] = center_[0], pl.pos[1] = center_[1] - halfH_ + floorUp() + 0.05f, pl.pos[2] = center_[2];
+                for (int i = 0; i < 9; ++i) pl.rot[i] = i % 4 == 0 ? (id == kBloodPoolModel ? 0.55f * kPoolOwnRadius : 0.3f) : 0.0f;
+                fxPlacements_.push_back(pl);
+                DrawItem di;
+                di.stage = sd, di.model = &it->second, di.placement = &fxPlacements_.back();
+                di.variant = it->second.preferredVariant;
+                if (di.variant < 0 && !di.model->validVariants.empty()) di.variant = di.model->validVariants.front();
+                if (di.variant < 0 && sd->source == Source::Arcade && !sd->textureSets.empty()) di.variant = 0;
+                items.push_back(di);
+            }
         for (const Fx& fx : fx_) {
+            if (fx.kind == 0 && tick_ - fx.start > float(kBurstLast - kBurstFirst)) continue;   // (over: it only keeps the time)
             const uint32_t id = (fx.kind == 0 ? kBurstFirst : kDripFirst) + uint32_t(tick_ - fx.start);
             const StageData* from = nullptr;
             for (const StageData* s : {sd, arcadeSd})
@@ -1751,6 +3262,7 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             di.variant = di.model->preferredVariant;
             if (di.variant < 0 && !di.model->validVariants.empty()) di.variant = di.model->validVariants.front();
             if (di.variant < 0 && from->source == Source::Arcade && !from->textureSets.empty()) di.variant = 0;
+            if (const ModPack::ModelRepl* m = fx.kind == 0 ? given(id) : nullptr) di.blendAll = m->bloodEffectHotd2;
             items.push_back(di);
         }
     }
@@ -1760,8 +3272,9 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         const std::vector<uint8_t>& rom = anim_.maincpu();
         const RainbowBloodSettings& rb = blood_.rainbow;
         const int custom = rb.on ? -1 : blood_.color == 5 ? blood_.rgb : blood_.color == 4 ? kArcadeYellow : -1;
-        opt_.rainbow = rb.on ? (rb.together ? 2 : 1) : custom >= 0 && arcade ? 3 : 0;
+        opt_.rainbow = rb.on ? (rb.together ? 2 : 1) : custom >= 0 && arcade && bloodwounds::drawn() ? 3 : 0;
         opt_.rainbowPhase = rb.on ? float(std::fmod(double(tick_) * rb.speed / 60.0, 1.0)) : 0.0f;
+        opt_.animFrame = uint64_t(tick_);   // fxanim: the pack models' loops by the gallery's clock
         opt_.rainbowGame = false;
         opt_.bloodRowMask = rb.on && arcade ? bloodRowMask_ : 0;   // (polish: the look's blood rows cycle per pixel)
         if (rb.on) {
@@ -1780,8 +3293,7 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         const int c = rb.on || blood_.color >= 4 ? 0 : blood_.color;
         uint16_t entry = uint16_t(romU16(rom, kBloodTable + 2u * uint32_t(c)) | 0x8000u);
         if (custom >= 0)
-            entry = uint16_t(0x8000u | ((unsigned(custom) & 0xFF) >> 3) << 10 | ((unsigned(custom) >> 8 & 0xFF) >> 3) << 5 |
-                             ((unsigned(custom) >> 16 & 0xFF) >> 3));
+            entry = customBloodEntry(custom);
         if (entry != bloodEntry_) {
             bloodEntry_ = entry;
             std::vector<uint16_t> anim(1024, 0);
@@ -1793,18 +3305,20 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
     // no depth writes, as the viewer and the game draw them), from the shown source when it has the sky model, else
     // the arcade's
     static const Backdrop kKey{"(portrait)", -1, 0, {0, 0}, 0, {1, 0, 1}};   // makeThumbs: the key colour round it
-    const Backdrop& bg = thumbMode_ ? kKey : roomDebug() ? gRoomDebug : kBackdrops[std::clamp(background, 0, kBackdropCount - 1)];
+    static const Backdrop kBlack = [] { Backdrop b = kKey; std::fill(std::begin(b.rgb), std::end(b.rgb), 0.0f); return b; }();
+    const Backdrop& bg = thumbMode_ ? (thumbBlack_ ? kBlack : kKey) : roomDebug() ? gRoomDebug : kBackdrops[std::clamp(background, 0, kBackdropCount - 1)];
     std::copy_n(bg.chapter < 0 ? bg.rgb : kBackdrops[0].rgb, 3, opt_.clear);
     // gallery3: the plain backgrounds drawn lit, with the floor shadow (the frame then keeps them: depth cleared only)
     gl::Enable(gl::SCISSOR_TEST);
     gl::Scissor(boxX, wh - (boxY + boxH), boxW, boxH);
     opt_.clearColor = bg.chapter >= 0 || thumbMode_;
+    opt_.hardFringe = thumbMode_;   // (portraitfix: no magenta at the hair's edges)
     float shadow[4] = {0, 0, 0, 0};
     bool staged = false;   // regallery: the stage drawn (the fade-in redraws it over the model)
-    if (bg.chapter < 0 && !thumbMode_) {
+    if (bg.chapter < 0 && !thumbMode_ && !overlay) {
         // the floor under the middle of the box (y up), seen from the camera: its window point and the size of a
         // circle of the box's half width lying there (squashed by how steeply the camera looks down)
-        const float fl[3] = {center_[0], center_[1] - halfH_, center_[2]};
+        const float fl[3] = {center_[0], center_[1] - halfH_ + floorUp(), center_[2]};
         float v[3], xs = 0, ys = 0, zs = 0;
         for (int k = 0; k < 3; ++k) v[k] = fl[k] - cam.pos[k];
         for (int k = 0; k < 3; ++k) xs += v[k] * r[k], ys += v[k] * u[k], zs += v[k] * f[k];
@@ -1822,12 +3336,13 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
             // for a faint band under the feet
             backdropDraw(3, ww, wh, boxX, boxY, boxW, boxH, bg.rgb, shadow);
             staged = true;
-            const float floorY = center_[1] - halfH_;
+            const float floorY = center_[1] - halfH_ + floorUp();
             if (cam.pos[1] > floorY + 1.0f) {
-                mirror_ = placements_;
-                std::vector<DrawItem> refl(items.begin(), items.begin() + std::ptrdiff_t(std::min(items.size(), placements_.size())));   // (the model, not its blood)
-                for (size_t i = 0; i < mirror_.size() && i < refl.size(); ++i) {
+                std::vector<DrawItem> refl(items.begin(), items.begin() + std::ptrdiff_t(modelItems));   // (the model, not its blood)
+                mirror_.resize(refl.size());
+                for (size_t i = 0; i < refl.size(); ++i) {   // (each item's own placement: a pack body has several items, or none, a placement)
                     Placement& pl = mirror_[i];
+                    pl = *refl[i].placement;
                     pl.pos[1] = 2.0f * floorY - pl.pos[1];
                     for (int j = 0; j < 3; ++j) pl.rot[3 + j] = -pl.rot[3 + j];
                     refl[i].placement = &pl;
@@ -1853,7 +3368,7 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
                 if (rs->source == Source::Arcade && rs->textureSets[i].romArea == bg.area) set = int(i);
             const float c = std::cos(bg.room[3]), s = std::sin(bg.room[3]);
             const float rotY[9] = {c, 0, s, 0, 1, 0, -s, 0, c};   // (yaw: +z toward +x)
-            const float fl[3] = {center_[0], center_[1] - halfH_, center_[2]};
+            const float fl[3] = {center_[0], center_[1] - halfH_ + floorUp(), center_[2]};
             const float reach = 260.0f;
             roomPlacements_.reserve(rs->placements.size());
             for (const Placement& p : rs->placements) {
@@ -1928,17 +3443,51 @@ void Gallery::draw(int ww, int wh, int x, int y, int w, int h, float lift, const
         backdropDraw(5, ww, wh, boxX, boxY, boxW, boxH, bg.rgb, shadow);
     }
     // the vignette over it all (regallery: and the page's panels' shade)
-    if (!thumbMode_) backdropDraw(reStage ? 6 : 1, ww, wh, boxX, boxY, boxW, boxH, bg.rgb, none);
+    if (!thumbMode_ && !overlay && !worldOnly_) backdropDraw(reStage ? 6 : 1, ww, wh, boxX, boxY, boxW, boxH, bg.rgb, none);
     gl::Disable(gl::SCISSOR_TEST);
 }
 
 std::string Gallery::name() const { return galleryEntries()[size_t(index_)].name; }
-std::string Gallery::text() const { return galleryEntries()[size_t(index_)].text; }
+std::string Gallery::text() const
+{
+    if (ownClips()) return "A HOTD2 model from a mod, with its own animations.";   // galanim: its own clips shown
+    return galleryEntries()[size_t(index_)].text;
+}
 std::string Gallery::group() const { return galleryCategoryName(category()); }
 std::string Gallery::where() const { return galleryEntries()[size_t(index_)].where; }
+// twgallery: the credit of a mod that replaces the typewriter: when an active model
+// pack replaces it (id = totd-typewriter, for the shown source), the mod's own credit (the first line of the CREDITS.txt in
+// its folder) with its name, else "Replaced by mod: <name>"; empty: no mod (the entry's own facts: Jerd's credit)
+static std::string typewriterFacts(Source s)
+{
+    for (const ModPack& p : texturePacks().active())
+        for (const ModPack::ModelRepl& r : p.modelRepls) {
+            if (r.id != kTypewriterModel || !(p.targets & r.targets & (s == Source::PC ? 1 : 2))) continue;
+            std::string credit;
+            std::error_code ec;
+            for (const char* n : {"CREDITS.txt", "credits.txt"}) {
+                std::ifstream f(std::filesystem::path(p.dir) / n);
+                for (std::string l; credit.empty() && std::getline(f, l);) {
+                    for (char c : l)
+                        if (c >= 32 && c < 127) credit += c;
+                    while (!credit.empty() && credit.back() == ' ') credit.pop_back();
+                    credit.erase(0, credit.find_first_not_of(' '));
+                }
+                if (!credit.empty()) break;
+            }
+            if (credit.size() > 90) credit.resize(90);
+            return credit.empty() ? "Replaced by mod: " + p.name : "Replaced by mod: " + p.name + ". Model credit - " + credit;
+        }
+    return {};   // (no mod: the entry's own facts, Jerd's credit)
+}
+
 std::string Gallery::facts() const
 {
     const GalleryEntry& e = galleryEntries()[size_t(index_)];
+    if (e.type < 0 && std::strtoul(e.models, nullptr, 16) == kTypewriterModel) {
+        const std::string mod = typewriterFacts(source_);
+        return mod.empty() ? e.facts : mod;
+    }
     const GalleryCutLook* c = e.type >= 0 ? galleryCutLook(e.type) : nullptr;
     return c ? c->facts : e.facts;
 }
@@ -1947,6 +3496,7 @@ std::string Gallery::sourceLabel() const { return source_ == Source::PC ? "PC" :
 std::string Gallery::motionLabel() const
 {
     const std::string of = std::to_string(motion_ + 1) + " / " + std::to_string(motions_.size());
+    if (ownClips()) return galleryClipLabel(galleryClipNames(rigModel_.skin.get()), clip_);   // galanim: the rig's own clips
     if (galleryEntries()[size_t(index_)].type < 0)   // still models: their damage steps
         return motions_.size() > 1 ? "Step " + of + (motion_ == 0 ? "  (whole)" : "  (damaged)") : "";
     if (motions_.empty()) return "-";
@@ -1967,9 +3517,39 @@ int Gallery::pcBloodWanted() const
     return std::clamp(blood_.color, 0, 4);
 }
 
+GalleryBlood Gallery::blood() const
+{
+    GalleryBlood b = blood_;
+    const packblood::Pick& pick = packblood::creature();
+    const bool own = bloodOwn_ && b.color == ownColor_ && b.rgb == ownRgb_;   // (nothing picked here yet)
+    if (!bloodSet_ || customOn_ || b.rainbow.on || !open_ || entryNow().type < 0) return b;
+    if (!own && !(pick.on ? b.color == 5 && b.rgb == int(pick.rgb) : b.color == 0)) return b;
+    const GalleryEntry& e = entryNow();
+    const bool packs = galleryIsHotd2(e.category) || (e.rigKind == 1 && bodyblood::packCard(e.name));   // (the pack's bodies)
+    if (const int c = e.rigKind == 1 ? bodyblood::ofCard(e.name) : bodyblood::ofType(e.type, anim_); c >= 0)
+        b.color = c == 0xFF0000 ? 0 : 5, b.rgb = c;
+    else if (own && pick.on && packs) {   // (HOTD1's creatures keep HOTD1's Blood Color)
+        b.color = 5, b.rgb = int(pick.rgb);
+        if (pick.rainbow) b.rainbow.on = true, b.rainbow.creature = 1, b.rainbow.together = 0;
+    }
+    return b;
+}
+
+void Gallery::startBlood(const GalleryBlood& b)
+{
+    bloodOwn_ = false;
+    setBlood(b);
+    bloodOwn_ = true, ownColor_ = blood_.color, ownRgb_ = blood_.rgb;
+}
+
 void Gallery::setBlood(const GalleryBlood& b)
 {
+    const GalleryBlood shown = blood(), was = blood_;
     blood_ = b;
+    if (bloodOwn_ && b.color == shown.color && b.rgb == shown.rgb)   // (another setting changed: the color stays each body's own)
+        blood_.color = was.color, blood_.rgb = was.rgb;
+    if (bloodOwn_ && b.rainbow.on == shown.rainbow.on)   // (a pack's Rainbow is its entries' alone)
+        blood_.rainbow.on = was.rainbow.on;
     blood_.color = std::clamp(blood_.color, 0, 5);
     blood_.rgb &= 0xFFFFFF;
     blood_.rainbow.creature = std::clamp(blood_.rainbow.creature, 0, 2);
@@ -2058,6 +3638,24 @@ void Gallery::damageInit()
             dmg_.chain[c][s] = m;
             dmg_.len[c] = s + 1;
         }
+    // the cut creatures' torn stumps (Survival, Horde: game/cut_gore.h): the head; an arm its hand, then its forearm
+    if (e.type == 12 && dmg_.len[1] == 2) dmg_.chain[1][2] = dmg_.chain[1][1], dmg_.chain[1][1] = kBentleyHead, dmg_.len[1] = 3, ++dmg_.blowOff;   // (Debu's head)
+    for (int c = 1; c < 16; ++c) {
+        int n = cutWoundSteps(e.type, c);
+        std::fill_n(dmg_.chain[c], n, kKeepModel);
+        if (const uint32_t m = cutGoreStump(e.type, c); m != 0 && (n == 0 || (c != 4 && c != 5))) dmg_.chain[c][n++] = m;
+        if (n > 0) dmg_.len[c] = n;
+    }
+    // an arm from the hand up (user 2026-12-29: "floating textures and gore"): the hand's wounds, then the forearm's (its last: the
+    // hand has fallen off), then the upper arm's (the forearm has). All at once, the way it was, showed what the game never does:
+    // hands and forearms in the air beyond a torn end
+    for (const auto& [hand, fore, upper] : {std::array<int, 3>{6, 4, 2}, std::array<int, 3>{7, 5, 3}}) {
+        bool has[2] = {};
+        for (const SkeletonNode& n : sk.nodes)
+            if (n.model) has[0] = has[0] || anim_.partClass(e.type, n.joint) == hand, has[1] = has[1] || anim_.partClass(e.type, n.joint) == fore;
+        dmg_.before[fore] = has[0] ? dmg_.len[hand] : 0;
+        dmg_.before[upper] = dmg_.before[fore] + (has[1] ? dmg_.len[fore] : 0);
+    }
     // the parts this skeleton has, their steps; what the damage routines can cut off (joints 2 the head, 3 / 6 the
     // right / left arm: part_damage_head_off and the rest)
     unsigned cutJoints = 0;
@@ -2068,7 +3666,7 @@ void Gallery::damageInit()
         if (!n.model) continue;
         const int cls = anim_.partClass(e.type, n.joint), p = partOfClass(cls);
         if (p < 0 || cls < 0 || cls >= 16) continue;
-        dmg_.steps[p] = std::max(dmg_.steps[p], dmg_.len[cls]);
+        dmg_.steps[p] = std::max(dmg_.steps[p], dmg_.before[cls] + dmg_.len[cls]);
         dmg_.any = dmg_.any || dmg_.len[cls] > 0;
     }
     if (!dmg_.any) return;
@@ -2084,7 +3682,11 @@ void Gallery::damageInit()
     for (int p : {kPartRightArm, kPartLeftArm}) {
         bool has = false;
         for (const SkeletonNode& n : sk.nodes) has = has || (n.model && partOfClass(anim_.partClass(e.type, n.joint)) == p);
-        dmg_.canGo[p] = dmg_.canGo[p] && has;
+        // (an arm the game takes off only with the chest's last wound, the head and both arms at once, is never seen gone alone: user
+        // 2026-12-29, "are all these models with the arm off / head off labels just examples?")
+        bool alone = false;
+        for (const CutRule& r : cutRules()) alone = alone || (r.routine == dmg_.routine && (r.joints & (kJ3 | kJ6)) && !(r.joints & kJ2));
+        dmg_.canGo[p] = dmg_.canGo[p] && has && alone;
     }
     if (std::getenv("HOTD_GALLERY_DAMAGE_LOG")) {   // testing: the type's tables
         std::fprintf(stderr, "gallery damage: type %d routine %X blow-off %d steps", e.type, dmg_.routine, dmg_.blowOff);
@@ -2138,6 +3740,12 @@ std::string Gallery::damageNote() const
     return "";
 }
 
+int Gallery::damageStepOf(int type, int joint) const
+{
+    const int cls = anim_.partClass(type, joint), p = partOfClass(cls);
+    return p < 0 || cls < 0 || cls >= 16 ? 0 : std::clamp(dmgStep_[p] - dmg_.before[cls], 0, dmg_.len[cls]);
+}
+
 void Gallery::damageModels(const Skeleton& sk, std::vector<uint32_t>& model, std::vector<bool>& gone) const
 {
     const size_t n = sk.nodes.size();
@@ -2153,7 +3761,7 @@ void Gallery::damageModels(const Skeleton& sk, std::vector<uint32_t>& model, std
         cls[i] = anim_.partClass(type, sk.nodes[i].joint);
         const int p = partOfClass(cls[i]);
         if (p < 0 || cls[i] >= 16) continue;
-        const int s = std::min(dmgStep_[p], dmg_.len[cls[i]]);
+        const int s = damageStepOf(type, sk.nodes[i].joint);
         for (int k = 0; k < s; ++k) {   // part_hit's steps in order (0x7B0: the part keeps its model)
             const uint32_t m = dmg_.chain[cls[i]][k];
             stepModel[i] = m;
@@ -2184,6 +3792,7 @@ void Gallery::damageModels(const Skeleton& sk, std::vector<uint32_t>& model, std
     };
     for (size_t i = 0; i < n; ++i) {
         if (!stepModel[i]) continue;
+        if (cutGoreType(type) && (cls[i] == 8 ? damageStepOf(type, sk.nodes[i].joint) >= cutWoundSteps(type, 8) : cls[i] < 8 && stepModel[i] != kKeepModel)) children(i, [&](size_t c) { gone[c] = true; });
         applyRules(i, stepModel[i]);
         // type 0's head placeholder: its parent takes the type's damage model (and that model's cut)
         if (dmg_.routine == kDkiller && stepModel[i] == kNoModel && sk.nodes[i].parent >= 0)
@@ -2192,6 +3801,18 @@ void Gallery::damageModels(const Skeleton& sk, std::vector<uint32_t>& model, std
                 applyRules(size_t(sk.nodes[i].parent), pm);
             }
     }
+    // an arm's part torn to its last model: what hangs on it has fallen off (part_hit: a part whose role severs, PartRole +4, loses
+    // it with its last step)
+    for (size_t i = 0; i < n; ++i) {
+        if (!stepModel[i] || cls[i] < 2 || cls[i] > 5 || damageStepOf(type, sk.nodes[i].joint) < dmg_.len[cls[i]]) continue;
+        const size_t role = 0x1184E0 + (size_t(type) * 31 + size_t(sk.nodes[i].joint)) * 8;
+        if (const std::vector<uint8_t>& rom = anim_.maincpu(); cutGoreType(type) ? cutGoreSevers(type, cls[i]) : role + 4 < rom.size() && rom[role + 4] != 0) children(i, [&](size_t c) { gone[c] = true; });
+    }
+    // MrG's right arm: what is still drawn below its torn upper part (cut_stump.h)
+    for (size_t i = 0; i < n; ++i)
+        if (cls[i] == 2 && stepModel[i] != 0)
+            for (size_t c = 0; c < n; ++c)
+                if (cutArmGone(type, cls[c], sk.nodes[c].model)) model[c] = kNoModel;
     // a part "Off": the part from its top (its parent another part's): the head knocked off, an arm cut at the shoulder
     for (int p = 0; p < kGalleryParts; ++p) {
         if (!dmg_.canGo[p] || dmgStep_[p] <= dmg_.steps[p]) continue;

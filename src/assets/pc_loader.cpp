@@ -556,7 +556,10 @@ std::unique_ptr<StageData> PcSource::loadStage(int stage, std::string& err)
         pal.resize(1024);
     };
     std::vector<uint8_t> tbl, pal, btbl, bpal;
-    if (!std::getenv("HOTD_PC_NO_PAL")) {
+    // #103 (3): PcConfig::direct (PC Renderer: Direct3D, 16-bit textures): the stage palette is not used (the Hangedman's
+    // wings greenish, the night sky pure blue, the bats navy, as the reporter's Direct3D capture); no BROWN pages either
+    // (pcgfx3: the Direct3D driver's grey look is a veil over the 3D, FUN_00418FE0, never brown.pal: Hud::kD3dGrey)
+    if (!std::getenv("HOTD_PC_NO_PAL") && !cfg_.direct) {
         readPal("STAGE" + std::to_string(fileN <= 4 ? fileN : 1), tbl, pal);
         readPal("BROWN", btbl, bpal);
     }
@@ -602,6 +605,14 @@ std::unique_ptr<StageData> PcSource::loadStage(int stage, std::string& err)
     }
     if (!pages.empty() && !btbl.empty() && !readVmcPages(vmc, pages, ts.layersBrown, err, &btbl, &bpal))
         return nullptr;
+    if (!btbl.empty()) {   // h2look: the brown ramp (grey level L -> the opaque grey texel (L >> 3) x 3 through BROWN.TBL / .PAL)
+        ts.brownRamp.resize(64 * 3);
+        for (int i = 0; i < 64; ++i) {
+            const int g = (i * 4 + 2) >> 3;
+            const uint8_t* e = bpal.data() + size_t(btbl[size_t(0x8000 | g << 10 | g << 5 | g)]) * 4;
+            std::copy_n(e, 3, &ts.brownRamp[size_t(i) * 3]);
+        }
+    }
     ts.pageIds = pages;
     if (ts.layers.empty()) ts.layers.push_back(std::vector<uint8_t>(size_t(kPage) * kPage * 4, 255));
     out->textureSets.push_back(std::move(ts));
@@ -620,7 +631,11 @@ std::unique_ptr<StageData> PcSource::loadStage(int stage, std::string& err)
         // channel in the paletted surface; the driver path that drops the vertex alpha not read). Drawn opaque now;
         // HOTD_PC_HALF_ALPHA=1: the old alpha-0x7F pass. UNVERIFIED (teaser) for the other users of the bit (the hit
         // sparks 0x39-0x4A, effects 0x6-0x23, world 0x928 / 0xCF5)
-        static const bool halfAlpha = std::getenv("HOTD_PC_HALF_ALPHA") != nullptr;
+        static const bool halfAlphaEnv = std::getenv("HOTD_PC_HALF_ALPHA") != nullptr;
+        // pcgfx3: that capture is the software driver (the harness runs plain THOTD.EXE). 0x577870 / 0x577600 are the
+        // Direct3D driver's (its table 0xC66EF8 +0x80 / +0x84; the software driver's are 0x57EEB0 / 0x57ECB0): with PC
+        // Renderer Direct3D (PcConfig::direct, its 16-bit textures: texel alpha 1, MODULATEALPHA) they are drawn at alpha 0x7F
+        const bool halfAlpha = halfAlphaEnv || cfg_.direct;
         static const char* dumpModel = std::getenv("HOTD_PC_DUMP_MODEL");   // debugging: one model's polygons
         const bool dump = dumpModel && std::strtoul(dumpModel, nullptr, 16) == o.id;
         for (const RawPoly& p : o.polys) {
@@ -657,6 +672,16 @@ std::unique_ptr<StageData> PcSource::loadStage(int stage, std::string& err)
                 v[k].color[1] = uint8_t(p.color >> 8);
                 v[k].color[2] = uint8_t(p.color);
                 v[k].color[3] = 255;
+                if (p.textured)   // (unused there: the page's own number, the same in every stage: the Character Creator's face and armor places)
+                    v[k].color[0] = uint8_t(p.tex), v[k].color[1] = uint8_t(p.tex >> 8);
+            }
+            if (!p.textured) {
+                float longest = 0, area = len * 0.5f;
+                for (int a = 0; a < p.nv; ++a)
+                    for (int b = 0; b < a; ++b) longest = std::max(longest, std::hypot(v[a].pos[0] - v[b].pos[0], v[a].pos[1] - v[b].pos[1], v[a].pos[2] - v[b].pos[2]));
+                if (p.nv == 4) area *= 2;   // (near enough)
+                if (area < 0.12f * longest * longest)
+                    for (int k = 0; k < p.nv; ++k) v[k].flags |= kThin;
             }
             const int tri[2][3] = {{0, 1, 2}, {0, 2, 3}};
             for (int t = 0; t < (p.nv == 4 ? 2 : 1); ++t)

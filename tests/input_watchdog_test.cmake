@@ -1,0 +1,26 @@
+# module.input_watchdog (tests/CMakeLists.txt): hotd --input-test with a time limit so short that the watchdog fires on its
+# first step (the launcher, no game loaded). The run ends as a failed input test by design, so the rule is its output:
+# the "TIMED OUT" line and no crash. Needs HOTD_TEST_ARCADE and HOTD_TEST_PC (or _PC_HARNESS), else skipped (77).
+cmake_minimum_required(VERSION 3.21)
+set(arcade "$ENV{HOTD_TEST_ARCADE}")
+set(pc "$ENV{HOTD_TEST_PC_HARNESS}")
+if(NOT pc)
+    set(pc "$ENV{HOTD_TEST_PC}")
+endif()
+if(NOT arcade OR NOT EXISTS "${arcade}" OR NOT pc OR NOT EXISTS "${pc}")
+    message("SKIP input_watchdog: HOTD_TEST_ARCADE / HOTD_TEST_PC not set or missing")
+    cmake_language(EXIT 77)
+endif()
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}/pref")
+set(ENV{HOTD_PREF_DIR} "${WORK}/pref")
+set(ENV{HOTD_INPUT_TEST_LIMIT} "0.001")
+execute_process(COMMAND ${EXE} --arcade "${arcade}" --pc "${pc}" --mute --input-test "${WORK}/input.txt"
+                OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 240 RESULT_VARIABLE rc)
+string(APPEND out "${err}")
+file(WRITE "${WORK}/out1.txt" "${out}")
+if(out MATCHES "CRASH:" OR NOT out MATCHES "input test: TIMED OUT after")
+    message("FAILED input_watchdog: exit ${rc}, output: ${WORK}/out1.txt")
+    cmake_language(EXIT 1)
+endif()
+message("PASSED input_watchdog")

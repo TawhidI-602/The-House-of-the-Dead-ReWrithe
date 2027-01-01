@@ -23,6 +23,17 @@ constexpr uint32_t kPlayerGunHand = 0x719, kPlayerEmptyHand = 0x36B, kGunOnlyKey
 // main_data) of a "PN_..." string per ID; IDs without a name hold 0 and get "". "_DD" at the end marks a shadow model.
 std::vector<std::string> arcadeObjectNames(const std::vector<uint8_t>& mainData);
 
+// hordedet (2026-12-20): the arcade world's shape without textures or a view (game/stage_walls.h: the Magician's Hand's
+// stage, the same headless, drawn and with any Models setting): each placement of the chapter's table (stage 0-3) with
+// its model's visible polygons in world space, 9 floats a triangle (its corners). The sky models left out. Reads only
+// maincpu.bin, the model table of main_data.bin and the placed models' polygons
+struct ArcadeWorldPiece {
+    int romIndex = -1;          // its index in the chapter's placement table (the draw zones' lists use it)
+    uint32_t id = 0;            // object ID
+    std::vector<float> tris;
+};
+bool arcadeWorldGeometry(const std::string& regionsDir, int stage, std::vector<ArcadeWorldPiece>& out, std::string& err);
+
 struct ArcadeConfig {
     std::string regionsDir;   // maincpu.bin, main_data.bin, polygons.bin, textures.bin
     std::string dumpsDir;     // MAME dumps: <tag>_texram.bin, <tag>_palette.bin, <tag>_colorxlat.bin

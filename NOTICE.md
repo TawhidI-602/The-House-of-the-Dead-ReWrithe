@@ -64,6 +64,9 @@ with.
 - `data/typing/ding.wav` (The Typing of the Dead 0's bell) is made from **"Typewriter, bell #2"** by Joseph SARDIN,
   BigSoundBank.com (sound 2845); public domain under Creative Commons Zero (CC0 1.0). Mixed half clean, half 8-bit
   22 kHz for this project.
+- `data/totd/typewriter/` (The Typing of the Dead 0's typewriter on the players' backs in cut-scenes) is **"Low Poly
+  Typewriter"** by **Jerd**, OpenGameArt.org (https://opengameart.org/content/low-poly-typewriter, 2019); CC0 1.0. Modified for this
+  project: the monitor removed, three plain colors, recentered, two strap boxes added (`license.txt` there).
 - The Typing of the Dead 0's design reference (no footage is included or used in the game): the playthrough video "The
   Typing of the Dead [PC] by SEGA ($6,132,600) [HD] [1080p60]" by the YouTube channel **Saturn Memories**
   (youtube.com/@SaturnMemories, https://www.youtube.com/watch?v=SDK88HHndK4).
@@ -80,9 +83,15 @@ with.
   reference playthrough "The House Of The Dead (PC) - Doblaje español ORIGINAL" (https://youtu.be/OVnjusRO1wk).
   No Spanish game file is included: the voices are read from the player's own Spanish copy; only file sizes and SHA-1
   hashes are in the source (`src/game/pc_manifest_es.inc`).
+- RS3 Reaper light gun feedback (`src/game/gun_feedback.*`): vdlex0 (GitHub #115), MIT
 - Native Wii Remote support: zedhqx4 (GitHub PR #85), MIT; protocol / calibration adapted from GitFist/hotd2-re (via the fork zedhqx4/hotd2-re)
   (MIT). The files: `src/game/wiimote*.cpp`, `src/game/wiimote.h`, `tests/wiimote_test.cpp`; their license text:
   `src/game/wiimote_LICENSE.txt` (below; `docs/wiimotes.md`).
+- The HOTD2 add-on importer (`src/addon/hotd2`, the setup's HOTD2 Add-on page): the NAOMI cartridge's layout, tables
+  and volumes as found by **HOTD2RE by GitFist** (github.com/GitFist/hotd2-re, MIT). Our own code; nothing of HOTD2 is
+  included, and the pack is made on the player's PC from their own files. Its reader of the PC version's Japanese CD
+  follows the InstallShield cabinet layout as read by **unshield** by David Eriksson (github.com/twogood/unshield, MIT);
+  our own code.
 - The Windows package also carries Microsoft's Visual C++ runtime DLLs (`msvcp140*.dll`, `vcruntime140*.dll`), the
   redistributable files of Visual Studio 2022, shipped as Microsoft allows for programs built with it.
 - Third-party code that is NOT compiled into the program: the Model 2 knowledge above (MAME), the developer tools in
@@ -103,6 +112,7 @@ with.
 | Xelu's Free Controller & Key Prompts | `data/ui/prompts/xelu/` | CC0 1.0 | `data/ui/prompts/LICENSE-Xelu.txt` |
 | Kenney Input Prompts 1.5A | `data/ui/prompts/kenney/` | CC0 1.0 | `data/ui/prompts/LICENSE-Kenney.txt` |
 | "Typewriter, bell #2" (Joseph SARDIN, BigSoundBank.com, sound 2845) | `data/typing/ding.wav` | CC0 1.0 | not required |
+| "Low Poly Typewriter" (Jerd, OpenGameArt.org; modified) | `data/totd/typewriter/` | CC0 1.0 | `data/totd/typewriter/license.txt` |
 | Visual C++ runtime (Windows only) | `bin/` | Microsoft Visual Studio redistributable | Visual Studio's license terms |
 | ANGLE (The ANGLE Project Authors, chromium/7258; Windows only) | `bin/libEGL.dll`, `bin/libGLESv2.dll` (the DirectX renderer; built by vcpkg's `angle` port from Google's sources) | BSD-3-Clause | below |
 | xxHash (Yann Collet; inside ANGLE) | `bin/libGLESv2.dll` | BSD-2-Clause | below |

@@ -6,6 +6,7 @@
 // camera 0x97490 and the route map's tasks 0x5CCD0 / 0x5CF50 are the port's (src/port/game_over.cpp), capture-proven
 // (proofs-5); the rest here is UNVERIFIED.
 #include "game/audio.h"
+#include "game/zombie_looks.h"
 #include "game/runtime.h"
 
 namespace hotd::game {
@@ -38,6 +39,14 @@ template <class M> void palette_fade_finish_if_running(M& mem)
     mem.set32(0x517CAC, 0);
     mem.template at<uint16_t>(0x51F9EE) = 0;
 }
+
+// a cue to the audio with the chapter it is played in (a mod's ch<C>_track<NN>; 0 outside play: game mode 4)
+void audioCue(Runtime& rt, uint32_t cue)
+{
+    const int ch = rt.mem.at<int8_t>(G::chapter);
+    rt.audio->chapter = rt.mem.at<int16_t>(G::game_mode) == 4 && ch >= 0 && ch < 4 ? ch + 1 : 0;
+    rt.audio->gameCue(cue);
+}
 } // namespace
 
 // 0x154D0 sound_cue: the command goes into the 16-entry queue (0x512360, count 0x512344 below 15, write index
@@ -47,19 +56,35 @@ template <class M> void palette_fade_finish_if_running(M& mem)
 // modelled: the attract sound is on.) UNVERIFIED (teaser)
 void Runtime::sound_cue(uint32_t cue)
 {
+    const uint32_t civ = civCue_;   // civvoices: heard instead of the cue; the game's queue below holds the cue as ever
+    civCue_ = 0;
+    const bool cry = cryOwn_;
+    cryOwn_ = false;
     if (boss_next_on())   // Boss Mode's undrawn walk-up: THOTD.EXE's sound_cue 0x412000 plays nothing while pc_boss_next
         return;
     if (survival.active() && survival_cue(cue))   // Survival Mode: its silent lead-in (survival.cpp)
         return;
     if (weapons.on() && weapons.cue(*this, cue))   // the weapons' own shots and reloads (game/weapons.h)
         return;
+    if (hitCue_ != 0 && (cue == 0xA0120A || cue == 0xA0125F)) {   // worldhits: a HOTD2 pack's hit sound, past the board
+        const uint32_t own = hitCue_;
+        hitCue_ = 0;
+        if (cueLog)
+            cueLog->push_back(own);
+        if (audio)
+            audioCue(*this, own);
+        else if (silentCues)
+            silentCues->emplace_back(frameCount, own);
+        return;
+    }
+    const bool own = cry || (zombielooks::active() && zombie_speaks());   // zombielook: a HOTD1-look creature's voice: the game's own
     if (!audio || !audio->boardOn()) {
         if (cueLog)
             cueLog->push_back(cue);
         if (audio)
-            audio->cue(cue);
+            zombie_audio(civ ? civ : cue, own);
         else if (silentCues)
-            silentCues->emplace_back(frameCount, cue);
+            silentCues->emplace_back(frameCount, civ ? civ : cue);
         return;
     }
     const uint32_t n = mem.u32(0x512344);
@@ -67,9 +92,18 @@ void Runtime::sound_cue(uint32_t cue)
         mem.set32(0x512344, n + 1);
         const uint32_t w = mem.u32(0x51234C);
         mem.set32(0x512360 + (w & 0xF) * 4, cue);
+        ownQueued_[w & 0xF] = own;
+        civQueued_[w & 0xF] = civ;
         mem.set32(0x51234C, (w + 1) & 0xF);
     }
     mem.set32(0x512350, 0);
+}
+
+void Runtime::zombie_audio(uint32_t cue, bool own)
+{
+    if (own) audio->leaveOutSounds(zombielooks::config().packDir);
+    audioCue(*this, cue);
+    if (own) audio->leaveOutSounds({});
 }
 
 // 0x15590 sound_send3: straight to the board, past the queue
@@ -80,7 +114,7 @@ void Runtime::sound_send3(uint32_t v)
     if (cueLog)
         cueLog->push_back(v);
     if (audio)
-        audio->cue(v);
+        zombie_audio(v, zombielooks::active() && zombie_speaks());
     else if (silentCues)
         silentCues->emplace_back(frameCount, v);
 }
@@ -105,7 +139,7 @@ void Runtime::sound_queue_drain()
     if (cueLog)
         cueLog->push_back(cue);
     if (audio)
-        audio->cue(cue);
+        zombie_audio(civQueued_[r & 0xF] ? civQueued_[r & 0xF] : cue, ownQueued_[r & 0xF]);
 }
 
 bool Runtime::player_out(int p) const

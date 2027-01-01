@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace hotd::disc {
 
@@ -35,5 +37,25 @@ std::string cueFor(const std::string& path);
 // name or folders (Linux / macOS) and with "\" separators; none found: the name as written
 std::string cueFile(const std::string& cue, std::string name);
 int ripAudio(const std::string& path, const std::string& outDir, std::string& err);
+
+// an image's files read in place (nothing is extracted; the HOTD2 add-on reads its cabinets so)
+class Volume {
+public:
+    struct File {
+        std::string path;   // relative, '/'
+        uint32_t lba = 0, size = 0;
+    };
+    Volume();
+    ~Volume();
+    bool open(const std::string& path, std::string& err);
+    const std::vector<File>& files() const { return files_; }
+    // n bytes of file f from byte `off`; false: past its end, or the image ends
+    bool read(const File& f, uint64_t off, uint8_t* out, size_t n) const;
+
+private:
+    struct Data;
+    std::unique_ptr<Data> data_;
+    std::vector<File> files_;
+};
 
 } // namespace hotd::disc

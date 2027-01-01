@@ -39,7 +39,8 @@ struct WeaponDef {
     int magazine = 6;               // rounds a magazine (1..99)
     int reserveMags = 4;            // magazines outside the gun when full (bought / a pickup / Max Ammo); -1: never runs out
     int reload = 36;                // frames a reload takes (0: at once, the game's own)
-    int period = 0;                 // a held trigger fires every n frames (0: one shot a pull)
+    bool perRound = false;          // the reload loads a round (a shell) a step of `reload` frames; a shot interrupts it (the shotgun)
+    int period = 0;                // a held trigger fires every n frames (0: one shot a pull)
     int burst = 1;                  // a pull of an input that cannot hold (pads, light guns): shots
     int damage = 100;               // percent of the game's own damage a hit
     int pellets = 0;                // extra rays (the shotgun)
@@ -144,6 +145,11 @@ public:
     struct ShopItem { uint32_t model; float x, y, scale; };   // arcade screen units (y up)
     std::vector<ShopItem> shopItems;               // Survival: this frame's floating items (set by SurvivalMode)
     void overlay(const Runtime& rt, std::vector<DrawModel>& out) const;
+    // weaponhud (user 2026-12-17, Horde / Survival): a weapon's icon: its own model (the handgun's without the hand for
+    // every gun, the game has no other gun model; the Magician's Hand its own) held still, the muzzle / fingertips to
+    // the top right, lit as every overlay model. (ax, ay): the middle in arcade screen units (y up); size: its length
+    // in those units; copy 1: the dual pistols' second gun, a little back and under
+    static DrawModel iconModel(int weapon, float ax, float ay, float size, int copy = 0);
     std::string notice[4];                         // a seat's moment ("SMG EMPTY", "RIFLE"): the HUD shows it ..
     uint64_t noticeUntil[4] = {};                  // .. up to this frame
     // a pickup under the aim (arcade screen units): its index, -1 none

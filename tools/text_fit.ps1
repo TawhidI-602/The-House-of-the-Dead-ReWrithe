@@ -1,5 +1,5 @@
 # text_fit.ps1: "does every text fit" over all languages and two window sizes (docs/testing.md). Per language
-# (data\lang\*.txt) and size (640x480, 1920x1080 by default):
+# (languages\*.txt) and size (640x480, 1920x1080 by default):
 #   - the menus: --lang-check <code> with HOTD_LANG_SIZE=WxH (every menu screen of both menu styles, Classic and Remake;
 #     OVERFLOW = wider than its box or the screen, BROKEN = cut through a letter)
 #   - the in-mode HUD: --render --text-fit runs of Survival and Typing of the Dead 0 (TEXTFIT = a HUD text
@@ -34,7 +34,7 @@ if (-not $Root) { $Root = $here }
 if ($Langs.Count -eq 1 -and $Langs[0] -match ",") { $Langs = $Langs[0].Split(",") }
 if ($Sizes.Count -eq 1 -and $Sizes[0] -match ",") { $Sizes = $Sizes[0].Split(",") }
 if ($Modes.Count -eq 1 -and $Modes[0] -match ",") { $Modes = $Modes[0].Split(",") }
-if ($Langs.Count -eq 0) { $Langs = @(Get-ChildItem (Join-Path $here "data\lang") -Filter *.txt | ForEach-Object { $_.BaseName }) }
+if ($Langs.Count -eq 0) { $Langs = @(Get-ChildItem (Join-Path $here "languages") -Filter *.txt | ForEach-Object { $_.BaseName }) }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $files = "--arcade `"$(Join-Path $Root 'private\hotd.zip')`" --pc `"$PcDir`""
 $modeArgs = @{

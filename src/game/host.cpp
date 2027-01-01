@@ -57,6 +57,7 @@ bool Host::load(const std::string& regionsDir, const std::string& snapshot, cons
     std::memcpy(copro_.data(), copro.data(), copro_.size() * 4);
     tgp_ = std::make_unique<Tgp>(copro_.data(), copro_.size());
     runtime_ = std::make_unique<Runtime>(*mem_, *tgp_);
+    runtime_->regionsDir = regionsDir;   // (hordedet: the Hand's stage walls, game/stage_walls.h)
     // stack locals the port passes by address (Game::local_alloc): a scratch region of their own outside the original
     // map (the work RAM's top is used by the heap later in the game)
     constexpr uint32_t kLocals = 0x700000;

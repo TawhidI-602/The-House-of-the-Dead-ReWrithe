@@ -1,9 +1,25 @@
 // The runtime host: the arcade's task system and heap on the original memory, the routine dispatch, game_frame
 // (runtime.h). The task loop (0x14CE0 .. 0x15150) read from the disassembly; UNVERIFIED (teaser): no capture proof yet
 // (they are exercised by every frame the runtime plays). The heap and the task creation: the port's (tasks.cpp).
+#include "game/zombie_looks.h"
+#include "game/hotd2blood.h"
+#include "game/gunflash.h"
+#include "game/heel_lift.h"
+#include "game/hotd2hits.h"
+#include "game/hotd2splash.h"
 #include "game/runtime.h"
 #include "game/diff_replay.h"
 #include "game/cosmods.h"
+#include "game/bodies_stay.h"
+#include "game/mrg_moves.h"
+#include "game/own_shadow.h"
+#include "game/cut_fall.h"
+#include "game/cut_gore.h"
+#include "game/syndy_arms.h"
+#include "game/syndy_fall.h"
+#include "game/hotd2fx.h"
+#include "game/hotd2magician.h"
+#include "game/typewriter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +29,7 @@
 #include <cstring>
 
 namespace hotd::game {
+void zpDump(Runtime& rt);   // zombieplay (game/zombieplay.cpp): HOTD_ZP_DUMP
 
 using G = A::G;
 using F = A::F;
@@ -454,6 +471,7 @@ void Runtime::geo_write(uint32_t port, uint32_t value)
                     d.part = drawBody_ != 0 ? drawPart_ : 0;
                     d.bossPart = drawBody_ != 0 ? drawBossPart_ : 0;
                     d.task = mem.u32(G::task_current);
+                    if (zombielooks::active()) d.hotd1Look = zombie_look(d.body, d.task, id);
                     bool finite = true;
                     for (float v : d.m)
                         finite = finite && std::isfinite(v);
@@ -503,7 +521,7 @@ void Runtime::hw_write32(uint32_t addr, uint32_t value)
             // doubled (Curien's coat, the light trousers and legs pure white). Now it comes back with the arcade's
             // fade-in (363 frames); the ending's own fade from white (chapter.cpp) is unchanged
             else if (pcModels && mem.at<int32_t>(0x517CA4) == 0 && pcFade.to > 1.5f)
-                pcFadeStart(pcFadeLevel(), 1.0f, 6050);
+                pcFadeStart(pcFadeLevel(), 1.0f, 6050, true);
         }
     }
 }
@@ -513,6 +531,45 @@ int Runtime::paletteWhite() const
     if (mem.at<uint16_t>(0x51F704) == 0 || mem.at<uint16_t>(G::palette_grey_on) != 0)
         return -1;
     return paletteWhite_;
+}
+
+// zombielook (game/zombie_looks.h): does this draw show HOTD1's own creature? A body part by its creature (the body is its
+// task: +8 its serial), a loose piece (a shot-off head ..) by the task that made it (+0x1C: that one's serial). Read only
+bool Runtime::zombie_look(uint32_t body, uint32_t task, uint32_t model)
+{
+    namespace z = zombielooks;
+    const z::Config& c = z::config();
+    if (body != 0) {
+        if (!mem.mapped(body) || !mem.mapped(body + 0xCE) || c.types.count(mem.at<int16_t>(body + 0xCC)) == 0) return false;
+        const uint32_t serial = mem.u32(body + 8);
+        const bool own = z::isHotd1(c.look, serial);
+        static const bool trace = std::getenv("HOTD_ZOMBIE_TRACE") != nullptr;   // testing: each creature's look, once
+        if (const auto it = zombieTasks_.find(body); trace && (it == zombieTasks_.end() || it->second != serial))
+            std::fprintf(stderr, "zombie: serial %u type %d %s\n", serial, int(mem.at<int16_t>(body + 0xCC)), own ? "HOTD1" : "HOTD2");
+        zombieTasks_[body] = serial;
+        return own;
+    }
+    if (c.models.count(model) == 0 || task == 0 || !mem.mapped(task + 0x1C)) return false;
+    return z::isHotd1(c.look, mem.u32(task + 0x1C));
+}
+
+// zombielook: whose voice is a sound cued now? The running task's creature, else the creature that made the task (its
+// +0x18, +0x1C its serial); one not drawn yet (its first cry) by its type. Read only
+bool Runtime::zombie_speaks()
+{
+    namespace z = zombielooks;
+    const z::Config& c = z::config();
+    const uint32_t t = mem.u32(G::task_current);
+    if (t == 0 || !mem.mapped(t) || !mem.mapped(t + 0x1C)) return false;
+    auto known = [&](uint32_t task, uint32_t serial) {
+        const auto it = zombieTasks_.find(task);
+        return it != zombieTasks_.end() && it->second == serial;
+    };
+    if (known(t, mem.u32(t + 8))) return z::isHotd1(c.look, mem.u32(t + 8));
+    if (known(mem.u32(t + 0x18), mem.u32(t + 0x1C))) return z::isHotd1(c.look, mem.u32(t + 0x1C));
+    if (mem.mapped(t - 12) && mem.u32(t - 12) >= 0x100 && mem.mapped(t + 0xCE) && c.types.count(mem.at<int16_t>(t + 0xCC)))
+        return z::isHotd1(c.look, mem.u32(t + 8));
+    return false;
 }
 
 void Runtime::geo_draw_model(uint32_t model)
@@ -526,6 +583,7 @@ void Runtime::geo_draw_model(uint32_t model)
     d.joint = drawJoint_;
     d.task = mem.u32(G::task_current);   // rate: the view's interpolation key (read only)
     d.flat = flatHeader_ != 0 ? header_ram_flat(flatHeader_) : 0xFFFF;
+    if (zombielooks::active()) d.hotd1Look = zombie_look(d.body, d.task, model);
     if (coop4_on() && (model == 0x660 || model == 0x661))   // 4P: players 3 / 4's shot spark (the kSparks ring) in their ramp
         for (uint32_t k = 0; k < 4; ++k)
             if (const uint32_t e = mem.u32(port::coop4::kSparks + k * 8 + 4); mem.u32(port::coop4::kSparks + k * 8) == d.task && d.task != 0 &&
@@ -557,6 +615,8 @@ void Runtime::geo_draw_model(uint32_t model)
     }
     if (!teamFlashDraw(d))
         return;
+    // gunflash (a pack's HOTD2 flash): the ball drawn as the arcade's (a hit's is dropped at the frame's end: gunFlashFrame)
+    const bool packBall = (d.model == 0x660 || d.model == 0x661) && d.task != 0 && mem.u32(d.task) == F::shot_effect_debris && packGunFlash();
     // gunfb: Video > Shot Flash Size: the shot's flash at the aim (0x95140, the star) and its spark (0x95630, the orange
     // ball that starts at the same near point: the big fireball of the shot's first frames) scaled about their own
     // places: their matrices' axes only (draw-only)
@@ -564,6 +624,9 @@ void Runtime::geo_draw_model(uint32_t model)
         (mem.u32(d.task) == F::shot_effect_flash || (mem.u32(d.task) == F::shot_effect_debris && (d.model == 0x660 || d.model == 0x661))))
         for (int k = 0; k < 9; ++k)
             d.m[k] *= shotFlashScale;
+    packBloodDraw(*this, d);   // sprays: a pack's HOTD2 spray and chunks
+    packWorldHitDraw(*this, d);   // worldhits: a pack's HOTD2 hit effects
+    packSplashDraw(*this, d);     // around: a pack's HOTD2 water splash of bodies and leapers
     if (!pc_flash_model(d.model, d.flat))
         return;
     // robust (2026-10-16): a model with a non-finite matrix is not drawn (counted in nanDraws). Seen: blood_burst
@@ -592,7 +655,7 @@ void Runtime::geo_draw_model(uint32_t model)
     // runs on; its place n frames on (start + 20 n along the shot ray from the eye) is pushed out along that ray by
     // another 20 n (the camera's turn since the shot left out). UNVERIFIED (teaser): judged by headless shots.
     // mixmodels (#49): Models: Mixed, the Effects row
-    if (pcFor(kMixEffects) && (model == 0x660 || model == 0x661)) {
+    if (!packBall && pcFor(kMixEffects) && (model == 0x660 || model == 0x661)) {
         const uint32_t t = mem.u32(G::task_current);
         if (mem.u32(t) == F::shot_effect_debris) {
             const uint32_t n = mem.u32(t + 0x50);
@@ -882,6 +945,7 @@ void Runtime::frame_one()
     if (mem.at<int16_t>(G::game_mode) == 4)
         score_line_hide();   // relplay: the score line only in play (draws only: its own cells)
     actor_pm_sync();   // pmextra: PC Mode's extra characters drawn as actors (before players 3 / 4's copies)
+    if (static const bool zpOn = std::getenv("HOTD_ZP_DUMP") != nullptr; zpOn && frameCount == 5) zpDump(*this);
     car_seats_dress();   // carchars: the opening car's seats as their own characters (draws only)
     const size_t ownDraws = drawList.size(), ownSkins = skinDraws.size();
     coop4_scene_bodies();   // 4P phase 6: players 3 / 4's cut-scene bodies (draws only)
@@ -895,6 +959,14 @@ void Runtime::frame_one()
     const uint32_t slot = 0x51EA50 + mem.u32(0x51F620) * 0x154;
     for (uint32_t k = 0; k < 12; ++k)
         camera[k] = mem.f32(slot + 4 * k);
+    cutGoreFrame(*this);   // MrG's stumps (game/cut_gore.h; draws only)
+    cutShadowFrame(*this);   // the cut creatures' shadows (draws only)
+    syndyGripFrame(*this);   // Syndy's mallet the way Gilmore holds his (game/syndy_arms.h; draws only)
+    heelLiftFrame(*this);   // syndyfeet: Syndy's high heels on the floor (game/heel_lift.h; draws only)
+    bodiesStayRuleFrame(*this);   // the Bodies Stay effect (game/bodies_stay.h): this frame's rule, for the mods that keep bodies too (draws only)
+    syndyFallFrame(*this);   // Syndy's falls fitted to her body and hammer (game/syndy_fall.h; draws only)
+    cutFallFrame(*this);   // Disiprin's falls on the floor (game/cut_fall.h; draws only)
+    cutWoundsFrame(*this);   // the cut creatures' wounds (game/cut_wounds.h; draws only)
     ragdoll_frame();   // the Ragdoll mod (game/ragdoll.h): the dead bodies' drawn poses (draws only; after the camera: it needs it)
     // actorswap: the cut-scene viewer's Actors (draws only; off outside the viewer)
     if ((actorPreValid_ = actorView)) {
@@ -904,8 +976,16 @@ void Runtime::frame_one()
     }
     ending_head_fallback();   // charsel: the PC models: the ending's talking heads (draws only)
     actor_swap(ownDraws, ownSkins);
+    skirt_pose(ownDraws);
+    if (static const bool traceFall = survivalEnv("TRACE_FALL") != nullptr; traceFall && survival.active())
+        survival.traceFallers(*this);   // (testing: the falling Ebitans' picture check, with this frame's draws)
     part_owner_check();   // charsel: HOTD_PART_CHECK (testing; draws only)
     bigHeadFrame(*this);   // cosmods: the Big Head mod (game/cosmods.h): the drawn heads scaled (draws only; off: nothing)
+    typewriterFrame(*this);   // typewriter: The Typing of the Dead 0's typewriter on the players' backs in cut-scenes (draws only; off: nothing)
+    hotd2fxFrame(*this);   // hotd2fx: the HOTD2 Effects mod (game/hotd2fx.h): corpses sink / dissolve, blood pools (draws only; off: nothing)
+    gunFlashFrame(*this);  // gunflash: a pack's HOTD2 flash: no ball from a shot that hit (draws only; no such pack: nothing)
+    hotd2MagicianFrame(*this);   // h2play: HOTD2's Magician (a pack's): his last move's white afterimages and red aura (draws only)
+    bodiesStayFrame(*this);   // ... and the bodies in the game's own death poses (off: nothing)
     creatureBloodFrame(*this);   // cosmods: Rainbow Blood's creatures (their hues; draws only; off: nothing kept)
     // developer (clips): HOTD_DEV_ROWS_DUMP=frame prints the colour rows then (call row:entry, b = a blood row), and
     // HOTD_DEV_ROWS="frame:row:entry[b],row:entry[b],..." sets them then (a creature in another chapter's colours)
@@ -972,6 +1052,45 @@ void Runtime::frame_one()
         }
     }
     ++frameCount;
+}
+
+} // namespace hotd::game
+
+namespace hotd::game {
+
+// totd2 (user 2026-12-17: "the typing shoots through walls, pillars and other zombies"): what a shot at (x, y) would hit
+// first, by the game's own shot test (the depth list of the last frame's objects and the scene's quads, the nearest
+// candidate wins), without firing: the candidate arrays and counts are put back
+Runtime::ShotProbe Runtime::probeShot(float x, float y)
+{
+    ShotProbe r;
+    if (shootable.empty())
+        return r;
+    const uint32_t keepCount = mem.u32(G::shot_candidate_count), keepLast = mem.u32(G::shot_last_count),
+                   keepDepth = mem.u32(G::depth_list_count);
+    mem.set32(G::depth_list_count, uint32_t(shootable.size()));
+    mem.set32(G::shot_candidate_count, 0);
+    shot_ray_setup(0, x, y, 496.0f);
+    for (uint32_t i = 0; i < uint32_t(shootable.size()); ++i)
+        shot_test_object(i, 0);
+    if (!pc_path()) {
+        shot_test_list_a(0);
+        shot_test_list_b(0);
+    }
+    if (mem.u32(G::shot_candidate_count) != 0) {
+        shot_targets_sort();
+        const ShotCandidate c = mem.at<ShotCandidate>(G::shot_candidates, mem.u32(G::shot_nearest));
+        r.any = true;
+        r.z = c.hit[2];
+        if ((c.flags >> 4) & 1)
+            r.stage = true;
+        else
+            r.obj = ((c.flags >> 9) & 1) ? mem.at<BodyPart>(c.target.a).owner.a : c.target.a;
+    }
+    mem.set32(G::shot_candidate_count, keepCount);
+    mem.set32(G::shot_last_count, keepLast);
+    mem.set32(G::depth_list_count, keepDepth);
+    return r;
 }
 
 } // namespace hotd::game

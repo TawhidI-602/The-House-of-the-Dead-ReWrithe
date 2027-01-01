@@ -58,7 +58,7 @@ lays them out as the PC did (frontend.cpp), Remake as below (frontend_remake.cpp
 | Torn panel, red glow | Procedural torn panel (noise edges, burnt rim, grey haze, red glow rising to a ragged bottom) |
 | Items on parchment strips | Our items (Arcade, PC Mode, Boss Mode, More Modes, Extras, High Scores, Options, Quit; groups with their name in red and Back) on procedural paper strips, red small caps from the PC's white 32 font with worn holes. The one in focus is larger, glows red, slides right, a claw mark at its left |
 | Tabs Controls / Quality / Display / Sound / Gameplay / Language | **Game** (Options' own rows: Difficulty, Life, Continues, Auto Reload, Blood Color, Sound Effects, Music, Controller Config) + our categories **Video, Audio, Controls, Gameplay, Mods, System**. Pages without tabs (Co-op, Keys & Buttons, a Controller page ...) show their title on one raised tab |
-| Rows, chevron / handprint | Label left, value right with a down-chevron; On / Off values as a bloody handprint (Off: faint); "Open >" rows a ">" mark. The focused row: a red bar fading to the right with a red mark. More rows than fit (12): they scroll with the focus; chevron arrows above / below for the mouse |
+| Rows, chevron / handprint | Label left, value right with a down-chevron; On / Off values as a bloody handprint (Off: faint); "Open >" rows a ">" mark. The focused row: a red bar fading to the right with a red mark. More rows than fit (12): they scroll with the focus; chevron arrows above / below for the mouse. setsplit (2026-12-20): the settings pages are a list and a panel ("Settings pages: a list and a panel" below) |
 | Reset to defaults | Not added (no per-page defaults in our settings yet) |
 | Prompts bottom right | Right (E / RB), Left (Q / LB), Back (Esc / B; on the top menu Quit), Accept (Enter / A); a pad's buttons in rings once a pad is used; Back / Left / Right are clickable. remake2: a right-aligned column (18-unit margin, 26 a row), same-size key caps (30 x 18) with a crisp border and soft shadow, the arcade's claw mark 0x2A small behind; one row along the bottom when a settings panel leaves no room (3:2, 4:3) |
 | (none) | The bony hand for the mouse (hidden while the keyboard / a pad moves the focus; galfix 2026-10-26: 90 % of the sprite, smooth, a soft shadow, both menu styles; see-through over the Gallery's model); our help line for the item in focus at the bottom |
@@ -231,7 +231,7 @@ autofire, frame 2300; the blood frame 1450). main.cpp `PreviewMaker` makes them 
 at a time (`--frames F+1 --autofire --render --size 480x270 --shot-at F --preview-run` + the value's option), below
 normal priority, written to `<settings>\previews\<name>.part\` and renamed when whole; the page polls it 3 times a
 second (`Frontend::previewGen`) and draws the pictures when they arrive (no stall; ~2 s a picture, 10 in ~22 s; 12 before depthopt). The
-custom blood colour's picture is named by the colour. Classic style: none (not done). Testing: `hotd --preview-pics
+custom blood colour's picture is named by the colour. Classic style: none (not done; setsplit 2026-12-20: on the Classic panel too). Testing: `hotd --preview-pics
 <folder>` makes all 10 and exits; `HOTD_FE_PREVIEWS=<folder>` with `--frontend-shot` draws them
 (`HOTD_FE_STYLE=remake HOTD_FE_FOCUS=1 --frontend-screen 3`: Aspect).
 
@@ -292,3 +292,29 @@ attract demo"; "loading another instance of the game is not smart"; a crosshair 
 - Remake Gallery: the entries' list (Humans, Creatures ...) scrolls with the wheel over it and its scroll bar can be
   pressed / dragged (`Frontend::galleryListWheel` / `galleryListBar`); a new entry centres it again. Elsewhere the
   wheel zooms the model as before.
+
+## Settings pages: a list and a panel (setsplit, 2026-12-20)
+
+User: "I like what you did with the mod UI; can you clean up the general menu settings UI like that." The Options tabs
+(the Remake style's Game tab, Video, Audio, Controls, Gameplay, System) and their sub-pages (Keys & Buttons, a
+Controller page, Light Guns, Wii Remotes, CRT Filter, Mixed Models, Advanced, Language, the resolution pages, Steam,
+Typing of the Dead 0 and its pages) are laid out as the Mods page (`frontend_mods.cpp`), in both menu styles
+(`frontend_settings.cpp`; `Frontend::setSplit` names the pages):
+
+- **The list** (left): one line per setting, its name and its value (smaller than the old rows; a switch: the handprint /
+  the Classic check; a page: its ">" mark; a long value cut with "..."), under a small red header where its group starts
+  (`Extra::section`, set by `menu_pages.cpp menuSections`: Video's Picture, Menu, Display, Effects, Screen, Crosshairs;
+  Audio's Sound, Music; Controls' Players, Keys & Buttons, Mouse, Controllers, Light Guns, VR; Gameplay's Blood, Game,
+  VR, Cheats, Cut-scenes, HUD, Modes, Start-up, More; every page's Reset to Defaults under Defaults; Keys & Buttons'
+  Keyboard and Gamepad). The rows' order is the old one. The list scrolls a line at a time (its scroll bar, the wheel,
+  the focus past its ends; Down on the last row goes round to the first as before).
+- **The panel** (right) shows the selected setting: the list's row under the focus (keys / pad) or under the pointer
+  (mouse, gun); a new page selects its first row. Its name, its value's controls (each choice as a button, the current
+  one red; more than 8 or too wide: `<` value `>`; a bar with its value; Off | On; a page's / an action's button), the
+  reason it is grey (red), its comparison pictures (the same `<kind>_<choice>` pictures, now in the Classic style too)
+  and its description, wrapped in the note font. The bottom help line stays for the tabs, prompts and buttons.
+- **Input** is the rows' as before: Remake: Up / Down the focus in the list, Left / Right its value, Enter / A / a click
+  its dropdown (a choice) or its step; Classic: a click steps, a right-click opens its list, the wheel scrolls the list.
+  The panel's buttons are for the mouse / a light gun (a click sets that value at once). Every value, its saving and the
+  hidden / grey rows are unchanged.
+- `--frontend-shot`: `HOTD_FE_SEL=<row name>` shows that row on the panel.

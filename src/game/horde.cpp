@@ -1,14 +1,20 @@
 // Horde Mode (ours): see horde.h and docs/horde.md
 #include "game/horde.h"
+#include "game/mrg_moves.h"
 
 #include "game/ragdoll.h"
 #include "game/runtime.h"
 #include "game/survival.h"
+#include "game/survival_room.h"
 
+#include <set>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <numeric>
 
 #include <vector>
 
@@ -37,7 +43,7 @@ struct Tracked { uint32_t task; int32_t serial; float x, z; bool seen, gone; };
 std::vector<Tracked> gTracked;
 void track(const Runtime& rt, uint32_t t)
 {
-    if (std::getenv("HOTD_HORDE_TRACE"))
+    if (static const bool follow = std::getenv("HOTD_HORDE_TRACE") || std::getenv("HOTD_HORDE_STUCK"); follow)
         gTracked.push_back({t, int32_t(rt.mem.u32(t + 8)), 0, 0, false, false});
 }
 
@@ -229,11 +235,12 @@ void wallProbe(const Runtime& rt)
                     gWall.creatures[1], w ? "" : " (no walls: --render)");
     }
 }
+#include "game/horde_probe.inc"
 } // namespace
 
 bool HordeMode::testing()
 {
-    static const bool t = std::getenv("HOTD_HORDE_TRACE") != nullptr || std::getenv("HOTD_HORDE_WALLS") != nullptr;
+    static const bool t = std::getenv("HOTD_HORDE_TRACE") != nullptr || std::getenv("HOTD_HORDE_WALLS") != nullptr || std::getenv("HOTD_HORDE_SMOOTH") != nullptr;
     return t;
 }
 
@@ -296,6 +303,18 @@ void HordeMode::begin(Runtime& rt, int sizeSetting)
 namespace {
 constexpr uint32_t kTaskNopRoutine = 0x14E90;    // the scheduler's ret (runtime.cpp kTaskNop): a waiting copy
 constexpr uint32_t kTaskUnlinkRoutine = 0x15110; // task_unlink: freed on its turn (a copy dropped)
+constexpr int kLubinAfter = 3;                   // (an event's copies before Lubin comes)
+constexpr uint32_t kLubinRec = 0x7E1A00;        // his record (in the body table's page, past it)
+constexpr float kLubinJump[2] = {12.0f, 70.0f}, kLubinAside = 2.5f, kLubinOff = 28.0f;   // his jump's length, how straight, its end off the camera
+constexpr int kChapterTypes[4][4] = {{11, 28, 16, 29}, {11, 28, 16, 29}, {28, 61, 62, 73}, {28, 53, 72, 83}};
+int placeLife(int type)
+{
+    switch (type) {
+    case 11: return 100; case 16: return 200; case 28: return 120; case 29: return 160; case 53: return 210;
+    case 61: return 90; case 62: return 150; case 72: return 200; case 73: return 150; case 83: return 150;
+    default: return 120;
+    }
+}
 constexpr int kBurst = 4;                        // creatures appearing within kBurstFrames at most (originals too)
 constexpr int kBurstNear = 3;                    // ... of them within kNearCam of the camera
 constexpr float kNearCam = 75.0f;               // (about arm's length: the creatures attack from ~25)
@@ -320,7 +339,26 @@ constexpr float kPioneerWalk = 16.0f;           // horde4: a pioneer walks this 
 constexpr float kMoveNear = 60.0f;              // horde4: a copy with no way known goes to another place this near (else a pioneer)
 constexpr float kClear = 6.0f;                  // the last creature from a place this far off it: the next may come
 constexpr float kCamMoved = 25.0f;               // the camera this far from the lane's stop: its copies are dropped (it sways a little at a stop)
-constexpr float kTrailSide = 0.3f;               // a copy kept this near its lane's trail (its creature passed door posts closer than a unit)
+// horde3 (user 2026-12-17: "you don't randomly spawn a creature behind the camera/players to cause that spasm"): the original
+// camera turns to whoever takes an attack position (game_cam_attackers_midpoint), as it should; a copy from a place beside the
+// camera claims one on its first frame (its creature's place is 30-120 units off) and the still camera swung 13-26 degrees in 10
+// frames toward it, a creature from nowhere. So: a copy whose place is within kNoCopyNear of the camera and more than kSwingBear
+// degrees off the camera's look direction is not set going from there: it goes to another place of its event that is in view
+// (<= kSwingBear), else it is dropped to the reserve (comes with the next creatures)
+constexpr float kSwingBear = 34.0f;
+bool swingOn() { static const bool s = std::getenv("HOTD_HORDE_SWING0") == nullptr; return s; }   // (testing: HOTD_HORDE_SWING0=1 = the before runs)
+float bearingOff(const Runtime& rt, float x, float z)   // degrees between the camera's look direction (horizontal) and the way to (x, z)
+{
+    const float* m = rt.camera;
+    const float cx = -(m[0] * m[9] + m[1] * m[10] + m[2] * m[11]), cz = -(m[6] * m[9] + m[7] * m[10] + m[8] * m[11]);
+    const float dx = x - cx, dz = z - cz;
+    const float fl = std::max(1e-4f, std::hypot(m[2], m[8])), dl = std::max(1e-4f, std::hypot(dx, dz));
+    return std::acos(std::clamp((m[2] * dx + m[8] * dz) / (fl * dl), -1.0f, 1.0f)) * 57.29578f;
+}
+constexpr int kStallFrames = 60;                 // #127: a held heading that gets its creature less than kStallMove in this long is let go
+constexpr float kStallMove = 2.0f;
+constexpr int32_t kTrailTurn = 0x600;            // #127 polish: the most a copy's heading turns toward its trail a frame (the game's own turn is gradual too)
+constexpr float kTrailSide = 0.3f;              // a copy kept this near its lane's trail (its creature passed door posts closer than a unit)
 constexpr size_t kTrailMin = 8;                  // a trail this short (its creature shot at its place): its copies from another place
 constexpr int kStuck = 360;                      // frames a place may stay taken (the camera stopped) before its copy is dropped
 constexpr int kCopies[4] = {0, 3, 6, 10};        // the copies of a standard walker (Low / Normal / High)
@@ -397,6 +435,28 @@ void HordeMode::walkersTick(Runtime& rt)
         float c[3] = {rt.mem.f32(w.task + 0x20), rt.mem.f32(w.task + 0x24), rt.mem.f32(w.task + 0x28)};
         const uint32_t routine = rt.mem.u32(w.task);
         const int state = rt.mem.at<int16_t>(w.task + 0x5C);
+        // #127 (GitHub, "the enemy turns away from the player, goes the other way and stays stuck"): a heading held for a
+        // copy (its pioneer walk, its lane's trail) is no way to walk when the creature does not get anywhere on it: a
+        // wall on the held heading, or the trail's end with its creature standing (the pull back to the trail and the
+        // held heading kept it there for good). After kStallFrames walking without kStallMove net it is let go: the
+        // game's own walk to its player turns it round
+        if ((w.lane >= 0 || w.pioneer) && routine == A::F::enemy_main && (state == 1 || state == 3 || state == 5)) {
+            if (w.stall == 0)
+                w.stallAt[0] = c[0], w.stallAt[1] = c[2];
+            if (++w.stall >= kStallFrames) {
+                if (std::hypot(c[0] - w.stallAt[0], c[2] - w.stallAt[1]) < kStallMove) {
+                    if (w.lane >= 0)
+                        ++trailFreed, gFreed.push_back(w.task);
+                    w.lane = -1, w.pioneer = false;
+                    ++stalls;
+                    if (tracing())
+                        std::printf("HSTALL %llu task %X at %.1f %.1f\n", (unsigned long long)rt.frameCount, w.task, c[0], c[2]);
+                }
+                w.stall = 0;
+            }
+        } else {
+            w.stall = 0;
+        }
         // its way from the place: a walker near its player with no front attack place stands (enemy_ai state 2) and
         // turns to its player there, then walks straight: from a place near the camera (a door beside it, a corner),
         // the turn while walking is what takes the record's way round the door post; so while it stands at its place
@@ -485,7 +545,14 @@ void HordeMode::walkersTick(Runtime& rt)
                         const float* a = &l.trail[size_t(best) * 2];
                         const float dx = a[2] - a[0], dz = a[3] - a[1];
                         if (dx * dx + dz * dz > 1e-4f)   // (the step: x -sin, z cos of the heading)
-                            rt.mem.set32(w.task + 0x30, uint32_t(int32_t(std::lround(std::atan2(-dx, dz) * 65536.0f / 6.2831853f))) & 0xFFFF);
+                        {   // (#127 polish: the heading turns to the trail's way at most kTrailTurn a frame: a corner swivelled the model 40-90 degrees in one frame)
+                            const int32_t nh = int32_t(std::lround(std::atan2(-dx, dz) * 65536.0f / 6.2831853f)) & 0xFFFF;
+                            int32_t d = (nh - int32_t(rt.mem.u32(w.task + 0x30) & 0xFFFF)) & 0xFFFF;
+                            if (d > 0x8000)
+                                d -= 0x10000;
+                            d = std::clamp(d, -kTrailTurn, kTrailTurn);
+                            rt.mem.set32(w.task + 0x30, uint32_t(int32_t(rt.mem.u32(w.task + 0x30)) + d) & 0xFFFF);
+                        }
                     }
                 }
             }
@@ -507,6 +574,20 @@ void HordeMode::spawned(Runtime& rt, uint32_t task, uint32_t rec)
     if (task == 0)
         return;
     const uint32_t kind = rt.mem.u32(rec);
+    // some of the story's Drakes are Lubin (user 2026-12-28), before the creature first runs: its record's type (the ROM
+    // image's, set back with the cut creatures' tables)
+    if (kind == 70 && tracing())
+        std::printf("HAGILE %llu type %d\n", (unsigned long long)rt.frameCount, int(rt.mem.at<uint8_t>(rec + 0x34)));
+    // (testing: HOTD_SURVIVAL_MUTANT=nolubin, the story's own Drakes)
+    static const bool noLubin = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "nolubin");
+    if (on() && !noLubin && kind == 70 && rt.mem.at<uint8_t>(rec + 0x34) == kDrakeType && !rt.cutMeshesMissing() && next() % 2 == 0) {
+        const uint32_t at = rec + 0x34;
+        rt.survivalPatches_.push_back({at, rt.mem.u32(at)});
+        rt.mem.at<uint8_t>(at) = uint8_t(kLubinType);
+        ++cutCopies;
+        if (tracing())
+            std::printf("HCUT %llu type 37 -> Lubin (39)\n", (unsigned long long)rt.frameCount);
+    }
     const bool play = rt.mem.u32(G::shot_enable) != 0 && rt.letterbox == 0;
     if ((kind == 0 || kind == 9) && play)
         track(rt, task);
@@ -520,13 +601,16 @@ void HordeMode::spawned(Runtime& rt, uint32_t task, uint32_t rec)
                     kind, int(rt.mem.at<int16_t>(task + 0xCC)), int(rt.mem.at<int16_t>(task + 0x64)), rt.mem.u32(task + 0x324),
                     int(rt.mem.at<int16_t>(task + 0x70)), dist, px, py, pz);
     if (on())
-        made.push_back({task, rt.mem.u32(task + 8), kind, rt.frameCount, false});   // (survfix: the creatures followed)
+        made.push_back({task, rt.mem.u32(task + 8), kind, rt.frameCount, lubinComing_});   // (survfix: the creatures followed)
+    if (lubinComing_)
+        return;   // (ours: sendLubin)
     if (!on() || !play)
         return;   // (a creature of a cut-scene: as the script has it)
     const int chapter = rt.mem.at<int8_t>(G::chapter), event = rt.mem.at<int8_t>(G::event_index);
     if (chapter != poolChapter_)
         pool_.clear(), walkers_.clear(), poolChapter_ = chapter, reserve_ = 0;
     if (event != lanesEvent_ || chapter != pendingChapter_) {
+        eventCopies_ = 0;
         dropPending(rt, -1);
         // the last event's lanes kept while a copy still walks one of their trails (into this event: the camera moved
         // on before it was shot), else cleared
@@ -538,6 +622,10 @@ void HordeMode::spawned(Runtime& rt, uint32_t task, uint32_t rec)
         lanesEvent_ = event;
     }
     pendingEvent_ = event, pendingChapter_ = chapter;
+    if (kind == 0 || kind == 9 || kind == 70)
+        mix_.saw(int(rt.mem.at<int16_t>(task + 0xCC)));
+    if (kind == 70)
+        agileEvent_ = chapter * 100 + event;
     // the standard walkers (kind 0: kind000_enemy_spawn, kind 9: kind009_enemy_spawn_b) get copies; the kit zombies
     // (32) and the agile ones (70) escorts; every other kind (the bosses, hostages, their scripted attackers, the scene
     // creatures) stays as the script has it
@@ -635,68 +723,168 @@ void HordeMode::queueCopy(Runtime& rt, int lane, bool escort)
                     escort ? " escort" : "");
 }
 
-// the type a copy comes as (at its moment: the chapter's walkers seen by then): another of the chapter's walkers of
-// the same set-up (spawn routine, action, start sub-state; the one-hit small ones among themselves; a walk speed not far
-// from its creature's) 70 % of the time, its creature's otherwise. Its walk speed over its creature's (1: the same)
+// what a copy comes as (at its moment). User 2027-01-01: "more variety of creatures (not just the same creature spawning
+// over in one section)". Until then: its creature again, another walker of the same set-up 70 % of the time, one in six the
+// cut relative of its creature; measured on High 52-83 % of the creatures were the same as the one before, up to 14 in a row,
+// 2-8 % cut ones. Now the kind that the mix (horde_mix.h) gives: of a plain walker's place (start sub-state 0-2: waits,
+// then walks) any of the chapter's walkers and the six walking cut creatures, each with its own action and hit points
+// (survivalCuts, survivalCutTables at Horde's start); of any other set-up (they climb, rise, break through) only those
+// that have its motions: the same set-up's walkers and the creature's cut relatives. Returned: its walk speed over its
+// creature's (the record's delay walk is scaled to it)
+std::vector<MixKind> HordeMode::plainKinds(Runtime& rt) const
+{
+    std::vector<MixKind> k;
+    const auto add = [&](int type, int action, int life) {
+        for (const MixKind& o : k)
+            if (o.type == type) return;
+        k.push_back({int16_t(type), int16_t(action), int16_t(life), 1.0f});
+    };
+    for (const int type : kChapterTypes[std::clamp(int(rt.mem.at<int8_t>(G::chapter)), 0, 3)])
+        add(type, type == 29 ? 1 : 0, placeLife(type));
+    for (const Template& p : pool_)   // (the headless ones 30 and 84: their count is the record's)
+        if (p.sub <= 2 && p.life > 1 && p.type != 30 && p.type != 84 && !rt.cutCreature(p.type)) add(p.type, p.action, p.life);
+    static const bool noCut = std::getenv("HOTD_HORDE_CUT") && std::string(std::getenv("HOTD_HORDE_CUT")) == "0";
+    static const bool noMrg = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "nomrg");   // (testing)
+    if (!rt.cutMeshesMissing() && !noCut)
+        for (const SurvivalCut& c : survivalCuts())
+            if (c.type != kLubinType && !(noMrg && c.type == kMrgType)) add(c.type, c.action, c.life);
+    return k;
+}
+
+std::vector<int> HordeMode::typesInPlay(Runtime& rt) const
+{
+    std::vector<int> t;
+    for (const Made& m : made)
+        if (alive(rt, m.task, m.serial)) t.push_back(int(rt.mem.at<int16_t>(m.task + 0xCC)));
+    return t;
+}
+
 float HordeMode::pickType(Runtime& rt, const Lane& l, uint32_t t, int16_t& type)
 {
     type = l.type;
     const int own = templateOf(l.routine, l.type, l.action, l.life, l.sub);
     const float v0 = own >= 0 ? pool_[size_t(own)].speed() : 0.0f;
-    std::vector<const Template*> other;
-    for (const Template& p : pool_) {
-        if (p.routine != l.routine || p.action != l.action || p.sub != l.sub || p.type == l.type || (p.life <= 1) != (l.life <= 1))
-            continue;
-        const float v = p.speed();
-        if (v0 > 0.0f && v > 0.0f && v / v0 > 0.75f && v / v0 < 1.33f)
-            other.push_back(&p);
+    std::vector<MixKind> kinds{{l.type, l.action, l.life, 1.0f}};
+    const auto add = [&](const MixKind& k) {
+        for (const MixKind& o : kinds)
+            if (o.type == k.type) return;
+        kinds.push_back(k);
+    };
+    if (l.life > 1 && l.sub <= 2) {
+        for (const MixKind& k : plainKinds(rt)) add(k);
+    } else if (l.life > 1) {
+        for (const Template& p : pool_)
+            if (p.routine == l.routine && p.action == l.action && p.sub == l.sub && p.life > 1) add({p.type, p.action, p.life, 1.0f});
+        int relative[2] = {-1, -1};
+        if (l.type == 28) relative[0] = 10;
+        else if (l.type == 29) relative[0] = 66;
+        else if (l.type == 11) relative[0] = 56, relative[1] = 52;
+        else if (l.type == kMrgDonor) relative[0] = kMrgType;
+        else if (l.type == 33 || l.type == 45 || l.type == 51 || l.type == 65 || l.type == 72 || l.type == 89) relative[0] = 12;
+        for (const MixKind& k : plainKinds(rt))
+            if (k.type == relative[0] || k.type == relative[1]) add(k);
+    } else {   // (the one-hit small ones: among themselves)
+        for (const Template& p : pool_)
+            if (p.routine == l.routine && p.action == l.action && p.sub == l.sub && p.life <= 1) add({p.type, p.action, p.life, 1.0f});
     }
+    for (MixKind& k : kinds)
+        for (const Template& p : pool_)
+            if (const float v = p.speed(); p.type == k.type && v0 > 0.0f && v > 0.0f) k.speed = std::clamp(v / v0, 0.5f, 2.0f);
+    const int at = mix_.pick(kinds, typesInPlay(rt), [&] { return next(); });
+    const MixKind k = kinds[size_t(std::max(0, at))];
     if (tracing())
-        std::printf("HTYPE %llu type %d speed %.3f candidates %zu pool %zu\n", (unsigned long long)rt.frameCount, int(l.type), v0,
-                    other.size(), pool_.size());
-    // hordepub (user 2026-11-09: "Horde has none of the cut creatures ... add them to Horde's copies too, where the
-    // original area's creatures fit"): with the arcade models (the PC files have no cut meshes), one copy in kCutCopy
-    // of a creature with a cut relative is that cut creature, with Survival's set-up (survivalCuts: its own model and
-    // motion list or its relative's, its hit points; survivalCutTables at Horde's start): Neil (28) -> Syndy (her look:
-    // the tall ones; she walks with Cyril's axe set), Cyril (29, walking: action 0) -> Baba (his), Sam (11) -> Neozom (Sam's parts and list) or
-    // Disiprin (the plain zombie set), Bentley and his variants -> Debu (Bentley's textures and lists)
-    static const bool noCut = std::getenv("HOTD_HORDE_CUT") && std::string(std::getenv("HOTD_HORDE_CUT")) == "0";
-    if (!rt.cutMeshesMissing() && !noCut && l.life > 1) {
-        int pick[2] = {-1, -1}, n = 0;
-        if (l.type == 28) pick[n++] = 10;
-        else if (l.type == 29 && l.action == 0) pick[n++] = 66;
-        else if (l.type == 11) pick[n++] = 56, pick[n++] = 52;
-        else if (l.type == 33 || l.type == 45 || l.type == 51 || l.type == 65 || l.type == 72 || l.type == 89) pick[n++] = 12;
-        if (n > 0 && next() % kCutCopy == 0) {
-            const int ct = pick[next() % uint32_t(n)];
-            for (const SurvivalCut& c : survivalCuts())
-                if (c.type == ct) {
-                    type = int16_t(ct);
-                    rt.mem.at<int16_t>(t + 0xCC) = int16_t(ct);
-                    rt.mem.at<int16_t>(t + 0x70) = int16_t(c.life);
-                    rt.mem.at<int16_t>(t + 0x72) = int16_t(c.life);
-                    rt.mem.at<int16_t>(t + 0x64) = int16_t(c.action);   // (its set-up: Syndy Cyril's axe row)
-                    rt.mem.set32(t + 0x58, rt.mem.u32(t + 0x58) & ~(1u << 19));
-                    ++cutCopies;
-                    if (tracing())
-                        std::printf("HCUT %llu type %d -> %s (%d)\n", (unsigned long long)rt.frameCount, int(l.type), c.name, ct);
-                    return 1.0f;   // (its own walk speed; it follows its lane's trail as every copy)
-                }
-        }
-    }
-    if (other.empty() || next() % 100 >= 70)
+        std::printf("HTYPE %llu type %d -> %d of %zu kinds, speed %.2f\n", (unsigned long long)rt.frameCount, int(l.type), int(k.type), kinds.size(), k.speed);
+    if (k.type == l.type)
         return 1.0f;
-    const Template* tp = other[next() % other.size()];
-    type = tp->type;
-    rt.mem.at<int16_t>(t + 0xCC) = tp->type;
-    rt.mem.at<int16_t>(t + 0x70) = tp->life;
-    rt.mem.at<int16_t>(t + 0x72) = tp->life;
-    uint32_t flags = rt.mem.u32(t + 0x58);
-    if (tp->type != 30 && tp->type != 84)
-        flags &= ~(1u << 19);   // (the headless ones' count: theirs only)
-    rt.mem.set32(t + 0x58, flags);
-    ++otherType;
-    return tp->speed() / v0;
+    type = k.type;
+    rt.mem.at<int16_t>(t + 0xCC) = k.type;
+    rt.mem.at<int16_t>(t + 0x64) = k.action;
+    rt.mem.at<int16_t>(t + 0x70) = k.life;
+    rt.mem.at<int16_t>(t + 0x72) = k.life;
+    if (k.type != 30 && k.type != 84)   // (the headless ones' count: theirs only)
+        rt.mem.set32(t + 0x58, rt.mem.u32(t + 0x58) & ~(1u << 19));
+    (rt.cutCreature(k.type) ? cutCopies : otherType) += 1;
+    return k.speed;
+}
+
+// shot, he falls by the agile ones' own code, which holds him inside the event's room box: an event without agile ones has none
+// of its own, so his body was thrown to the world's middle and the camera turned after it (game/survival_room.h, as in
+// Survival). The box is open while he lives, then the event's own again
+constexpr uint32_t kRoom[4] = {G::room_x0, G::room_x1, G::room_z0, G::room_z1};
+void HordeMode::lubinRoom(Runtime& rt)
+{
+    if (lubinTask_ == 0) return;
+    static const bool shut = survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "lubinroom");   // (testing: as the event has it)
+    if (alive(rt, lubinTask_, lubinSerial_)) {
+        lubinOff_ = std::max(lubinOff_, std::hypot(rt.mem.f32(lubinTask_ + 0x20) - lubinHome_[0], rt.mem.f32(lubinTask_ + 0x28) - lubinHome_[1]));
+        if (shut) return;
+        constexpr uint32_t kOpen = std::bit_cast<uint32_t>(1.0e6f);   // (survivalOpenRoom's; else an event wrote its box meanwhile)
+        if (rt.mem.u32(kRoom[1]) != kOpen)
+            for (int i = 0; i < 4; ++i) room_[i] = rt.mem.u32(kRoom[i]);
+        survivalOpenRoom(rt.mem);
+        return;
+    }
+    lubinTask_ = 0;
+    if (tracing())
+        std::printf("HLUBEND %llu: %.0f units from his point at most\n", (unsigned long long)rt.frameCount, lubinOff_);
+    if (!shut)
+        for (int i = 0; i < 4; ++i) rt.mem.set32(kRoom[i], room_[i]);
+}
+
+// Lubin (39), the seventh cut creature, does not walk in: he is an agile one (kind 70, as Drake), so he comes as Survival
+// brings him (SurvivalMode::spawnAgile: set-up 6, a jump from a place to a home point, then toward the player): once an
+// event, in place of a copy, from the place of a walker whose way is known, to a point of that way (walked ground, a
+// straight line: never through a wall). Not in an event with the script's own agile ones (their records share the slots)
+bool HordeMode::sendLubin(Runtime& rt, const Lane& l)
+{
+    static const bool no = (survivalEnv("MUTANT") && std::strstr(survivalEnv("MUTANT"), "nolubin")) ||
+                           (std::getenv("HOTD_HORDE_CUT") && std::string(std::getenv("HOTD_HORDE_CUT")) == "0");   // (testing)
+    const int event = pendingChapter_ * 100 + pendingEvent_;
+    if (no || rt.cutMeshesMissing() || lubinEvent_ == event || agileEvent_ == event || l.life <= 1 || l.sub > 2 || eventCopies_ < kLubinAfter)
+        return false;
+    for (const Made& m : made)
+        if ((m.kind == 70 || m.kind == 32) && alive(rt, m.task, m.serial)) return false;
+    const float cx = rt.mem.f32(G::camera_pos), cz = rt.mem.f32(G::camera_pos + 8);
+    float home[2] = {0, 0};
+    bool found = false;
+    for (size_t i = 0; i + 1 < l.trail.size(); i += 2) {
+        const float x = l.trail[i], z = l.trail[i + 1], dx = x - l.pos[0], dz = z - l.pos[2], d = std::hypot(dx, dz);
+        if (d > kLubinJump[1] || std::hypot(x - cx, z - cz) < kLubinOff) break;
+        if (d < kLubinJump[0]) continue;
+        float aside = 0.0f;
+        for (size_t j = 0; j < i; j += 2) aside = std::max(aside, std::abs(((l.trail[j] - l.pos[0]) * dz - (l.trail[j + 1] - l.pos[2]) * dx) / d));
+        if (aside < kLubinAside) home[0] = x, home[1] = z, found = true;
+    }
+    if (!found) return false;
+    const auto put = [&](uint32_t at, float v) { rt.mem.set32(at, std::bit_cast<uint32_t>(v)); };
+    for (uint32_t i = 0; i < 0x50; i += 4) rt.mem.set32(kLubinRec + i, 0);
+    const float dx = home[0] - l.pos[0], dz = home[1] - l.pos[2];
+    rt.mem.set32(kLubinRec, 70);
+    rt.mem.set32(kLubinRec + 4, l.work[(0x58 - kWork) / 4] & ~(1u << 19));
+    put(kLubinRec + 8, l.pos[0]), put(kLubinRec + 0xC, l.pos[1]), put(kLubinRec + 0x10, l.pos[2]);
+    rt.mem.set32(kLubinRec + 0x18, uint32_t(int32_t(std::lround(-std::atan2(dx, dz) / 6.2831853 * 65536.0)) & 0xFFFF));
+    put(kLubinRec + 0x24, home[0]), put(kLubinRec + 0x28, l.pos[1]), put(kLubinRec + 0x2C, home[1]);
+    rt.mem.at<uint16_t>(kLubinRec + 0x32) = uint16_t(std::clamp(int(std::hypot(dx, dz) / 1.4f), 30, 60));   // the jump's frames
+    rt.mem.at<uint8_t>(kLubinRec + 0x34) = uint8_t(kLubinType);
+    rt.mem.at<uint8_t>(kLubinRec + 0x35) = 6;
+    rt.mem.at<uint8_t>(kLubinRec + 0x36) = 0x08;
+    rt.mem.at<uint8_t>(kLubinRec + 0x37) = 2;
+    int life = 200;
+    for (const SurvivalCut& c : survivalCuts())
+        if (c.type == kLubinType) life = c.life;
+    lubinComing_ = true;
+    const uint32_t t = rt.survival_spawn_record(kLubinRec, life);
+    lubinComing_ = false;
+    lubinEvent_ = event;
+    if (t == 0) return false;
+    if (made.empty() || made.back().task != t) made.push_back({t, rt.mem.u32(t + 8), 70, rt.frameCount, true});
+    lubinTask_ = t, lubinSerial_ = rt.mem.u32(t + 8), lubinHome_[0] = home[0], lubinHome_[1] = home[1], lubinOff_ = 0;
+    for (int i = 0; i < 4; ++i) room_[i] = rt.mem.u32(kRoom[i]);
+    mix_.saw(kLubinType);
+    ++cutCopies;
+    if (tracing())
+        std::printf("HLUBIN %llu event %d from %.1f %.1f to %.1f %.1f\n", (unsigned long long)rt.frameCount, event, l.pos[0], l.pos[2], home[0], home[1]);
+    return true;
 }
 
 // the copies whose turn came: they run their spawn routine from the next frame (kind000 / kind009_enemy_spawn: the
@@ -816,6 +1004,8 @@ void HordeMode::activate(Runtime& rt)
                     rt.mem.set32(p.task + o, lanes_[size_t(to)].work[(o - kWork) / 4]);
                 p.lane = to, p.routine = lanes_[size_t(to)].routine, p.type = lanes_[size_t(to)].type;
                 ++moved;
+                if (smoothOn())
+                    gSmOrigin[p.task] = "moved";
                 ++k;
                 continue;
             }
@@ -853,6 +1043,8 @@ void HordeMode::activate(Runtime& rt)
                         rt.mem.set32(p.task + o, lanes_[size_t(to)].work[(o - kWork) / 4]);
                     p.lane = to, p.routine = lanes_[size_t(to)].routine, p.type = lanes_[size_t(to)].type, p.stuck = 0;
                     ++moved;
+                    if (smoothOn())
+                        gSmOrigin[p.task] = "moved";
                     ++k;
                     continue;
                 }
@@ -892,6 +1084,44 @@ void HordeMode::activate(Runtime& rt)
             ++k;
             continue;
         }
+        // horde3: a place beside the camera (more than kSwingBear off its look direction, near): the copy would claim an attack
+        // position at once and swing the camera: to another place of the event in view and free, else dropped (the reserve)
+        if (swingOn() && d0 < kNoCopyNear && bearingOff(rt, l.pos[0], l.pos[2]) > kSwingBear) {
+            if (tracing())
+                std::printf("HSWING %llu chapter %d event %d lane %d place %.0f %.0f %.0f dist %.0f bearing %.0f cam %.0f %.0f\n", (unsigned long long)rt.frameCount, chapter, event, p.lane, l.pos[0], l.pos[1], l.pos[2], d0, bearingOff(rt, l.pos[0], l.pos[2]), cam[0], cam[2]);
+            int to = -1;
+            float best = 1e30f;
+            for (size_t o = 0; o < lanes_.size(); ++o) {
+                const Lane& m = lanes_[o];
+                if (int(o) == p.lane || m.event != l.event || m.trail.size() / 2 < kTrailMin || busy[o] || rt.frameCount < m.lastAt + 30 ||
+                    (m.camSet && std::hypot(cam[0] - m.cam[0], cam[1] - m.cam[1], cam[2] - m.cam[2]) > kCamMoved) ||
+                    std::hypot(m.pos[0] - cam[0], m.pos[2] - cam[2]) >= kNoCopyNear || bearingOff(rt, m.pos[0], m.pos[2]) > kSwingBear)
+                    continue;
+                if (alive(rt, m.lastTask, m.lastSerial) &&
+                    std::hypot(rt.mem.f32(m.lastTask + 0x20) - m.pos[0], rt.mem.f32(m.lastTask + 0x28) - m.pos[2]) < kClear)
+                    continue;
+                const float d = std::hypot(m.pos[0] - l.pos[0], m.pos[2] - l.pos[2]);
+                if (d < best)
+                    best = d, to = int(o);
+            }
+            if (to >= 0) {
+                if (tracing())
+                    std::printf("HMOVE %llu lane %d -> %d (%.0f units, off the view's side)\n", (unsigned long long)rt.frameCount, p.lane, to, best);
+                for (uint32_t o = kWork; o < kTaskSize; o += 4)
+                    rt.mem.set32(p.task + o, lanes_[size_t(to)].work[(o - kWork) / 4]);
+                p.lane = to, p.routine = lanes_[size_t(to)].routine, p.type = lanes_[size_t(to)].type, p.stuck = 0;
+                ++moved, ++swung;
+                if (smoothOn())
+                    gSmOrigin[p.task] = "moved";
+                ++k;
+                continue;
+            }
+            rt.mem.set32(p.task, kTaskUnlinkRoutine);
+            countsAdd(rt, -1);
+            ++dropped, --copies, ++swung, reserve_ = std::min(reserve_ + 1, kReserve[size]);
+            pending_.erase(pending_.begin() + std::ptrdiff_t(k));
+            continue;
+        }
         const bool nearCam = d0 < kNearCam;
         if (recent(appeared_) >= kBurst || (nearCam && recent(appearedNear_) >= kBurstNear)) {
             ++burstHeld;
@@ -901,14 +1131,19 @@ void HordeMode::activate(Runtime& rt)
         if (d0 < kNoCopyNear)   // (horde4: counted once it comes: horde3 counted every frame the burst limit held it)
             ++l.nearSent, ++nearNow;
         countsAdd(rt, -1);   // (its spawn routine counts it)
+        if (!pioneer && sendLubin(rt, l)) {   // (in its place)
+            rt.mem.set32(p.task, kTaskUnlinkRoutine);
+            l.lastAt = rt.frameCount;
+            pending_.erase(pending_.begin() + std::ptrdiff_t(k));
+            continue;
+        }
+        p.speed = pickType(rt, l, p.task, p.type);
+        mix_.saw(p.type), ++eventCopies_;
         if (pioneer) {   // (the lane's trail from its steps: trailsTick)
-            p.type = l.type, p.speed = 1.0f;
             l.trail.clear(), l.trailDone = false, l.trailTask = p.task, l.trailSerial = p.serial;
             ++pioneers;
-        } else {
-            p.speed = pickType(rt, l, p.task, p.type);
         }
-        if (const int tm = templateOf(l.routine, p.type, l.action, rt.mem.at<int16_t>(p.task + 0x70), l.sub); tm >= 0)
+        if (const int tm = templateOf(l.routine, p.type, rt.mem.at<int16_t>(p.task + 0x64), rt.mem.at<int16_t>(p.task + 0x70), l.sub); tm >= 0)
             walkers_.push_back({p.task, p.serial, tm, {0, 0, 0}, false, {l.pos[0], l.pos[2]}, l.work[(0x30 - kWork) / 4], pioneer ? -1 : p.lane, 0, lanesGen_, pioneer}),
                 trailFollowers += pioneer ? 0 : 1;
         rt.mem.set32(p.task, p.routine);
@@ -926,6 +1161,8 @@ void HordeMode::activate(Runtime& rt)
                         last ? off : -1.0f, p.task, pioneer ? " pioneer" : "");
             track(rt, p.task);
         }
+        if (smoothOn() && !gSmOrigin.count(p.task))
+            gSmOrigin[p.task] = pioneer ? "pioneer" : "lane";
         probeAdd(rt, p.task, 0, true);
         pending_.erase(pending_.begin() + std::ptrdiff_t(k));
     }
@@ -951,15 +1188,6 @@ struct Place { int chapter; float cx, cz, lx, lz; int delay; float x, y, z; int 
 const Place kPlaces[] = {
 #include "game/horde_places.inc"
 };
-constexpr int kChapterTypes[4][4] = {{11, 28, 16, 29}, {11, 28, 16, 29}, {28, 61, 62, 73}, {28, 53, 72, 83}};
-int placeLife(int type)
-{
-    switch (type) {
-    case 11: return 100; case 16: return 200; case 28: return 120; case 29: return 160; case 53: return 210;
-    case 61: return 90; case 62: return 150; case 72: return 200; case 73: return 150; case 83: return 150;
-    default: return 120;
-    }
-}
 } // namespace
 
 void HordeMode::placeAtStop(Runtime& rt)
@@ -1001,12 +1229,17 @@ void HordeMode::placeAtStop(Runtime& rt)
         for (const SurvivalCut& c : survivalCuts())
             cut = cut || c.type == type;
         if (type < 0 || (cut && rt.cutMeshesMissing()))   // (the PC files have no cut creatures' meshes)
-            type = kChapterTypes[std::clamp(chapter, 0, 3)][next() % 4], cut = false;
-        int life = placeLife(type);
+            type = -1, cut = false;
+        int life = placeLife(type), action = !cut && (type == 29 || type == 30) ? 1 : 0;
+        if (type < 0) {   // (the table leaves it open: the mix's next)
+            const std::vector<MixKind> kinds = plainKinds(rt);
+            const MixKind& k = kinds[size_t(mix_.pick(kinds, typesInPlay(rt), [&] { return next(); }))];
+            type = k.type, life = k.life, action = k.action;
+        }
+        mix_.saw(type);
         if (cut)
             for (const SurvivalCut& c : survivalCuts())
                 if (c.type == type) life = c.life;
-        int action = !cut && (type == 29 || type == 30) ? 1 : 0;
         for (const SurvivalCut& c : survivalCuts())
             if (cut && c.type == type) action = c.action;   // (hordepub: its own set-up)
         const float pos[3] = {p.x, p.y, p.z};
@@ -1020,6 +1253,8 @@ void HordeMode::placeAtStop(Runtime& rt)
         }
         const uint32_t routine = rt.mem.u32(t);
         rt.mem.set32(t, kTaskNopRoutine);
+        if (smoothOn())
+            gSmOrigin[t] = "table";
         Pending q{t, rt.mem.u32(t + 8), routine, -1, 0, rt.frameCount, 0, 1.0f, int16_t(type)};
         q.at = rt.frameCount + uint64_t(p.delay), q.cam[0] = cw[0], q.cam[1] = cw[2];
         pending_.push_back(q);
@@ -1080,6 +1315,10 @@ void HordeMode::standAtStop(Runtime& rt)
             const float pos[3] = {p.x, p.y, p.z};
             placeCheck(rt, 1000 + int(i), pos, cw);
         }
+        if (swingOn() && std::hypot(p.x - cw[0], p.z - cw[2]) < kNoCopyNear && bearingOff(rt, p.x, p.z) > kSwingBear) {   // (horde3: beside the view: it would swing the camera)
+            ++swung;
+            continue;
+        }
         if (made >= kStands[size])
             continue;
         const int count = std::max(0, int(rt.mem.at<int16_t>(G::enemy_count)));
@@ -1087,20 +1326,21 @@ void HordeMode::standAtStop(Runtime& rt)
             ++skipped;
             continue;
         }
-        const int* types = kChapterTypes[std::clamp(chapter, 0, 3)];
-        int type = p.type;
-        if (std::find(types, types + 4, type) == types + 4)
-            type = types[next() % 4];
-        const int action = type == 29 || type == 30 ? 1 : 0;
+        const std::vector<MixKind> kinds = plainKinds(rt);   // (the mix's next: the table's own types stood in threes)
+        const MixKind k = kinds[size_t(mix_.pick(kinds, typesInPlay(rt), [&] { return next(); }))];
+        const int type = k.type, action = k.action;
+        mix_.saw(type);
         const float pos[3] = {p.x, p.y, p.z};
         const int32_t ang[3] = {0, int32_t(std::lround(std::atan2(-(cw[0] - p.x), cw[2] - p.z) * 65536.0f / 6.2831853f)) & 0xFFFF, 0};
-        const uint32_t t = rt.survival_spawn(0, 1, pos, ang, type, action, placeLife(type), 0, 2);
+        const uint32_t t = rt.survival_spawn(0, 1, pos, ang, type, action, k.life, 0, 2);
         if (t == 0) {
             ++skipped;
             continue;
         }
         const uint32_t routine = rt.mem.u32(t);
         rt.mem.set32(t, kTaskNopRoutine);
+        if (smoothOn())
+            gSmOrigin[t] = "stand";
         Pending q{t, rt.mem.u32(t + 8), routine, -1, 0, rt.frameCount, 0, 1.0f, int16_t(type)};
         q.at = rt.frameCount + uint64_t(made) * 6, q.cam[0] = cw[0], q.cam[1] = cw[2];
         pending_.push_back(q);
@@ -1338,6 +1578,7 @@ void HordeMode::tick(Runtime& rt)
         static const bool stands = !(std::getenv("HOTD_HORDE_STANDS") && std::string(std::getenv("HOTD_HORDE_STANDS")) == "0");
         if (stands)
             standAtStop(rt);
+        lubinRoom(rt);
         activate(rt);
         feedbackTick(rt);
         giftsTick(rt);
@@ -1345,7 +1586,51 @@ void HordeMode::tick(Runtime& rt)
         trailsTick(rt);
         walkersTick(rt);
     }
+    if (smoothOn())   // (horde2: HOTD_HORDE_SMOOTH=1, horde_probe.inc)
+        smoothProbe(rt, made);
     wallProbe(rt);
+    // hordefix (testing, HOTD_HORDE_BACKHIT=1): a seat's life count dropping: every creature of Horde's list near the camera, copy or
+    // original, with its distance and its bearing off the camera's look direction (a hit from behind: bearing over 90)
+    if (static const bool bh = std::getenv("HOTD_HORDE_BACKHIT") != nullptr; bh) {
+        static int lastLife[2] = {-1, -1};
+        {   // every creature that is close and off to the side / behind while the camera is moving (once each): `HBEHIND`
+            static std::set<uint64_t> seen;
+            const float* m = rt.camera;
+            const float cw[3] = {-(m[0] * m[9] + m[1] * m[10] + m[2] * m[11]), -(m[3] * m[9] + m[4] * m[10] + m[5] * m[11]),
+                                 -(m[6] * m[9] + m[7] * m[10] + m[8] * m[11])};
+            for (const Made& mk : made) {
+                if (!alive(rt, mk.task, mk.serial))
+                    continue;
+                const float x = rt.mem.f32(mk.task + 0x20), z = rt.mem.f32(mk.task + 0x28);
+                const float d = std::hypot(x - cw[0], z - cw[2]), br = bearingOff(rt, x, z);
+                if (d < 60.0f && br > 70.0f && seen.insert(uint64_t(mk.task) << 32 | mk.serial).second)
+                    std::printf("HBEHIND %llu creature %X %s kind %u born %llu age %llu at %.0f %.0f dist %.0f bearing %.0f stopped %u routine %X\n",
+                                (unsigned long long)rt.frameCount, mk.task, mk.copy ? "COPY" : "original", mk.kind, (unsigned long long)mk.born,
+                                (unsigned long long)(rt.frameCount - mk.born), x, z, d, br, rt.mem.u32(G::camera_stopped), rt.mem.u32(mk.task));
+            }
+        }
+        for (int p = 0; p < 2; ++p) {
+            const int life = rt.mem.at<int32_t>(rt.player_rec(p) + 0xC);
+            if (lastLife[p] >= 0 && life < lastLife[p]) {
+                const float* m = rt.camera;
+                const float cw[3] = {-(m[0] * m[9] + m[1] * m[10] + m[2] * m[11]), -(m[3] * m[9] + m[4] * m[10] + m[5] * m[11]),
+                                     -(m[6] * m[9] + m[7] * m[10] + m[8] * m[11])};
+                std::printf("HBACKHIT %llu seat %d life %d -> %d camera %.0f %.0f chapter %d event %d\n", (unsigned long long)rt.frameCount, p,
+                            lastLife[p], life, cw[0], cw[2], int(rt.mem.at<int8_t>(G::chapter)), int(rt.mem.at<int8_t>(G::event_index)));
+                for (const Made& mk : made) {
+                    if (!alive(rt, mk.task, mk.serial))
+                        continue;
+                    const float x = rt.mem.f32(mk.task + 0x20), z = rt.mem.f32(mk.task + 0x28);
+                    const float d = std::hypot(x - cw[0], z - cw[2]);
+                    if (d < 120.0f)
+                        std::printf("   HBACKHIT creature %X %s kind %u born %llu age %llu at %.0f %.0f dist %.0f bearing %.0f routine %X\n", mk.task,
+                                    mk.copy ? "COPY" : "original", mk.kind, (unsigned long long)mk.born, (unsigned long long)(rt.frameCount - mk.born), x, z, d,
+                                    bearingOff(rt, x, z), rt.mem.u32(mk.task));
+                }
+            }
+            lastLife[p] = life;
+        }
+    }
     // horde4 (testing, HOTD_HORDE_TRACE): each camera stop (camera_stopped turning 2): `HSTOP frame chapter event camera
     // x y z look x z`; HOTD_HORDE_PICK=F:Y:u,v;u,v...: at frame F the floor point (plane y = Y) under each arcade-screen
     // point (u, v: centre 0, y up, 496 the focal length) for the placement table
@@ -1375,6 +1660,36 @@ void HordeMode::tick(Runtime& rt)
                 std::printf("HPICK %llu (%.0f, %.0f) -> %.1f %.1f %.1f%s\n", (unsigned long long)rt.frameCount, u, v, cw[0] + dw[0] * k, y,
                             cw[2] + dw[2] * k, k > 0 ? "" : " (behind)");
                 p = std::strchr(p + 1, ';');
+            }
+        }
+    }
+    // GitHub #127 (testing, HOTD_HORDE_STUCK=<seconds>): every tracked creature alive that for that long neither moved
+    // 2 units nor changed routine / state / step while facing more than 90 degrees away from the camera: one line each,
+    // with the running count (HSTUCK)
+    if (static const int stuckSec = std::getenv("HOTD_HORDE_STUCK") ? std::atoi(std::getenv("HOTD_HORDE_STUCK")) : 0; stuckSec > 0) {
+        struct Still { int32_t serial; float x, z; uint32_t routine; int state, step, frames; bool said; };
+        static std::map<uint32_t, Still> still;
+        static int count = 0;
+        for (const Tracked& k : gTracked) {
+            if (rt.mem.u32(k.task) == 0 || rt.mem.u32(k.task) == kTaskNopRoutine || int32_t(rt.mem.u32(k.task + 8)) != k.serial ||
+                rt.mem.at<int16_t>(k.task + 0x70) <= 0)
+                continue;
+            const Still now{k.serial, rt.mem.f32(k.task + 0x20), rt.mem.f32(k.task + 0x28), rt.mem.u32(k.task),
+                            rt.mem.at<int16_t>(k.task + 0x5C), rt.mem.at<int16_t>(k.task + 0x60), 0, false};
+            const float dx = rt.mem.f32(G::camera_pos) - now.x, dz = rt.mem.f32(G::camera_pos + 8) - now.z;
+            const int16_t off = int16_t(uint16_t(rt.mem.u32(k.task + 0x30)) -
+                                        uint16_t(std::lround(std::atan2(-dx, dz) * 65536.0f / 6.2831853f)));
+            Still& s = still[k.task];
+            if (s.serial != now.serial || s.routine != now.routine || s.state != now.state || s.step != now.step ||
+                std::hypot(now.x - s.x, now.z - s.z) > 2.0f || std::abs(int(off)) <= 0x4000) {
+                s = now;
+                continue;
+            }
+            if (++s.frames >= stuckSec * 575 / 10 && !s.said) {
+                s.said = true;
+                std::printf("HSTUCK assertion failed %d: frame %llu task %X type %d routine %X state %d step %d at %.1f %.1f, %d degrees from the camera\n",
+                            ++count, (unsigned long long)rt.frameCount, k.task, int(rt.mem.at<int16_t>(k.task + 0xCC)), s.routine,
+                            s.state, s.step, s.x, s.z, std::abs(int(off)) * 360 / 65536);
             }
         }
     }
@@ -1473,10 +1788,10 @@ std::string HordeMode::summary() const
 {
     char b[512];
     std::snprintf(b, sizeof b, "size=%s originals=%d copies=%d escorts=%d skipped=%d dropped=%d other_type=%d peak=%d bodies=%d retired=%d waiting=%d "
-                  "held=%d trail=%d/%d/%d moved=%d pioneers=%d placed=%d cut=%d chain=%d multi=%d bonus=%d gifts=%d/%d/%d upgrades=%d/%d/%d stood=%d cutcopies=%d",
+                  "held=%d trail=%d/%d/%d moved=%d pioneers=%d placed=%d cut=%d chain=%d multi=%d bonus=%d gifts=%d/%d/%d upgrades=%d/%d/%d stood=%d cutcopies=%d swung=%d",
                   sizeName(size), originals, copies, escorts, skipped, dropped, otherType, peakAlive, peakBodies, engage.retired,
                   pendingPeak, burstHeld, trailFollowers, trailSwitched, trailFreed, moved, pioneers, placed, placedCut, bestChain, bestMulti, bonusPoints,
-                  propDrops, rescueDrops, bonusDrops, propUpgrades, savedUpgrades, cleanUpgrades, stood, cutCopies);
+                  propDrops, rescueDrops, bonusDrops, propUpgrades, savedUpgrades, cleanUpgrades, stood, cutCopies, swung);
     return b;
 }
 

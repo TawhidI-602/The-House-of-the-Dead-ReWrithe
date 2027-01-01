@@ -17,8 +17,9 @@ namespace hotd::game {
 class Runtime;
 
 struct RainbowBloodSettings {
-    bool on = false;
-    bool together = false;   // "Colours: Together": all blood one colour at a time; else each splash / part its own
+    bool on = false;         // the mod: its HUD, sights and afterimages; the blood by blood()
+    int together = 0;        // "Blood" (user 2026-12-23): 0 Each Splash (each splash / part its own colour), 1 Together (all blood one colour at a time), 2 Off (the blood as without the mod)
+    bool blood() const { return on && together != 2; }
     // hue cycles per second (Still 0, Slow 0.1, Normal 0.2, Fast 0.444): the user (2026-11-03) wanted an RGB PC's slow
     // rainbow wave (Normal: one cycle in 5 s; was 2 s); Fast is the Chapter 4 screens' own (a table step per 1.5 frames)
     float speed = 0.2f;
@@ -30,13 +31,13 @@ struct RainbowBloodSettings {
     // "HUD & Crosshair" (user 2026-11-03, rainbow2): 0 Off (default), 1 Crosshair (the players' sights cycle, each
     // player a phase of their own), 2 HUD (the player HUD: bullets, 1P / 2P, torches, the score, its prompts), 3 Both
     int hud = 0;
-    bool menu = false;   // v1.3.1 "Menu Blood: Rainbow": the menus' blood too (Off by default: each change redraws the menu)
+    bool menu = false;   // v1.3.1 "Menu Color: Rainbow": the menus' red (Off by default), with or without the blood (blood())
 };
 RainbowBloodSettings& rainbowBloodSettings();
 // rainbow2: the rainbow colour now (0..1 RGB) at hue offset `offset` (added to the phase; "Together" leaves it out
 // unless `always`), the same as the renderer's (render/renderer.cpp uRainbowTable): the game's 90-colour table 0xAB120
 // blended, a plain hue if it is missing. false: the mod is off (rgb untouched)
-bool rainbowColour(const Runtime& rt, float offset, float rgb[3], bool always = false);
+bool rainbowColour(const Runtime& rt, float offset, float rgb[3], bool always = false, bool force = false);
 // v1.3.1 (user 2026-11-07: "the rainbow blood mod to affect the main menu blood"): the colour for the menus' blood at
 // `seconds` (the computer screens' table once a game has read it, else a plain hue; 45 steps a cycle). false: mod off
 bool rainbowMenuColour(double seconds, float rgb[3], bool smooth = false);   // (smooth: the continuous cycle for the GPU-tinted menu; else 12 steps)
@@ -46,6 +47,7 @@ void rainbowTableCache(const Runtime& rt);   // (the table read once from a runt
 int& customWoundBlood();
 // mod.ini [settings] keys colours / speed / creature, values as the Mods page shows them
 void rainbowBloodConfigure(bool on, const std::map<std::string, std::string>& values);
+RainbowBloodSettings rainbowBloodOf(bool on, const std::map<std::string, std::string>& values);   // (what they say, not set: a page's example)
 // Rainbow Blood's creatures (draws only): each enemy body (DrawModel::body, its type an enemy: not the people, not the
 // bosses) gets a hue the first frame it is drawn (or drawn again after 2 s away, or with another type: a new creature
 // in the slot), from its body address and that frame (the same in every run). Call once per game frame after the

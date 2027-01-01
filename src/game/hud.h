@@ -8,8 +8,11 @@
 // drawn yet).
 #pragma once
 
+#include "util/recolour.h"
 #include "game/runtime.h"
 #include "game/frontend.h"
+#include "game/hud_mods.h"
+#include "game/menu_zoom.h"
 #include "assets/sprites_pc.h"
 #include "render/overlay.h"
 
@@ -25,6 +28,10 @@ struct SeatImg {
     std::vector<uint8_t> px;
     int w = 0, h = 0;
 };
+
+// GitHub #88: the desktop cursor (player 1's mouse) is hidden while player 1's sight is drawn: its seat is player 2's
+// with Solo Player Seat = Player 2 (seat 0 drew nothing then, and the system's "+" stayed over the game)
+inline bool p1SightDrawn(const bool (&drew)[4], int soloSeat) { return drew[soloSeat == 1 ? 1 : 0]; }
 
 class Hud {
 public:
@@ -81,6 +88,19 @@ public:
     // the pause font has no S / g / R / y), else as text
     std::vector<std::string> pauseLines;
     int pauseGrey = -1;   // photomode: the item drawn greyed (online: Photo Mode), -1 none (the PC sprites' rows only)
+    // mobile (docs/mobile.md "Menu zoom"): the phone's pause menu is drawn larger too (main.cpp sets pauseZoom when the
+    // touch UI is on; drawPause makes pauseView_ from the items it laid out: centred on them, 1.0 on the desktop). The
+    // pointer's point in the pause's 640 x 480 units goes through pauseUnits, which follows that same view
+    static inline bool pauseZoom = false;
+    void pauseUnits(float gx, float gy, int lw, int lh, float& px, float& py) const
+    {
+        if (pauseView_.zoom != 1.0f) {
+            pauseView_.toUnits(Frontend::kWidth, Frontend::kHeight, float(lw), float(lh), gx, gy, px, py);
+            return;
+        }
+        const float s = float(lh) / 480.0f;   // (the PC's 640 x 480 screen fitted to the window's height)
+        px = (gx - (float(lw) / 2.0f - 320.0f * s)) / s, py = gy / s;
+    }
     // fxux: the pause item under a point of the PC's 640 x 480 screen fitted to the window's height (x from the 4:3
     // part's left, y from the top), as the last drawPause laid them out; -1 none
     int pauseItemAt(float x, float y) const
@@ -93,6 +113,20 @@ public:
     // the cut-scene viewer's Clean View (game/scene_view.h, ours): the 3D picture, the cut-scene bars and the fades only:
     // no 2D layer over the 3D (lamps, ammo, prompts, captions), no players 3 / 4 HUD, no sights
     bool clean = false;
+    // weaponhud (user 2026-12-17, Horde / Survival): the seats' weapon icons are 3D (the weapon's own model, drawn in the
+    // view's overlay); the HUD's layout says where, in arcade screen units (y up), each frame it draws them
+    struct WeaponIcon { uint64_t frame = 0; bool on = false; int weapon = 0; float x = 0, y = 0, size = 0; };
+    WeaponIcon weaponIcon[4];
+    void appendWeaponIcons(const Runtime& rt, std::vector<DrawModel>& out) const;
+    // v150fix (B1, "switching modes the gun icon still stays"): an icon is shown only when this game's frame stamped it
+    // in the last 2 frames; a new game restarts frameCount at 0, so a larger stamp is the last game's (never shown)
+    static bool weaponIconFresh(const WeaponIcon& w, uint64_t frameCount)
+    {
+        return w.on && frameCount >= w.frame && frameCount <= w.frame + 2;
+    }
+    // v150fix (B1): the window's one Hud outlives each game (a new Runtime per game): its per-game state cleared at every
+    // game start and exit
+    void newGame();
     // trailer (ours): no subtitles / captions (the cut-scene viewer's Subtitles Off, Trailer Mode). Draw-only
     bool noText = false;
     // vr3 (docs/vr.md "Cut-scenes"): no cut-scene bars (VR's world cut-scenes: the scene is all around the player, the
@@ -104,11 +138,20 @@ public:
     // layer); cover: the 2D layer's full-screen cover (chapter_screen_reset's 0xA1 black, the 0x8D white cut), 0 none,
     // 1 black, 2 white (opaque, under the panel: the panel's own cover cells are the same colour); pcLevel: the PC's
     // screen fade (Runtime::PcFade, over the 3D and the 2D: 1 none, below black, above brighter)
+    // d3dGrey: PC Renderer Direct3D's grey look (Hud::kD3dGrey's colour at this alpha over the 3D, under the 2D; 0 none)
     struct ScreenFade {
         float white = 0.0f;
         int cover = 0;
         float pcLevel = 1.0f;
+        float d3dGrey = 0.0f;
     };
+    // pcgfx3: PC models with Video > PC Renderer: Direct3D: THOTD.EXE's Direct3D driver. Its grey look is no palette
+    // (FUN_00418FE0, the 3D view's draw callback: with the Direct3D device 0xC66EE4 set and the grey flag 0xDA0CBA on it
+    // queues one untextured quad over the whole 640 x 480 view, 0x577A80 flags 0x80, colour 0x7FB4B45A = (180, 180, 90)
+    // at alpha 0x7F under SRCALPHA / INVSRCALPHA, before the view's models, and never switches to brown.pal): the 3D
+    // under a 50 % olive veil, the 2D (its own view 0xD5A5C4) as it is
+    static constexpr uint8_t kD3dGrey[4] = {180, 180, 90, 127};
+    static bool pcD3dLook(const Runtime& rt);
     static ScreenFade screenFade(const Runtime& rt);
     // vrfade: draw() leaves the white fade and the PC fade out (the VR frame draws them over the eyes and the cinema /
     // spectator picture: Hud::screenFade). Draw-only, set by the VR frame; false otherwise
@@ -144,8 +187,13 @@ public:
     // overhaul: a window narrower than 4:3 letterboxes it, so nothing of the menu leaves the window)
     void drawPicture(const std::vector<uint8_t>& rgba, int w, int h, int windowWidth, int windowHeight)
     {
+        menuPic_ = true;   // (mobile: the phone's menu zoom, menuView)
         upload(rgba, w, h, windowWidth, windowHeight, 0.0f, true);
+        menuPic_ = false;
     }
+    // mobile (docs/mobile.md "Menu zoom"): the phone's menu view (zoom 1 elsewhere and on the desktop: no change).
+    // main.cpp sets it for the menu's frame; the menu picture's drawing and the menu pointer's hit test both read it
+    static inline MenuView menuView;
     // blood2: a Remake menu screen composed on the GPU (Frontend::gpuLayers): the backdrop (its source a texture, the
     // grey / dark / tint / vignette in a small shader), the widgets' layer (uploaded when redrawn, premultiplied,
     // mipmapped, linear) over the splatter's (a new one cross-fades in, 0.35 s) and the hand, fitted as drawPicture
@@ -164,6 +212,10 @@ public:
     // the rectangle drawPicture puts a w x h picture in: its scale and top-left in window units
     static void pictureRect(int w, int h, float ww, float wh, float& scale, float& x0, float& y0)
     {
+        if (menuView.zoom != 1.0f) {   // (mobile: the zoomed, panned menu)
+            menuView.rect(w, h, ww, wh, scale, x0, y0);
+            return;
+        }
         scale = std::min(ww / float(w), wh / float(h));
         x0 = (ww - float(w) * scale) / 2.0f;
         y0 = (wh - float(h) * scale) / 2.0f;
@@ -185,6 +237,8 @@ public:
     bool vrAttract2D(const Runtime& rt) const;
 
 private:
+    bool menuPic_ = false;   // drawPicture is drawing: upload() places the picture by menuView
+    MenuView pauseView_;     // mobile: the pause menu's view (zoom 1: the plain one)
     Overlay player_[2], centre_, debug_, cross_[4], bar_, boss_, title_, clear_, label_;
     Overlay survival_, survivalBanner_;   // Survival Mode (game/survival.h): the round lines at the top, the moment's banner in the middle
     Overlay survivalSign_[SurvivalMode::kItems];   // Survival's shop signs (between the rounds)
@@ -203,6 +257,12 @@ private:
     unsigned program_ = 0, vao_ = 0, texture_ = 0;
     int uRect_ = -1;
     int uTint_ = -1;
+    // a mod's chapter card (hud_cards.cpp, game/pack_cards.h): its pictures' textures, the card's first game frame
+    void drawPackCard(const Runtime& rt, int ww, int wh);
+    struct CardTex { unsigned tex = 0; int w = 0, h = 0; };
+    std::map<std::string, CardTex> cardTex_;
+    unsigned cardGeneration_ = 0;
+    long long cardFrom_ = -1;
     int uFaint_ = -1;   // vr141: the sights' faintness (Cut-scene Crosshairs: Subtle; 0 as drawn)
     float sightFaint_ = 0.0f, sightScale_ = 1.0f;   // (drawSights for drawSight: a subtle sight's)
     int uUV_ = -1;     // wide2d: the quad's texture range (kVs uUV)   // rainbow2: the sights in the rainbow (a > 0.5: the picture's brightest channel times rgb)
@@ -244,10 +304,63 @@ private:
     // GitHub #25: players 1 / 2 with more than 5 lives: "x N" beside their one torch (the name entry's X 0x1AC and the
     // results' digits 0x181.., drawn as drawSeatHud draws its pieces: no game banks used)
     void drawLivesCount(const Runtime& rt, int ww, int wh);
+    void drawLivesCountAt(const Runtime& rt, int lives, bool left, int row, int ww, int wh);   // one seat's "x N" at the tile row
     // vr4 (user 2026-11-09): VR dual pistols with a magazine each (Runtime::VrLeftGun): the left gun's rounds as a second
     // row of player 1's bullets (0x10) right above the first, the same x places and spacing
     void drawVrLeftRounds(const Runtime& rt, int ww, int wh);
     std::vector<uint8_t> seatTiles_, seatRgba_;
+    // hudmods (game/hud_mods.h, hud_mods_draw.cpp): the pieces of 2D art the active mods' hud\ folders replace, restyle or
+    // hide. modsPrepare finds the placed sprites (Runtime::pcCells) that a mod has something for; the arcade models'
+    // tile cells of them are cut (modCut), the PC models skip them (modCell_) and drawMods draws each as a quad of its
+    // own picture (crisp at any window size) over the 2D layer. Draw-only: no game state is read for anything else
+    struct ModPlaced {
+        int layer = 0, x = 0, y = 0;   // the sprite's first visible cell's place on the screen (arcade pixels)
+        int ci = 0;                    // its cell index in Runtime::pcCells / cellSide
+        uint32_t sprite = 0, clip = 0;
+        int w = 0, h = 0;              // the sprite's size in cells
+        uint8_t side = 0;
+        const hudmods::Element* el = nullptr;
+    };
+    int modModel_ = 0;
+    std::vector<ModPlaced> modPlaced_;
+    float barRecent_ = 0;                             // h2play: the boss bar's part just lost (hudmods::barRecent)
+    uint64_t barFrame_ = 0;
+    std::vector<uint8_t> modCell_, tilesMod_;
+    std::vector<const hudmods::Element*> modBy_[2];   // by arcade sprite (the registry's s<hex> elements), per model source
+    uint64_t modVersion_ = ~0ull, modPcVersion_ = ~0ull;
+    struct ModTex { unsigned tex = 0; int w = 0, h = 0; };
+    std::map<std::string, ModTex> modTex_;
+    std::vector<int> modPcIds_;                       // PC sprites carrying a mod's picture (p<hex>)
+    void modsPrepare(const Runtime& rt);
+    const uint8_t* modCut(const Runtime& rt, const uint8_t* tiles);
+    void drawMods(const Runtime& rt, int ww, int wh);
+    void drawModWeaponIcons(const Runtime& rt, int ww, int wh);
+    void modPcOverrides(const Runtime& rt);
+    // (variant 0 / 1: the element's .default / .optional picture; paint: its red parts in this color, hudmods::bloodPaint)
+    const ModTex* modTexture(const Runtime& rt, int model, const std::string& id, uint32_t sprite, const hudmods::Element& el, int part = 0,
+                             int variant = -1, int64_t paint = -1);
+    void modDropTextures();
+    // h2hud (hud.ini recolor = blood): the Blood Color a blood piece takes now, rgb 0..1 with red's share laid on it
+    // (hudmods::bloodRecolor); false: drawn as made (red, the grey look). x, y: the piece's place (Rainbow Blood's wave
+    // across the screen, as rainbow2D's marks)
+    bool modBloodColour(const Runtime& rt, float x, float y, float rgb[3]) const;
+    // h2hud: a HUD mod's picture for sprite spr pasted into a W x H canvas (the 4P bands, the blue notice), placed as
+    // drawMods places it (cell x, y; hud.ini scale / offset; sdx: spacing, arcade pixels). false: no picture or hidden
+    // a HUD mod's pictures in a seat's color, at their own resolution: placed on the 2D's canvas, drawn as quads over it
+    struct SeatQuad { const ModTex* tex; float x, y, w, h; };
+    using SeatColour = std::function<void(std::vector<uint8_t>&)>;
+    const ModTex* seatTexture(const std::string& key, int w, int h, const std::vector<uint8_t>& px, const SeatColour& colour);
+    bool seatModPiece(const Runtime& rt, bool pc, uint32_t spr, int x, int y, float sdx, bool mirror, int seat, const SeatColour& colour,
+                      std::vector<SeatQuad>& out);
+    static float modBandDown(bool pc);
+    // players 3 / 4's lines in Horde / Survival (cells): the first one's row, the second below it; a mod's label stands a little lower
+    // than the game's (HOTD2's touched the points), so its lines start lower and closer, clear of RELOAD's frame (row 10.3)
+    static float seatLinesTop(bool pc) { return modBandDown(pc) > 0.0f ? 8.2f : 7.9f; }
+    static float seatLinesApart(bool pc) { return modBandDown(pc) > 0.0f ? 1.0f : 1.1f; }
+    float ammoBullets(const Runtime& rt, bool pc, std::vector<uint8_t>& canvas, int W, int H, int n, float x, float y, bool toRight, float u,
+                      std::vector<SeatQuad>& quads);
+    void drawSeatQuads(const std::vector<SeatQuad>& quads, int W, int H, int ww, int wh, float dx = 0);
+    std::map<std::string, uint64_t> seatTexColour_;   // the color each was made in (Rainbow Blood's moves on)
     SeatImg seatLabel_[2][2][2];   // "3P" / "4P" [seat - 2][arcade, PC][from "2P", from "1P" (charsel4: Rogan)], built once from the art
     uint64_t seatEmptySince_[2] = {};   // players 3 / 4's RELOAD! prompt: the game frame (+ 1) their gun went empty, 0 none
     Overlay seatText_[2];
@@ -258,14 +371,17 @@ private:
                 int wide = 0, int wideW = 0);
     // wide2d: the 4:3-only 2D screen shown now (kWide*) and the width it fills (wideW: the game area's, at most 16:9);
     // kWideNone when Widen 2D Screens is off, in 4:3, or the window is not wider than the 4:3 screen
-    enum { kWideNone, kWideCard, kWidePicture, kWideWall };
+    enum { kWideNone, kWideCard, kWidePicture, kWideWall, kWideDate };
+    static bool dateCard(const Runtime& rt);   // the attract's "1998, 12, 18" shows (attract.cpp sprite_scroll)
     int wideScreen(const Runtime& rt, int ww, int wh, int& wideW) const;
     // wide2d: the arcade layers in `layers` (bit n: layer n) composed alone into out
     bool composeLayers(const Runtime& rt, const uint8_t* tiles, bool high, unsigned layers, std::vector<uint8_t>& out);
     // wide2d (the chapter clear's wall): a tiling W x H picture extended to wideW with its own tile (false: no period)
     bool tileExtend(const std::vector<uint8_t>& pic, int W, int H, int ww, int wh, int wideW, bool sidesOnly);
     std::vector<uint8_t> layerTiles_, wideBg_, wideTop_, wideExt_;
-    void pcFadeDraw(float level, int ww, int wh);
+    void pcFadeDraw(float level, int ww, int wh, bool d3d = false);
+    // pcgfx3: the PC fade level to show: Runtime::pcFadeLevel; with Direct3D (pcD3dLook) only while it moves (1 else)
+    static float pcFadeShown(const Runtime& rt);
     void fillRect(const uint8_t rgb[3], int ww, int wh, int y0, int y1);   // window rows y0..y1 (top 0), opaque
     // widescreen: the window outside the 4:3 screen black (a 4:3 card; grey 1: white); sides: bit 0 the left, bit 1 the right
     void blackSides(int ww, int wh, float grey = 0.0f, int sides = 3, int gw = 0);   // (gw: the kept width; 0 the 4:3 screen's)
@@ -276,6 +392,7 @@ private:
     std::vector<std::array<float, 4>> pauseRects_;   // (fxux: the items' rectangles, 640 x 480 units: x0, y0, x1, y1)
     // lang (docs/translating.md): the cut-scene subtitles with a translation (sub.<event>.<line>): the game's own line
     // hidden (its text cells / the PC's line), the translation drawn in the language's font over the 4:3 screen
+    std::vector<std::string> civLines(const Runtime& rt);
     std::vector<std::string> subLines(const Runtime& rt);   // the translations shown now (empty: none)
     // subs (game/subtitles.h, docs/subtitles.md): a caption line drawn in our font: its text, size (percent of the
     // lang line's), place (subs::Place) and, for kPlaceY, its centre (percent of the 4:3 screen's height)
@@ -323,6 +440,10 @@ private:
     // cell; false: none
     static bool p2Notice(const Runtime& rt, int p, uint32_t& sprite, int& x, int& y);
     static bool blueNotice(const Runtime& rt, int p);
+    static bool modNotices(const Runtime& rt);
+    static bool redNotice(const Runtime& rt, int p);   // player 1's mark of a HUD mod in the 3-4 player mode: red
+    static bool ownNotice(const Runtime& rt, int seat, Recolour& r);   // creator2: a custom creature's own blood
+    void drawOwnNotices(const Runtime& rt, int ww, int wh);
     // charsel4: players 1 / 2's "1P" / "2P" labels in the other player's colours where Rogan / G sit in the other seat
     // (look_seat): the arcade pass's pictures (labelLook2D) and one PC label sprite drawn at (px, py) (labelLookPc)
     void labelLook2D(const Runtime& rt, std::vector<uint8_t>* const* pics, int n);
@@ -370,6 +491,7 @@ private:
     int blood_ = 0;
     assets::PcSprites pcSprites_;
     bool pcTried_ = false;
+    bool pcDirect_ = false;   // (pcgfx3: pcSprites_ loaded in their 16-bit colours: Hud::pcD3dLook)
     // pcsparks: the frame whose PC 2D layer drawUnder drew under the 3D (the game-over route map), else -1
     long long pcUnderFrame_ = -1;
     void loadPcSprites();

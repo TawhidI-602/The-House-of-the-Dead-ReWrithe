@@ -13,6 +13,11 @@
 #include <string>
 #include <vector>
 
+// mobile (2026-12-17): the phone / tablet build (HOTD_PHONE, CMake -DHOTD_PHONE=ON): its own package, no VR
+#ifndef HOTD_ANDROID_PACKAGE
+#define HOTD_ANDROID_PACKAGE "com.tawhid.hotdrewrithe"
+#endif
+
 namespace hotd::android {
 
 namespace fs = std::filesystem;
@@ -155,7 +160,7 @@ GameFiles findGameFiles()
 
 std::vector<std::string> missingFilesLines(const GameFiles& f)
 {
-    const std::string ext = externalDir().empty() ? std::string("/sdcard/Android/data/com.tawhid.hotdrewrithe/files")
+    const std::string ext = externalDir().empty() ? std::string("/sdcard/Android/data/" HOTD_ANDROID_PACKAGE "/files")
                                                   : externalDir();
     // vrship (user 2026-11-09): the copy without adb first (a PC's file browser over USB, SideQuest's file manager), the
     // folder as a PC shows it; adb as the other way
@@ -167,9 +172,15 @@ std::vector<std::string> missingFilesLines(const GameFiles& f)
     l.push_back(std::string("Arcade ROMs (hotd.zip): ") + (f.arcade.empty() ? "MISSING" : "found"));
     l.push_back(std::string("1998 PC game files (THOTD.EXE): ") + (f.pc.empty() ? "MISSING" : "found"));
     l.push_back("");
+#if defined(HOTD_PHONE)
+    l.push_back("Connect the phone to your PC by USB (Allow access to data / File transfer),");
+    l.push_back("then in the PC's file browser (or the phone's Files app) open");
+    l.push_back("Internal storage > " + shown);
+#else
     l.push_back("Connect the headset to your PC by USB (in the headset: Allow access to data),");
     l.push_back("then in the PC's file browser (or SideQuest's file manager) open");
     l.push_back("Quest 3 > Internal shared storage > " + shown);
+#endif
     l.push_back("Copy hotd.zip there, and your PC game's folder into pc");
     l.push_back("");
     l.push_back("Or with adb: adb push hotd.zip " + ext + "/");
@@ -192,6 +203,15 @@ std::vector<std::string> startArgs(int argc, char** argv)
         fs::create_directories(fs::path(ext) / "settings", ec);
         SDL_setenv_unsafe("HOTD_PREF_DIR", (ext + "/settings/").c_str(), 1);
     }
+#if defined(HOTD_PHONE)
+    // mobile (docs/mobile.md): the phone's first-start settings (a launcher.ini only when none is there: every option can
+    // be changed in the game's Options afterwards): the game at 60 fps (a 120 Hz screen would draw twice for no gain), the
+    // menus at 60, the live attract behind the Remake menu off (a second game's 3D on a phone's GPU)
+    if (!ext.empty()) {
+        const fs::path ini = fs::path(ext) / "settings" / "launcher.ini";
+        if (!fs::exists(ini, ec)) std::ofstream(ini) << "framerate=60\nmenufps=60\nlivebg=2\naspect=0\n";
+    }
+#endif
     const std::string root = unpackData();
     if (!has("--root")) a.insert(a.end(), {"--root", root});
     // vr.ini where the player can edit it: the external folder's vr/ (seeded with the default once)
@@ -214,7 +234,9 @@ std::vector<std::string> startArgs(int argc, char** argv)
         }
         if (in.is_open()) SDL_Log("quest: args.txt read (%zu options now)", a.size());
     }
+#if !defined(HOTD_PHONE)
     if (!has("--vr") && !noVr) a.insert(a.end(), {"--vr", "openxr"});
+#endif
     const GameFiles f = findGameFiles();
     if (!has("--arcade") && !f.arcade.empty()) a.insert(a.end(), {"--arcade", f.arcade});
     if (!has("--pc") && !f.pc.empty()) a.insert(a.end(), {"--pc", f.pc});

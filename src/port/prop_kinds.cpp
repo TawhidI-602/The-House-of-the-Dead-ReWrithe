@@ -1137,7 +1137,7 @@ template <class P> void Game<P>::kind135_ebitb_frame(uint32_t obj)
     uint16_t action = of<uint16_t>(obj, 0x64);
     if (action != 2) {
         const float h = of<float>(obj, 0x24) - mem.f32(G::floor_y);
-        if (h < float(ev2a1(action)) * 10.0f + 40.0f) {
+        if (of<uint32_t>(obj, 0x360) == 0 && h < float(ev2a1(action)) * 10.0f + 40.0f) {
             const uint16_t mo = of<uint16_t>(obj, 0xD0);
             if (mo == 0x9E || mo == 0xA7 || mo == 0x95) {
                 if (of<uint32_t>(obj, 0x2EC) != 0) {
@@ -1155,7 +1155,10 @@ template <class P> void Game<P>::kind135_ebitb_frame(uint32_t obj)
         const float base = mem.f32(G::floor_y) + 11.0f;
         const float k = float(ev2a1(action)) * 9.0f;
         const float b2 = mem.at<uint8_t>(G::chapter) == 1 ? base + 6.0f : base + 0.0f;
-        if (!(of<float>(obj, 0x24) > b2 + k) && !(of<int32_t>(obj, 0x58) < 0)) {
+        // (+0x360, set by Survival's falling round only, 0 in the story: it hits at that height over the floor instead,
+        // and keeps its falling motion: survival_fall.cpp)
+        const float own = of<float>(obj, 0x360);
+        if (!(of<float>(obj, 0x24) > (own != 0.0f ? mem.f32(G::floor_y) + own : b2 + k)) && !(of<int32_t>(obj, 0x58) < 0)) {
             of<uint32_t>(obj, 0x58) |= 0x80000000u;
             if (mem.at<uint16_t>(G::players_in_game_b) == 1) {
                 of<uint8_t>(obj, 0x2E8) = mem.at<uint8_t>(0x51F700);
@@ -2256,7 +2259,14 @@ template <class P> void Game<P>::kind141_slug_frame(uint32_t obj)
     }
     const uint8_t fb = of<uint8_t>(obj, 0x58);
     if (((fb & 1) && (fb & 6)) || return_false() != 0) {
-        add_score(prop_shooter(obj), 0x50);
+        const int shooter = prop_shooter(obj);
+        add_score(shooter, 0x50);
+        if (survivalScoring) {   // survspecial: Survival's own points (add_score is off there): the seats whose shots hit it, the killer
+            uint32_t seats = coop4_on() ? coop4_hit_seats(obj) : 0;
+            if (seats == 0)
+                seats = (of<uint32_t>(obj, 0x58) >> 1) & 3;
+            survival_hits(obj, seats, coop4_shooter(obj, shooter), 0);
+        }
         prop_spurt_spawn(obj);
         sound_cue(0xA01341);
         of<uint32_t>(obj, 0x50) = 0;
@@ -2266,13 +2276,54 @@ template <class P> void Game<P>::kind141_slug_frame(uint32_t obj)
         slug_uncount(obj);
     }
     const uint32_t cam = mem.u32(0x51F620) * 0x154;
-    if (mem.f32(0x51EAB0 + cam) - of<float>(obj, 0x20) < 30.0f && !(of<int32_t>(obj, 0x58) < 0)) {
+    // survspecial (user 2026-12-17: slugs in Survival's Special Rounds): +0x360 (set by Survival Mode only, 0 in the story)
+    // makes the slug crawl straight from its place to a point near the camera and leap at it from any side: the story's
+    // slug leaps along x only (its waterway has the camera on its +x side), so "30 away" / "within 3" are floor distances
+    // to the camera here and the leap flies on the line to it (the same speed 1.75, the same gravity, rising to the eye)
+    const uint32_t radial = of<uint32_t>(obj, 0x360);
+    const float camDist = radial ? std::hypot(mem.f32(0x51EAB0 + cam) - of<float>(obj, 0x20), mem.f32(0x51EAB8 + cam) - of<float>(obj, 0x28))
+                                 : mem.f32(0x51EAB0 + cam) - of<float>(obj, 0x20);
+    if (camDist < 30.0f && !(of<int32_t>(obj, 0x58) < 0)) {
         of<uint32_t>(obj, 0x50) = 0;
         of<uint32_t>(obj, 0x58) |= 0x80000000u;
     }
     const uint32_t f = of<uint32_t>(obj, 0x58);
     if (!((f >> 28) & 1)) {
-        if (int32_t(f) >= 0) {
+        if (radial && int32_t(f) >= 0) {
+            // the crawl: t (+0x30C) 0..1 over the place -> (the via point) -> the point near the camera, +0x390 a frame
+            of<uint32_t>(obj, 0x33C) = of<uint32_t>(obj, 0x20);
+            of<uint32_t>(obj, 0x340) = of<uint32_t>(obj, 0x28);
+            const float t = of<float>(obj, 0x30C);
+            float k = t;
+            uint32_t from = 0x368, to = radial == 2 ? 0x374u : 0x380u;
+            if (radial == 2) {
+                const float leg = of<float>(obj, 0x38C);
+                if (t < leg)
+                    k = leg > 0.0f ? t / leg : 1.0f;
+                else
+                    from = 0x374, to = 0x380, k = leg < 1.0f ? (t - leg) / (1.0f - leg) : 1.0f;
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float p0 = of<float>(obj, from + 4 * i), p1 = of<float>(obj, to + 4 * i);
+                of<float>(obj, 0x20 + 4 * i) = p0 + (p1 - p0) * std::min(k, 1.0f);
+            }
+            const float nt = t + of<float>(obj, 0x390);
+            of<float>(obj, 0x30C) = nt;
+            if (nt > 1.0f) {
+                of<uint32_t>(obj, 0x50) = 0;
+                of<uint32_t>(obj, 0x58) |= 0x80000000u;
+            }
+            const float dx = of<float>(obj, 0x20) - of<float>(obj, 0x33C);
+            const float dz = of<float>(obj, 0x28) - of<float>(obj, 0x340);
+            if (dx != 0.0f || dz != 0.0f) {
+                const Tgp::Out o = cam_copro(0x0F, {fbits(dx), 0, fbits(dz)});
+                uint32_t head = o.w[0];
+                const uint32_t v = o.w[1] & 0xFFFF;
+                if (((v ^ (v << 1)) >> 15) & 1)
+                    head += 0x8000;
+                of<uint32_t>(obj, 0x30) = head;
+            }
+        } else if (int32_t(f) >= 0) {
             LocalScope scope(*this);
             const uint32_t w = local_alloc(16);
             of<uint32_t>(obj, 0x33C) = of<uint32_t>(obj, 0x20);
@@ -2319,15 +2370,24 @@ template <class P> void Game<P>::kind141_slug_frame(uint32_t obj)
             const uint32_t v = o.w[1] & 0xFFFF;
             if (((v ^ (v << 1)) >> 15) & 1)
                 of<uint32_t>(obj, 0x30) += 0x8000;
+            if (radial && of<uint32_t>(obj, 0x364) == 0) {   // (the leap's first frame: the rise that reaches the eye in n frames)
+                of<uint32_t>(obj, 0x364) = 1;
+                const float n = std::max(1.0f, std::ceil((std::hypot(dx, dz) - 3.0f) / 1.75f));
+                of<float>(obj, 0x7C) = (mem.f32(base + 0x64) - 2.0f - of<float>(obj, 0x24)) / n + 0.0125f * (n - 1.0f) / 2.0f;
+            }
             const float vy = of<float>(obj, 0x7C);
             const float y = of<float>(obj, 0x24) + vy;
-            const float x = of<float>(obj, 0x20) + of<float>(obj, 0x78);
+            const float dl = std::max(0.001f, std::hypot(dx, dz));
+            const float x = of<float>(obj, 0x20) + (radial ? dx / dl * std::min(1.75f, dl) : of<float>(obj, 0x78));
             const float nvy = float(double(vy) - ffrom64(0x3F8999999999999Aull));
             of<float>(obj, 0x24) = y;
             of<float>(obj, 0x20) = x;
+            if (radial)
+                of<float>(obj, 0x28) = of<float>(obj, 0x28) + dz / dl * std::min(1.75f, dl);
             of<float>(obj, 0x7C) = nvy;
             const uint32_t c2 = mem.u32(0x51F620) * 0x154;
-            if (mem.f32(0x51EAB0 + c2) - of<float>(obj, 0x20) < 3.0f) {
+            if ((radial ? std::hypot(mem.f32(0x51EAB0 + c2) - of<float>(obj, 0x20), mem.f32(0x51EAB8 + c2) - of<float>(obj, 0x28))
+                        : mem.f32(0x51EAB0 + c2) - of<float>(obj, 0x20)) < 3.0f) {
                 if (mem.at<uint16_t>(G::players_in_game_b) == 1)
                     player_hit(mem.at<int8_t>(0x51F700), 1, 4);
                 else
@@ -2346,7 +2406,11 @@ template <class P> void Game<P>::kind141_slug_frame(uint32_t obj)
     slug_light(of<int16_t>(obj, 0x6A));
     cam_copro(0x05, {});
     prop_place_xyz(obj);
-    prop_scale(of<uint32_t>(obj, 0x94));
+    if (radial && of<float>(obj, 0x398) > 0.0f) {   // (the survival size: the drawn scale and the shot test's sphere larger, 0x398 times)
+        of<float>(obj, 0x90) = 4.0f * of<float>(obj, 0x398);
+        prop_scale(fbits(of<float>(obj, 0x94) * of<float>(obj, 0x398)));
+    } else
+        prop_scale(of<uint32_t>(obj, 0x94));
     geo_draw_model(of<uint32_t>(obj, 0x54) + of<uint32_t>(obj, 0x50));
     if (of<int32_t>(obj, 0x58) < 0) {
         cam_copro(0x14, {0x800});

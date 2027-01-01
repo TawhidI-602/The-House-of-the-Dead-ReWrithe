@@ -2,6 +2,7 @@
 
 #include "game/audio.h"
 #include "game/keybinds.h"
+#include "port/zombie_chars.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,8 +75,24 @@ void SceneView::applyCast(Runtime& rt) const
         return;
     bool changed = rt.actorView != active();
     rt.actorView = active();
+    // zombieplay (testing, headless proof shots): HOTD_ZP_CAST="sam,magician,-,-" puts the playable creatures (their keys,
+    // port/zombie_chars.h) in the roles, "-" keeps a role's own
+    static const std::string zpCast = std::getenv("HOTD_ZP_CAST") ? std::getenv("HOTD_ZP_CAST") : "";
+    auto zpType = [](int r) {
+        size_t p = 0;
+        for (int k = 0; k < r && p != std::string::npos; ++k)
+            p = zpCast.find(',', p) == std::string::npos ? std::string::npos : zpCast.find(',', p) + 1;
+        if (p == std::string::npos)
+            return -1;
+        const std::string w = zpCast.substr(p, std::min(zpCast.find(',', p), zpCast.size()) - p);
+        int type = -1;
+        port::zp::each([&](const port::zp::Entry& z) { type = w == z.key ? int(z.type) : type; });
+        return type;
+    };
     for (int r = 0; r < kRoles; ++r) {
-        const int t = active() && cast[r] != r ? actors()[size_t(cast[r])].type : -1;
+        int t = active() && cast[r] != r ? actors()[size_t(cast[r])].type : -1;
+        if (active() && !zpCast.empty() && zpType(r) >= 0)
+            t = zpType(r);
         changed = changed || rt.actorSwap[r] != t;
         rt.actorSwap[r] = t;
     }

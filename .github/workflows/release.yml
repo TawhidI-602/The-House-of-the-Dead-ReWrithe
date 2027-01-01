@@ -275,12 +275,14 @@ jobs:
           sdl="$(find build-mac/_deps -name 'libSDL3.0.dylib' | head -1)"
           cp -L "$sdl" "$out/bin/libSDL3.0.dylib"
           echo "The House of the Dead: ReWrithe, portable package (no game data)." > "$out/hotd_package.txt"
-          for d in ui fonts lang mods typing subtitles; do mkdir -p "$out/data/$d"; cp -R "data/$d/." "$out/data/$d/"; done
+          for d in ui fonts typing totd subtitles; do mkdir -p "$out/data/$d"; cp -R "data/$d/." "$out/data/$d/"; done
+          mkdir -p "$out/mods" "$out/languages"; cp -R mods/. "$out/mods/"; cp -R languages/. "$out/languages/"; rm -rf "$out/languages/custom"; for c in textures models sounds music weapons hud maps characters gameplay packs; do mkdir -p "$out/mods/$c"; done
+          mkdir -p "$out/Custom Soundtracks"; cp "Custom Soundtracks/README.txt" "$out/Custom Soundtracks/"
           # the modes left out leave the language files too (their "# [unreleased]" sections, as the Windows package)
-          for f in "$out"/data/lang/*.txt; do
+          for f in "$out"/languages/*.txt; do
             awk '/^[ \t]*#[ \t]*\[unreleased\]/ { s = 1; next } /^[ \t]*#[ \t]*\[\/unreleased\]/ { s = 0; next } !s' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
           done
-          ! grep -rq "\[unreleased\]" "$out/data/lang"
+          ! grep -rq "\[unreleased\]" "$out/languages"
           mkdir -p "$out/data/arcade" "$out/data/pc" "$out/data/music"
           echo "Put your own arcade ROM zip here (MAME's 'hotd' set, Revision A)." > "$out/data/arcade/put the arcade ROM zip here.txt"
           echo "Put your own 1998 PC game here (its installed folder's contents, or a .zip of it)." > "$out/data/pc/put the PC game here.txt"

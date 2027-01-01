@@ -128,7 +128,8 @@ bool readRawPages(const std::string& path, const std::set<int>& pages, RawPages*
 
 } // namespace
 
-bool PcSprites::load(const std::string& installDir, std::string& err, int stage, int bloodColour, const std::string& palette)
+bool PcSprites::load(const std::string& installDir, std::string& err, int stage, int bloodColour, const std::string& palette,
+                     bool direct)
 {
     const std::vector<uint8_t> rbh = readAll(pcPath(installDir, "SPRITE/SPR.RBH"));
     if (rbh.size() < 0x30 || std::memcmp(rbh.data(), "PIFF", 4) != 0 || std::memcmp(rbh.data() + 0x20, "BODY", 4) != 0) {
@@ -160,8 +161,9 @@ bool PcSprites::load(const std::string& installDir, std::string& err, int stage,
             continue;
         }
         Sprite& s = sprites_[i + idShift];
-        // (the first 64 pieces, as before; pchotfix: only those inside the file)
-        const uint32_t count = std::min<uint32_t>({rd<uint32_t>(rbh, o), 64u, uint32_t((base + bodySize - o - 16) / 16)});
+        // every piece inside the file (pchotfix); no lower cap: the chapter card's film sprites 0x4D4..0x4D6 have 105..116
+        // pieces and lost their lower half at 64 (GitHub #102)
+        const uint32_t count = std::min<uint32_t>(rd<uint32_t>(rbh, o), uint32_t((base + bodySize - o - 16) / 16));
         for (int k = 0; k < 4; ++k)
             s.box[k] = rd<int16_t>(rbh, o + 4 + 2 * k);
         s.w = rd<int16_t>(rbh, o + 12);
@@ -198,7 +200,7 @@ bool PcSprites::load(const std::string& installDir, std::string& err, int stage,
     // (pc_look\pcpolish\full t14810), the metal plate p50 / p90: (147,155,180) / (182,192,206); through STAGE1
     // (146,153,180) / (176,190,205); the direct 5-bit colours were teal. HOTD_PC_NO_PAL=1: the direct colours.
     std::vector<uint8_t> tbl, pal;
-    if (!std::getenv("HOTD_PC_NO_PAL")) {
+    if (!std::getenv("HOTD_PC_NO_PAL") && !direct) {   // (pcgfx3: direct, PC Renderer Direct3D: the 16-bit colours)
         const std::string n = !palette.empty() ? palette : "STAGE" + std::to_string(stage < 1 ? 1 : stage > 4 ? 4 : stage);
         tbl = readAll(pcPath(installDir, n + ".TBL"));
         pal = readAll(pcPath(installDir, n + ".PAL"));
@@ -214,6 +216,7 @@ bool PcSprites::load(const std::string& installDir, std::string& err, int stage,
         if (btbl.size() != 65536 || bpal.size() < 1024) btbl.clear();
     }
     brownPages_.clear();
+    brownTbl_ = btbl, brownPal_ = bpal;
     pages_.clear();   // pchotfix: only this load's pages (drawable)
     brown_ = false;
     dir_ = installDir, tbl_ = tbl, pal_ = pal;   // (rainbow2: the blood texels, found on first use)
@@ -318,6 +321,20 @@ bool PcSprites::load(const std::string& installDir, std::string& err, int stage,
     return true;
 }
 
+bool PcSprites::brownRgba(uint8_t* rgba, size_t pixels) const
+{
+    if (brownTbl_.size() != 65536 || brownPal_.size() < 1024)
+        return false;
+    for (size_t i = 0; i < pixels; ++i) {
+        uint8_t* d = rgba + i * 4;
+        if (!d[3])
+            continue;
+        const uint16_t c = uint16_t(0x8000u | unsigned(d[0] >> 3) << 10 | unsigned(d[1] >> 3) << 5 | unsigned(d[2] >> 3));
+        std::memcpy(d, brownPal_.data() + size_t(brownTbl_[c]) * 4, 3);
+    }
+    return true;
+}
+
 int PcSprites::width(int id) const
 {
     if (const auto c = custom_.find(id); c != custom_.end())
@@ -353,7 +370,20 @@ void PcSprites::draw(std::vector<uint8_t>& canvas, int id, int x, int y, int cx0
                 const uint8_t* s = &cu.rgba[(size_t(j) * size_t(cu.w) + size_t(i)) * 4];
                 if (sx < cx0 || sx >= cx1 || !s[3])
                     continue;
+                uint8_t sb[4];   // h2hud: a HUD mod's picture in the grey look's brown, as the PC's own 2D
+                if (brown_ && cu.over) {
+                    std::memcpy(sb, s, 4);
+                    brownRgba(sb, 1);
+                    s = sb;
+                }
                 uint8_t* d = &canvas[(size_t(sy) * size_t(canvasW) + size_t(sx)) * 4];
+                if (cu.over) {   // srclook: "over" (straight alpha): out a = s + d (1 - s), colour weighted by each one's share
+                    const int da = d[3] * (255 - s[3]) / 255, oa = s[3] + da;
+                    for (int k = 0; k < 3; ++k)
+                        d[k] = uint8_t(oa ? (s[k] * s[3] + d[k] * da) / oa : 0);
+                    d[3] = uint8_t(oa);
+                    continue;
+                }
                 for (int k = 0; k < 3; ++k)
                     d[k] = uint8_t((s[k] * s[3] + d[k] * (255 - s[3])) / 255);
                 d[3] = 255;
@@ -528,11 +558,11 @@ std::vector<uint8_t> PcSprites::image(int id) const
 
 namespace hotd::assets {
 
-void PcSprites::addImage(int id, int w, int h, std::vector<uint8_t> rgba, int ox, int oy)
+void PcSprites::addImage(int id, int w, int h, std::vector<uint8_t> rgba, int ox, int oy, bool over)
 {
     if (w <= 0 || h <= 0 || rgba.size() < size_t(w) * size_t(h) * 4)
         return;
-    custom_[id] = Custom{w, h, ox, oy, std::move(rgba)};
+    custom_[id] = Custom{w, h, ox, oy, std::move(rgba), over};
 }
 
 void PcSprites::origin(int id, int& ox, int& oy) const

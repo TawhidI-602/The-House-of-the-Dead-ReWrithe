@@ -30,7 +30,12 @@ constexpr int kPreviewPicW = 480, kPreviewPicH = 270;        // kept / shown at
 // models only: the PC's have no see-through edges). Their cuts are 1:1 (marks) and 3x (pools) so the dots show
 constexpr int kPreviewMarksFrame = 1992;
 constexpr int kPreviewTranspFrame = 9066;
-enum PreviewKind { kPreviewBlood = 0, kPreviewModels = 1, kPreviewMarks = 2, kPreviewTransp = 3 };  // which base (frame, cut, aim)
+// the add-on page's Subtitle Font (user 2027-01-01: "just take a picture of the first researcher cutscene subtitle"): "Others are
+// still inside. Save them." over the dying researcher, once with the game's own line (0) and once without (1: a mod's font is
+// drawn on it, game/pack_scene.h). The arcade models, the same Chapter 1 run as the marks
+constexpr int kPreviewSubsFrame = 1160;
+constexpr int kPreviewSubsX = 232, kPreviewSubsY = 203;   // the cut's corner in the render
+enum PreviewKind { kPreviewBlood = 0, kPreviewModels = 1, kPreviewMarks = 2, kPreviewTransp = 3, kPreviewSubs = 4 };  // which base (frame, cut, aim)
 
 struct PreviewImg {
     std::vector<uint8_t> rgba;

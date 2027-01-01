@@ -5,6 +5,7 @@
 // +0x60. Words: +0x328 1 = a woman (by creature type: the scream), +0x32C the state to go back to after being struck
 // (state 29), +0x338 the draw zone at the set-up; +0x324 bit 1 struck, bit 11 attack slot given up, bit 18 a
 // researcher, bit 25 rescued (turns away), bit 26 hurt. Event flags (event_flags + n) start and end the scenes.
+#include "port/civ_voice.h"
 #include "port/game.h"
 
 namespace hotd::port {
@@ -249,7 +250,7 @@ template <class P> void Game<P>::kind64_st04_climb_up(uint32_t obj)
         of<uint16_t>(obj, 0x6C) = of<uint16_t>(obj, 0x6C) & 0xFFFD;
         set_motion_blend(obj, 0x120, 0, 8);
         of<int32_t>(obj, 0x30) = 0x8000;
-        sound_cue(P::pc ? 0x79 : 0xA01332);
+        civ_cue(obj, civ::kThanks, P::pc ? 0x79 : 0xA01332);
         of<int32_t>(obj, 0x50) = 0x3C;
         kind64_sub_next(obj);
     } else if (sub != 1 && sub != 2) {
@@ -362,7 +363,7 @@ template <class P> bool Game<P>::kind64_gift(uint32_t obj, int16_t first, uint32
     }
     if (sub == first + 1) {
         if (of<int16_t>(obj, 0xF4) == 5)
-            sound_cue(sound);
+            civ_cue(obj, civ::kGift, sound);
         const int32_t h = (of<int32_t>(obj, 0x50) % 0x20) / 2;
         if (h == 0xF)
             body_role_model_set(obj, 1, closed);
@@ -504,7 +505,7 @@ template <class P> void Game<P>::kind64_st18_ladder(uint32_t obj)
         mem.at<uint8_t>(G::scene_state) = 5;
         researcher_rescue_bonus();
         kind64_count_rescue();
-        sound_cue(P::pc ? 0x79 : 0xA01332);
+        civ_cue(obj, civ::kThanks, P::pc ? 0x79 : 0xA01332);
         const float z = of<float>(obj, 0x28);
         of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) & ~1u;
         of<float>(obj, 0x20) = of<float>(obj, 0x20) + -1.0f;
@@ -689,7 +690,7 @@ template <class P> void Game<P>::kind64_set4_crawl(uint32_t obj)
             return;
         of<uint8_t>(obj, 0x3C6) = of<uint8_t>(obj, 0x3C6) & 0xFE;
         if (mem.at<int16_t>(G::enemy_count) != 0) {
-            sound_cue(P::pc ? 0x70 : 0xA01327);
+            civ_cue(obj, civ::kHelp, P::pc ? 0x70 : 0xA01327);
             set_motion(obj, 0xF8);
         }
         kind64_sub_next(obj);
@@ -720,7 +721,7 @@ template <class P> void Game<P>::kind64_st10_run(uint32_t obj)
         researcher_rescue_bonus();
         kind64_count_rescue();
         of<uint32_t>(obj, 0x324) = of<uint32_t>(obj, 0x324) | (1u << 25);
-        sound_cue(P::pc ? 0x73 : 0xA0132A);
+        civ_cue(obj, civ::kThanks, P::pc ? 0x73 : 0xA0132A);
         kind64_sub_next(obj);
     } else if (sub != 1) {
         return;
@@ -837,7 +838,7 @@ template <class P> void Game<P>::kind64_set5_hold_up(uint32_t obj)
     }
     if (sub == 0 || sub == 1) {
         if (of<float>(obj, 0x20) < -133.0f && (of<uint8_t>(obj, 0x58) & 1) == 0) {
-            sound_cue(P::pc ? 0x7B : 0xA01338);
+            civ_cue(obj, civ::kHelp, P::pc ? 0x7B : 0xA01338);
             of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) | 1;
         }
         const float px = mem.f32(G::kind64_hold_up_point), py = mem.f32(G::kind64_hold_up_point + 4);

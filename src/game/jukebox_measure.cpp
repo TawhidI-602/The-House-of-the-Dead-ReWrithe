@@ -39,7 +39,7 @@ namespace {
 constexpr int kHop = 441;               // 10 ms
 constexpr int kWin = 5;                 // the level's window: 5 hops = 50 ms
 constexpr float kQuietPeak = 1.0e-4f;   // the Jukebox's quiet level (jukebox.cpp kQuiet)
-constexpr int kVersion = 2;             // the cache's format / method (a new one measures again; 2: sound2's SCSP fixes)
+constexpr int kVersion = 3;             // the cache's format / method (a new one measures again; 2: sound2's SCSP fixes, 3: the board's tempo)
 
 struct Level { float l, r; };   // the RMS of each side over the last 50 ms
 

@@ -23,6 +23,12 @@ void installCrashReport(const std::string& dir, bool messageBox);
 // crash-*-previous-run.txt from hotd.prev.log
 void crashHandlerCheck();
 
+// modsfolder (2026-12-19): the mod asset the game loaded (or was loading) last: a crash report names its mod ("try turning
+// off <mod>"). Called from the mods' load paths (assets/mod_log.h ModAssetScope); a fixed buffer, safe to read in the handler
+void setCrashAsset(const char* mod, const char* file, bool loading);
+// the report's lines about it ("" when no mod asset was touched)
+std::string crashAssetNote();
+
 // a start-up error the player must see: logged, and (with `messageBox`) shown in a message box. Returns 1 (exit code)
 int fatalError(const std::string& what, bool messageBox);
 

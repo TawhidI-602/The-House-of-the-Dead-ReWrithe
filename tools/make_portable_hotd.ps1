@@ -114,8 +114,16 @@ if (-not $stb -or -not (Test-Path -LiteralPath (Join-Path $stb "stb_vorbis.c")))
     Write-Warning "this build has no stb_vorbis (HOTD_STB_DIR): the package will play NO music (configure with -DHOTD_STB_DIR=<folder with stb_vorbis.c>)"
 }
 
+# songpick: the player's songs in the old package's Custom Soundtracks stay: moved aside, back at the script's end
+# (after the no-game-data check and the zip: never in a release)
+$songs = Join-Path $Out "Custom Soundtracks"
+$songsKept = "$($Out.TrimEnd('\')).songs"
+if ((Test-Path -LiteralPath $songs) -and -not (Test-Path -LiteralPath $songsKept)) { Move-Item -LiteralPath $songs -Destination $songsKept }
 if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
 New-Item -ItemType Directory -Force $Out | Out-Null
+
+New-Item -ItemType Directory -Force $songs | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo "Custom Soundtracks\README.txt") -Destination $songs -Force
 
 function Copy-One([string]$src, [string]$dstRel) {
     if (-not (Test-Path -LiteralPath $src)) { throw "missing: $src" }
@@ -387,7 +395,10 @@ More:
                    game can be joined or rejoined. Four players: "Up to 4 PCs" (one each) or two PCs with two seats each.
                    Windows Firewall asks once: allow Private networks. Step by step (port forwarding, the firewall, what
                    each message means): ONLINE HOWTO.txt in this folder.
-  Mods             (Options -> Mods) your own packs in data\mods (switch on, order); visual only.
+  Mods             (Options -> Mods) drop a mod folder into mods\<category> (switch on, order); mods.log lists problems.
+  Languages        drop a language file (<code>.txt) into languages\ (translate or fix one: languages\README.md).
+  Custom Soundtracks  drop .mp3 / .ogg / .wav files into Custom Soundtracks\, then Options -> Audio: pick a song for a
+                   chapter, the bosses, the Magician or the ending credits.
   Sonic Mode       Off / Frenzy x1.2 / Overkill x1.5 / Nightmare (bosses faster, the Magician most): faster play,
                    cut-scenes normal, own top 10.
   Game Speed       (Options -> Video) Auto: 57.52 Hz like the arcade, 60 Hz in PC Mode; or force Arcade / 60 Hz. Frame
@@ -445,9 +456,9 @@ $pv = ((Get-Content -LiteralPath (Join-Path $Build "CMakeCache.txt") -ErrorActio
 (Get-Content -LiteralPath $readme -Raw).Replace("@VERSION@", $(if ($pv) { "v$pv" } else { "" })) | Set-Content -LiteralPath $readme -Encoding ascii -NoNewline
 # the repo's shipped data (our own, no game data): data\ui (logo2: the Remake menu's "ReWrithe" wordmark, made with
 # Special Elite, Apache 2.0: NOTICE.md), data\fonts (Noto Sans for Korean / Japanese / Chinese / Arabic / Hebrew /
-# Cyrillic, OFL.txt), data\lang (the language files: en / ko / ja / zh / ru / ar / he ...), data\mods (the ragdoll mod and the example mod); every file
+# Cyrillic, OFL.txt), languages\ (the language files: en / ko / ja / zh / ru / ar / he ...; beside bin\, so players can open them) and mods\ (the built-in mods and the examples in their category folders; beside bin\, the players' drag-and-drop folder); every file
 # the repo has there, so a new one comes along by itself
-foreach ($d in "ui", "fonts", "lang", "mods", "vr", "typing", "subtitles") {   # (subtitles: the subtitle files, docs/subtitles.md; vr: vr.ini, the VR settings: docs/vr.md; typing: The Typing of the Dead 0's typing.ini, dictionary, ding: docs/typing.md)
+foreach ($d in "ui", "fonts", "vr", "typing", "totd", "subtitles") {   # (totd: the TotD 0 cut-scene typewriter model, CC0, data\totd\typewriter; subtitles: the subtitle files, docs/subtitles.md; vr: vr.ini, the VR settings: docs/vr.md; typing: The Typing of the Dead 0's typing.ini, dictionary, ding: docs/typing.md)
     $src = Join-Path $repo "data\$d"
     if (-not (Test-Path -LiteralPath $src)) { continue }
     Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {
@@ -457,6 +468,24 @@ foreach ($d in "ui", "fonts", "lang", "mods", "vr", "typing", "subtitles") {   #
         Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
     }
 }
+# modsfolder (docs/modding.md "The mods folder", docs/translating.md): mods\<category>\<mod>\ and languages\, beside bin\ (not in data\):
+# the folders players drop mods and language files into. Every category folder exists (also the empty ones) with mods\README.txt
+foreach ($d in "mods", "languages") {
+    $src = Join-Path $repo $d
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    New-Item -ItemType Directory -Force (Join-Path $Out $d) | Out-Null
+    Get-ChildItem -LiteralPath $src -Recurse -Directory | Where-Object { $_.FullName -notlike '*\languages\custom*' } | ForEach-Object {
+        $rel = $_.FullName.Substring($src.Length).TrimStart('\')
+        New-Item -ItemType Directory -Force (Join-Path $Out "$d\$rel") | Out-Null
+    }
+    Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object { $_.FullName -notlike '*\languages\custom\*' } | ForEach-Object {   # (languages\custom: the players' own, never shipped)
+        $rel = $_.FullName.Substring($src.Length).TrimStart('\')
+        $dst = Join-Path $Out "$d\$rel"
+        New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+        Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+    }
+}
+foreach ($c in "textures", "models", "sounds", "music", "weapons", "hud", "maps", "characters", "gameplay", "packs") { New-Item -ItemType Directory -Force (Join-Path $Out "mods\$c") | Out-Null }   # (the empty ones too: git keeps no empty folders)
 # weapons (docs/weapons.md): data\weapons.ini, Survival's weapon numbers (the user's own sounds go in data\weapons)
 if (Test-Path -LiteralPath (Join-Path $repo "data\weapons.ini")) {
     Copy-Item -LiteralPath (Join-Path $repo "data\weapons.ini") -Destination (Join-Path $Out "data\weapons.ini") -Force
@@ -465,7 +494,7 @@ if (Test-Path -LiteralPath (Join-Path $repo "data\weapons.ini")) {
 # too (the user, 2026-11-03: "don't even show them"): each file's "# [unreleased]" .. "# [/unreleased]" section
 if ($Release) {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
-    Get-ChildItem -LiteralPath (Join-Path $Out "data\lang") -Filter *.txt -File | ForEach-Object {
+    Get-ChildItem -LiteralPath (Join-Path $Out "languages") -Filter *.txt -File | ForEach-Object {
         $lines = [IO.File]::ReadAllLines($_.FullName, $utf8)
         $kept = New-Object System.Collections.Generic.List[string]
         $skip = $false
@@ -499,6 +528,14 @@ if ($exeText -notmatch 'level="asInvoker"') { throw "hotd.exe: no asInvoker mani
 foreach ($bad in "iqbal", "C:\Users\", "C:/Users/", "M2 RECOMPILE") {   # (the relative /private/... developer fallbacks are expected)
     if ($exeText.Contains($bad)) { Write-Warning "hotd.exe contains the text '$bad' (a build path?)" }
 }
+# the builder's name in any other program or library (the graphics library's build paths once had it, in every release
+# since it came with the package): not for release
+$named = Get-ChildItem -LiteralPath $Out -Recurse -File | Where-Object { $_.Extension -match '^\.(exe|dll)$' } | Where-Object {
+    [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_.FullName)) -match [regex]::Escape("\$env:USERNAME\") }
+if ($named) {
+    $say = "the builder's user name is in: $($named.Name -join ', ')"
+    if ($Release) { throw $say } else { Write-Warning $say }
+}
 $cacheText = Get-Content -LiteralPath (Join-Path $Build "CMakeCache.txt") -ErrorAction SilentlyContinue
 $icon = ($cacheText | Where-Object { $_ -like "HOTD_LOCAL_ICON:*" }) -replace '^[^=]*=', ''
 if ($icon -ne "OFF" -and $icon -ne "NO") {
@@ -524,4 +561,9 @@ if (-not $NoZip) {
     "Zip: $zip ({0:N2} MB)" -f ((Get-Item -LiteralPath $zip).Length / 1MB)
     "SHA-256 sums: $sums"
     Get-Content -LiteralPath $sums | Select-Object -First 1
+}
+# songpick: the player's songs back (moved aside at the start)
+if (Test-Path -LiteralPath $songsKept) {
+    Get-ChildItem -LiteralPath $songsKept -Force | Where-Object { $_.Name -ne "README.txt" } | ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $songs -Force }
+    Remove-Item -LiteralPath $songsKept -Recurse -Force
 }

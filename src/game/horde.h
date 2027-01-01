@@ -17,6 +17,7 @@
 #pragma once
 
 #include "game/engage.h"
+#include "game/horde_mix.h"
 
 #include <cstdint>
 #include <string>
@@ -115,12 +116,13 @@ private:
         uint32_t task, serial; int tmpl; float p[3]; bool have; float home[2]; uint32_t ang;
         int lane = -1; int along = 0; int gen = 0;
         bool pioneer = false;           // horde4: walks the record's heading off its place first (walkersTick)
+        int stall = 0; float stallAt[2] = {0, 0};   // #127: frames it walked (state 1 / 3 / 5) on a held heading, and where that began
     };
     std::vector<Walker> walkers_;
     int templateOf(uint32_t routine, int16_t type, int16_t action, int16_t life, uint32_t sub);
     void walkersTick(Runtime& rt);
     void trailsTick(Runtime& rt);
-    int trailFollowers = 0, trailFreed = 0, trailPulled = 0, trailSwitched = 0, moved = 0, walkedOn = 0, pioneers = 0;
+    int trailFollowers = 0, trailFreed = 0, trailPulled = 0, trailSwitched = 0, moved = 0, walkedOn = 0, pioneers = 0, swung = 0;   // swung: copies moved / dropped for a place beside the view
     int reserve_ = 0;                   // copies dropped (the camera moved on, no way known) that come with the next creatures   // (the stats, the trace)
     // a lane: one of the script's walkers of this event, its work area as the opcode set it (the record's place,
     // heading, delay, action, start sub-state ...). Its copies start exactly there, one after another: the next once
@@ -177,7 +179,6 @@ private:
 public:
     int placed = 0, placedCut = 0;      // (the stats: the table's creatures, cut creatures among them)
     int stood = 0;                      // (hordepub: the stand table's creatures)
-    static constexpr int kCutCopy = 6;  // hordepub: one copy in 6 of a creature with a cut relative is that cut creature
     int cutCopies = 0;                  // (the stats)
 private:
     std::vector<Pending> pending_;
@@ -188,6 +189,17 @@ private:
     int pendingEvent_ = -1, pendingChapter_ = -1;
     void queueCopy(Runtime& rt, int lane, bool escort);
     float pickType(Runtime& rt, const Lane& l, uint32_t task, int16_t& type);
+    // the mix (horde_mix.h): every creature that comes is told to it, every copy asks it
+    HordeMix mix_;
+    std::vector<MixKind> plainKinds(Runtime& rt) const;   // the chapter's walkers and the walking cut creatures
+    std::vector<int> typesInPlay(Runtime& rt) const;
+    bool sendLubin(Runtime& rt, const Lane& l);           // the seventh, who leaps: one an event, from a walker's way
+    int agileEvent_ = -1, lubinEvent_ = -1, eventCopies_ = 0;   // (chapter * 100 + event: the script's own agile ones; his)
+    bool lubinComing_ = false;
+    uint32_t lubinTask_ = 0, lubinSerial_ = 0;
+    uint32_t room_[4] = {};                               // the event's own room box, kept while he lives
+    float lubinHome_[2] = {0, 0}, lubinOff_ = 0;          // (the trace: how far from his point he ever was)
+    void lubinRoom(Runtime& rt);
     void activate(Runtime& rt);
     void dropPending(Runtime& rt, int lane);
     void feedbackTick(Runtime& rt);
@@ -205,6 +217,7 @@ private:
 public:
     int escorts = 0, pendingPeak = 0, burstHeld = 0, dropped = 0, otherType = 0;   // (the stats: escorts made, copies
                                         // waiting at most, held back, dropped (the camera moved on, the place stayed taken), another type)
+    int stalls = 0;                     // (#127: held headings let go, a stuck copy)
     int pendingCount() const { return int(pending_.size()); }
 };
 

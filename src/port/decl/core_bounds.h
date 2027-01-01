@@ -21,6 +21,10 @@
     virtual void part_blow_off(int player, uint32_t part);                      // 0x69550 (blow_off.cpp)
     // part_hit_class17 0x43860: ported in ch3_kinds.cpp (decl/ch3_kinds.h, worker "ch3own")
     virtual void sound_cue(uint32_t cue) {}                                     // 0x154D0
+    // civvoices (port/civ_voice.h): a civilian's sound, its voice message's task named, that message's sound
+    virtual void civ_cue(uint32_t obj, int role, uint32_t cue) { sound_cue(cue); }
+    virtual void civ_message(uint32_t task, uint32_t obj) {}
+    virtual void civ_message_cue(uint32_t task, uint32_t event, uint32_t cue) { sound_cue(cue); }
     virtual void pc_gun_input(uint32_t player_rec, uint32_t gun) {}          // PC 0x4358CC (PC only)
     virtual uint32_t pc_time_ms() { return 0; }                              // PC: timeGetTime (winmm)
     virtual void pc_matrix_rotate_b(uint32_t angle) { pmx_rotate_z(angle); }                        // PC 0x4D7604 (PC only)

@@ -194,7 +194,7 @@ template <class P> void Game<P>::enemy_ai(uint32_t obj)
         return who;
     };
     auto chooseAttack = [&]() {
-        uint32_t parts = E().parts_lost & 7u;
+        uint32_t parts = cut_arms(obj, E().parts_lost) & 7u;
         int32_t r = (int32_t(rand()) >> 4) % 10;
         uint32_t row = mem.u32(G::enemy_attack_choice + uint32_t(int32_t(E().type)) * 4);
         uint32_t tbl = mem.u32(row + uint32_t(int32_t(E().action)) * 4);
@@ -308,7 +308,8 @@ template <class P> void Game<P>::enemy_ai(uint32_t obj)
             bool found;
             uint8_t who = freePlayer(found);
             int32_t r = int32_t(rand()) >> 4;
-            if (r % 32 != 1 || !found || mem.u32(G::shake_timer) != 0)
+            // (ours, totd2: with The Typing of the Dead 0 (gAttackHold set) the attack begins the moment its word's time is up, not on a 1 in 32 chance each frame)
+            if ((r % 32 != 1 && !gAttackHold) || !found || mem.u32(G::shake_timer) != 0)
                 break;
             const uint16_t pig = mem.at<uint16_t>(G::players_in_game);
             if (pig == 0)
@@ -343,7 +344,7 @@ template <class P> void Game<P>::enemy_ai(uint32_t obj)
             if (int32_t(E().frame) != int32_t(mem.u32(rec + 0x10)))
                 break;
             uint8_t needs = mem.at<uint8_t>(rec + 0x15);
-            if ((E().parts_lost & (needs & 7)) == needs)
+            if ((cut_arms(obj, E().parts_lost) & (needs & 7)) == needs)
                 break;
             const int8_t side = mem.at<int8_t>(rec + 0x14);
             if (((E().flags >> 21) & 1) == 0) {

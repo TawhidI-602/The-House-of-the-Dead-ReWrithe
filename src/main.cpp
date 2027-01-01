@@ -22,8 +22,8 @@
 //   is remembered; automated runs never go fullscreen). HOTD_FS_LOG=1 prints the decision and exits (test).
 //   [--name-entry] (testing) also in automated runs; [--name-keys <keys>] (testing) typed at it ('<' back, '#' END).
 //   [--ranking-low] (testing) the top 10 starts with 0 scores, so a headless game reaches the name entry.
-//   Mods (docs/modding.md; texture packs docs/mods.md): data\mods\<mod>\ (the package's data\ or the settings folder's
-//   mods\), on / off, order and settings on Options > Mods (launcher.ini mods= / modsoff= / modset.); [--mod <mod>] (repeatable)
+//   Mods (docs/modding.md; texture packs docs/mods.md): the game folder's mods\<category>\<mod>\ (also data\mods\<mod>\ and the settings
+//   folder's mods\), on / off, order and settings on Options > Mods (launcher.ini mods= / modsoff= / modset.); [--mod <mod>] (repeatable)
 //   only these mods (texture packs: the first wins; --mod ragdoll the Ragdoll mod, docs/modding.md); [--mod-set
 //   <mod>.<key>=<value>] a mod setting for this run; [--no-mods] none; [--mods-dir <folder>] more mods. hotd --export-textures <folder> [--models arcade|pc] writes the
 //   chosen model source's textures (from the player's own files) as PNGs named for packs, with index.tsv, and exits.
@@ -65,17 +65,30 @@
 // every call into something not really implemented (generated boundary stubs, unported routines, runtime stand-ins,
 // the teaser guards) as a Markdown table sorted by calls per 1,000 frames, with the first frame.
 
+#include "util/save_file.h"
+#include "game/addon_test.h"
+#include "game/zombie_looks.h"
+#include "game/aspect.h"
+#include "game/gun_keys.h"
 #include "game/audio.h"
+#include "game/scene_cli.h"
+#include "game/scene_backdrop.h"
 #include "game/bot.h"
 #include "game/chapters.h"
 #include "game/lives.h"
 #include "game/diff_replay.h"
 #include "game/pcmode_scores.h"
+#include "game/zombieplay.h"
 #include "game/ragdoll.h"
+#include "game/rig_audit.h"
 #include "game/cosmods.h"
+#include "game/hotd2fx.h"
+#include "game/bodies_stay.h"
 #include "game/sonic.h"
+#include "game/survival_check.h"
 #include "game/subtitles.h"
 #include "game/typing.h"
+#include "game/typewriter.h"
 #include "game/typing_hud.h"
 #include "game/typing_packs.h"
 #include "util/tts.h"
@@ -83,23 +96,50 @@
 #include "game/host.h"
 #include "game/sights.h"
 #include "game/hud.h"
+#include "game/game_boundary.h"
+#include "game/menu_stalls.h"
+#include "game/prefetch_gate.h"
 #include "game/frontend.h"
 #include "game/gallery.h"
+#include "game/gallery_clips.h"
 #include "game/pm_portraits.h"
+#include "game/charmaker.h"
+#include "game/charsel_tabs.h"
+#include "game/modchars.h"
+#include "game/hurt_sound.h"
+#include "game/packparts.h"
+#include "game/charmaker_page.h"
+#include "game/charmaker_probe.h"
+#include "game/charmaker_thumbs.h"
+#include "game/unlocks.h"
 #include "game/jukebox.h"
 #include "game/scene_view.h"
 #include "game/photo_mode.h"
 #include "game/menu_pages.h"
+#include "game/mod_rules.h"
+#include "game/blood_wounds.h"
+#include "game/body_blood.h"
+#include "game/effect_demo.h"
+#include "game/effects_page.h"
+#include "game/pack_blood.h"
+#include "game/pack_sweep.h"
+#include "game/pack_preview.h"
+#include "game/pack_scene.h"
+#include "game/pack_cards.h"
 #include "game/preview_art.h"
 #include "game/pause.h"
+#include "game/gun_feedback.h"
 #include "game/pads.h"
+#include "game/touch_input.h"
 #include "game/wiimote.h"
 #include "game/pads_test.h"
+#include "game/charsel_pads_test.h"
 #include "game/keybinds_test.h"
 #include "game/menu_cursor.h"
 #include "game/frame_pace.h"
 #include "game/pad_prompts.h"
 #include "game/launcher.h"
+#include "game/setup_window.h"
 #include "game/installer.h"
 #include "game/lang.h"
 #include "game/view.h"
@@ -113,15 +153,22 @@
 #include "render/gl_backend.h"
 #include "render/overlay.h"
 #include "render/crt.h"
+#include "render/flicker.h"
 #include "render/gamma.h"
+#include "render/shader_warm.h"
 #include "render/renderer.h"
 #include "assets/archive.h"
+#include "assets/mod_audio.h"
 #include "assets/mods.h"
+#include "assets/mod_log.h"
 #include "assets/pc_files.h"
 #include "assets/pc_loader.h"
+#include "assets/rig.h"
 #include "util/fullscreen.h"
 #include "util/resolution.h"
+#include "util/env_once.h"   // (HOTD_ENV: the per-frame developer switches read once)
 #include "util/crash_log.h"
+#include "util/menu_clock.h"   // (the menus' timers; the input test's clock)
 #include "util/png.h"
 #include "util/png_read.h"
 #include "util/steam_shortcut.h"
@@ -144,6 +191,8 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 #include <functional>
 #include <cctype>
@@ -249,9 +298,12 @@ static void gunVisibleArea(SDL_Window* window, int lw, int lh)
         return;
     gGunArea = util::visibleArea(d, wx, wy, lw, lh, false);
 }
+static bool gTouchEdgeStrip = false;   // mobile: Touch: Edge Reload on (the live setting; main sets it each frame of play)
 static bool gunAtEdge(const game::GunState& g, int lw, int lh)
 {
     const SDL_Rect a = gGunArea.w > 0 ? gGunArea : SDL_Rect{0, 0, lw, lh};
+    if (g.pointer)   // mobile: a touch (an absolute pointer) is at the edge only in the thin strip (Touch: Edge Reload; game/touch_input.h)
+        return gTouchEdgeStrip && hotd::touch::inEdgeStrip(g.x, float(a.x), float(a.w));
     return !g.pointer && (g.x < float(a.x) + 1.0f || g.x > float(a.x + a.w) - 2.0f || g.y < float(a.y) + 1.0f ||
                           g.y > float(a.y + a.h) - 2.0f);
 }
@@ -273,18 +325,16 @@ static bool edgeReloadNow(game::Runtime& rt, int p, bool atEdge, bool on)
 }
 // the game area's half width in arcade units (the screen is +-192 high) for the launcher's Aspect: widescreen = the
 // window's; 4:3 = the arcade's 496-wide screen (248) at most; aspect1610: 16:10 = 192 x 1.6 = 307.2 at most
-static float gameHalfW(int aspect, int lw, int lh)
-{
-    const float win = float(lw) * 192.0f / float(std::max(lh, 1));
-    return aspect == 1 ? std::min(248.0f, win) : aspect == 2 ? std::min(307.2f, win) : win;
-}
+// (aspect: 0 fills the window, 1 4:3, 2 16:10, 3 16:9; #122: 16:9 is a real 16:9 picture, bars on an ultrawide)
+using game::aspectCap;   // (game/aspect.h, so the unit test holds them too)
+using game::gameHalfW;
 // the launcher's Aspect's black bars over the window's sides (4:3: outside the 496 x 384 screen; 16:10: outside a 16:10
 // picture; widescreen: none), after the 3D and before the HUD (the window's frames and --render's alike)
 static void drawPillarbox(int aspect, int ww, int wh)
 {
-    if (aspect != 1 && aspect != 2)
+    if (aspectCap(aspect) <= 0.0)
         return;
-    const int gw = int(std::lround(double(wh) * (aspect == 1 ? 496.0 / 384.0 : 1.6)));
+    const int gw = int(std::lround(double(wh) * aspectCap(aspect)));
     if (gw >= ww)
         return;
     const int bar = (ww - gw) / 2;
@@ -302,8 +352,8 @@ static void drawPillarbox(int aspect, int ww, int wh)
 static SDL_Rect gunPictureArea(int aspect, int lw, int lh)
 {
     SDL_Rect a = gGunArea.w > 0 ? gGunArea : SDL_Rect{0, 0, lw, lh};
-    if (aspect == 1 || aspect == 2) {
-        const int gw = int(std::lround(double(lh) * (aspect == 1 ? 496.0 / 384.0 : 1.6)));
+    if (aspectCap(aspect) > 0.0) {
+        const int gw = int(std::lround(double(lh) * aspectCap(aspect)));
         if (gw < lw) {
             const int x0 = std::max(a.x, (lw - gw) / 2), x1 = std::min(a.x + a.w, (lw - gw) / 2 + gw);
             if (x1 > x0)
@@ -436,7 +486,8 @@ static std::string memoryReport()
 // the view's and the HUD's CPU time, the GPU wait; the chapter loads (GameView::init at a chapter change)
 struct PerfStats {
     std::vector<float> logic, audio, under, view, hud, gpu;   // under: Hud::drawUnder (the 2D under the 3D)
-    std::vector<float> gpu3d, fs3d;   // fs3d: its fragment shader runs, in screens (HOTD_FS_COUNT)   // earlyz: the 3D's GPU time (a GL timer query around GameView::draw, --render)
+    std::vector<float> gpu3d, gpuHud, fs3d;   // gpuHud: the HUD pass's GPU time (a timer query around Hud::draw)
+       // fs3d: its fragment shader runs, in screens (HOTD_FS_COUNT)   // earlyz: the 3D's GPU time (a GL timer query around GameView::draw, --render)
     std::vector<uint32_t> state;   // GL state calls per frame (Renderer::stateCalls)
     std::vector<std::pair<int, float>> chapterLoads;
 };
@@ -705,9 +756,12 @@ static void liveSettings(game::LaunchConfig& g, const game::LaunchConfig& m, boo
     g.subtitles = m.subtitles, g.subtitleSize = m.subtitleSize;   // (subs: draw-only)
     g.shotFlashSize = m.shotFlashSize, g.showCrosshairs = m.showCrosshairs;   // (gunfb)
     g.transparency = m.transparency, g.pcRenderer = m.pcRenderer, g.smooth = m.smooth, g.frameRate = m.frameRate, g.vsync = m.vsync, g.menuFps = m.menuFps;
+    g.blinkSmooth = m.blinkSmooth;   // (flicker2: draw-only)
     g.gamma = m.gamma, g.blackLevel = m.blackLevel, g.vrr = m.vrr, g.crt = m.crt, g.teamFlash = m.teamFlash, g.holdSkip = m.holdSkip, g.scoreDisplay = m.scoreDisplay;
     std::copy(m.sights, m.sights + 4, g.sights);
+    g.modSights = m.modSights;   // (h2front)
     g.music = m.music, g.musicVolume = m.musicVolume, g.sfxVolume = m.sfxVolume, g.musicNumbering = m.musicNumbering;
+    for (int i = 0; i < game::kSongSlots; ++i) g.songPick[i] = m.songPick[i];
     g.menuStyle = m.menuStyle, g.liveBackground = m.liveBackground, g.menuMusic = m.menuMusic;
     g.fullscreen = m.fullscreen, g.exclusive = m.exclusive, g.display = m.display;
     g.resFullW = m.resFullW, g.resFullH = m.resFullH, g.resWinW = m.resWinW, g.resWinH = m.resWinH;
@@ -720,6 +774,7 @@ static void liveSettings(game::LaunchConfig& g, const game::LaunchConfig& m, boo
     g.gyroCursorSens = m.gyroCursorSens, g.mouseSens[0] = m.mouseSens[0], g.mouseSens[1] = m.mouseSens[1];
     if (!online)   // (the host's for both PCs online: protocol 16's Auto Reload)
         g.autoReload = m.autoReload, g.edgeReload = m.edgeReload, g.chapterRetry = m.chapterRetry;
+    g.freezeKey = m.freezeKey;   // (#112)
     g.vrDual = m.vrDual;   // vr4: this PC's VR guns (VR is local)
     gVrDualCfg = g.vrDual;
     g.vrLaser = m.vrLaser, g.vrCrosshair = m.vrCrosshair;   // vrsight
@@ -735,6 +790,12 @@ static void liveSettings(game::LaunchConfig& g, const game::LaunchConfig& m, boo
 static bool gAutofireQuiet = false;   // the cut-scene viewer's seek: no "fire at" lines
 // the cut-scene viewer (game/scene_view.h; the Gallery's Cut-scenes page, --scene-view C:S)
 static game::SceneView gScene;
+// fe2 (user 2026-12-22: "in the cutscene for hotd2 gallery only include the hotd2-hotd1 recap"): the Cut-scenes page in
+// the Gallery's HOTD2 section lists the On HOTD2 scene mods instead of the game's scenes (gH2Scenes: none outside it),
+// the chosen one, and its Play (played full screen by the main loop: game::playSceneIntro)
+static std::function<std::vector<game::SceneChoice>()> gH2Scenes;
+static int gSceneMod = 0;
+static bool gSceneModPlay = false;
 static game::MenuCursor gMenuCursor;   // padglyphs: the menus' cursor from player 1's pad (touchpad / gyro)
 // actors2: the viewer's Actors kept in launcher.ini (scenecast=) when changed on the page or the panel (not with --cast)
 static std::function<void()> gSaveCast;
@@ -1168,6 +1229,133 @@ static int vrPromptStyle()
         return game::vrStyleOfProfile(e);
     return game::vrStyleOfProfile(gVr->backend()->interactionProfile());
 }
+// mobile (2026-12-17, docs/mobile.md): the touch screen's controls (game/touch_input.h holds the rules; this is the
+// glue). SDL turns the first finger into a touch mouse (the gun: a tap shoots where it lands, a tap in the Aspect's
+// black bars is the off-screen shot = the reload); an event filter adds the second finger's reload (a user event the
+// game loop reads), the on-screen buttons (Start / Pause in play, Back in the menus: they push the keys a keyboard
+// would; the finger on a button is no gun) and Android's Back key as Escape. On by default on Android without VR; the
+// desktop: HOTD_TOUCH_UI=1 (testing)
+static bool gTouchUi = false;
+static Uint32 gTouchEvent = 0;               // the user event: a two-finger tap (the touch's player reloads)
+static std::mutex gTouchMutex;               // (the filter runs on whichever thread SDL posts the touch from)
+static hotd::touch::Gestures gTouchG;
+static hotd::touch::Options gTouchOpt;   // the reload methods on (the launcher's Touch rows; main sets it each frame of play)
+static std::atomic<int> gTouchLw{0}, gTouchLh{0}, gTouchPaused{0};
+static SDL_Scancode gTouchStartKey = SDL_SCANCODE_1;
+static void touchKey(SDL_Scancode sc)
+{
+    for (const bool down : {true, false}) {
+        SDL_Event ev{};
+        ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        ev.key.scancode = sc, ev.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false), ev.key.down = down;
+        SDL_PushEvent(&ev);
+    }
+}
+static void touchAct(hotd::touch::Button b)
+{
+    if (b == hotd::touch::Button::Start) touchKey(gTouchStartKey);
+    else if (b == hotd::touch::Button::Pause || b == hotd::touch::Button::Back) touchKey(SDL_SCANCODE_ESCAPE);
+    else if (b == hotd::touch::Button::Reload) {   // (the same user event as a two-finger tap: the touch's player reloads)
+        SDL_Event ev{};
+        ev.type = gTouchEvent;
+        SDL_PushEvent(&ev);
+    }
+}
+static bool SDLCALL touchFilter(void*, SDL_Event* e)
+{
+    using hotd::touch::Button;
+    hotd::touch::Gestures::Answer a;
+    bool keep = true;
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+        if (e->key.scancode == SDL_SCANCODE_AC_BACK)   // (Android's Back: Escape, as the menus' and the pause's own key)
+            e->key.scancode = SDL_SCANCODE_ESCAPE, e->key.key = SDLK_ESCAPE;
+        return true;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_MOTION: {
+        const SDL_MouseID id = e->type == SDL_EVENT_MOUSE_MOTION ? e->motion.which : e->button.which;
+        if (id != SDL_TOUCH_MOUSEID) return true;
+        std::lock_guard<std::mutex> lock(gTouchMutex);
+        if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) a = gTouchG.mouseDown(e->button.x, e->button.y);
+        else if (e->type == SDL_EVENT_MOUSE_BUTTON_UP) a = gTouchG.mouseUp();
+        else a = gTouchG.mouseMotion();
+        keep = !a.drop;
+        break;
+    }
+    case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED: {
+        if (e->tfinger.touchID == SDL_PEN_TOUCHID || e->tfinger.touchID == SDL_MOUSE_TOUCHID) return true;
+        std::lock_guard<std::mutex> lock(gTouchMutex);
+        if (e->type == SDL_EVENT_FINGER_DOWN)
+            a = gTouchG.fingerDown(e->tfinger.x * float(gTouchLw.load()), e->tfinger.y * float(gTouchLh.load()));
+        else if (e->type == SDL_EVENT_FINGER_UP) gTouchG.fingerUp();
+        else gTouchG.cancel();
+        break;
+    }
+    default:
+        return true;
+    }
+    if (a.press != Button::None) touchAct(a.press);
+    if (a.reload && !gTouchPaused.load()) {
+        SDL_Event ev{};
+        ev.type = gTouchEvent;
+        SDL_PushEvent(&ev);
+    }
+    return keep;
+}
+static void touchInstall(const game::LaunchConfig& cfg)
+{
+    gTouchEvent = SDL_RegisterEvents(1);
+    for (int s = 0; s < game::kKeySlots; ++s)
+        if (cfg.keys[0].k[game::kActStart][s] != SDL_SCANCODE_UNKNOWN) { gTouchStartKey = cfg.keys[0].k[game::kActStart][s]; break; }
+    SDL_SetEventFilter(touchFilter, nullptr);
+    gTouchUi = true;
+    SDL_Log("touch: on-screen buttons and the two-finger reload on");
+}
+// each frame (window size, the page the buttons belong to, paused): the layout for the filter; the buttons drawn
+static std::atomic<int> gTouchPage{int(hotd::touch::Page::None)};
+static bool gTouchDrawn = false;   // the buttons were drawn this frame already (before a picture was taken): vrSwap draws no more
+// the buttons drawn (ww x wh pixels; lw x lh the window's own units, the layout's): the windowed frames, a screenshot's
+// frames and --render's all come here
+static void touchDrawButtons(int ww, int wh, int lw, int lh, hotd::touch::Page page)
+{
+    using hotd::touch::Page;
+    if (page == Page::None || ww <= 0 || wh <= 0) return;
+    static Overlay one, two, three;
+    static bool ready = false, failed = false;
+    if (!ready && !failed) {
+        std::string err;
+        ready = one.init(err) && two.init(err) && three.init(err);
+        failed = !ready;
+        if (ready) one.setStyle(150, 255, 255, 255), two.setStyle(150, 255, 255, 255), three.setStyle(150, 255, 255, 255);
+    }
+    if (!ready) return;
+    const hotd::touch::Layout l = hotd::touch::layoutFor(lw, lh);
+    const float k = float(ww) / float(std::max(lw, 1));
+    const int s = std::max(1, wh / 270);
+    auto at = [&](Overlay& o, const hotd::touch::Rect& r, const char* text) {
+        o.setText({" ", std::string("  ") + text + "  ", " "}, s);
+        o.drawAnchored(ww, wh, (r.x + r.w * 0.5f) * k, (r.y + r.h * 0.5f) * k, 0.5f, 0.5f);
+    };
+    if (page == Page::Game) {
+        at(one, l.start, "START"), at(two, l.pause, "PAUSE");
+        if (gTouchOpt.button) at(three, l.reload, "RELOAD");
+    }
+    else at(one, l.back, "BACK");
+    gTouchDrawn = true;
+}
+static void touchFrame(SDL_Window* window)
+{
+    if (!gTouchUi) return;
+    int lw = 0, lh = 0, ww = 0, wh = 0;
+    SDL_GetWindowSize(window, &lw, &lh);
+    SDL_GetWindowSizeInPixels(window, &ww, &wh);
+    const hotd::touch::Page page = hotd::touch::Page(gTouchPage.load());
+    gTouchLw = lw, gTouchLh = lh;
+    {
+        std::lock_guard<std::mutex> lock(gTouchMutex);
+        gTouchG.setScreen(lw, lh, page, gTouchOpt);
+    }
+    touchDrawButtons(ww, wh, lw, lh, page);
+}
 // quest (2026-11-03, docs/quest.md): the window's swap; on Android none while VR runs (the headset is the display and
 // xrWaitFrame paces the loop; the window's surface is never shown)
 static void vrSwap(SDL_Window* window)
@@ -1175,7 +1363,9 @@ static void vrSwap(SDL_Window* window)
 #if defined(__ANDROID__)
     if (gVr) return;
 #endif
+    if (!gTouchDrawn) touchFrame(window);
     SDL_GL_SwapWindow(window);
+    gTouchDrawn = false;
 }
 // quest: a flat screen's frame (the setup page, the menus, the end screen) in VR when vr.ini menu_panel is on (the
 // Quest's default): the window's picture on a big screen (Scene::panelFrame), the right controller's ray as the mouse
@@ -1242,6 +1432,7 @@ static void vrFlatFrame(SDL_Window* window, const char* where)
             questQuitAfterVr(exitAsked);
         }
     }
+    gTouchPage = int(hotd::touch::Page::Menu);   // (mobile: the menus' Back button)
     vrSwap(window);
 }
 #if defined(__ANDROID__)
@@ -1434,6 +1625,20 @@ static bool survivalOption(const std::string& a) { return a.rfind("--survival", 
 static int gTotd = 0;
 static std::unique_ptr<game::Typing> gTyping;
 static std::unique_ptr<game::Typist> gTypist;
+static std::vector<std::string> gMenuNote;   // the main menu's short notice (F9: the light gun's calibration) and its end time (SDL ticks)
+static uint64_t gMenuNoteUntil = 0;
+// settings or scores that could not be written (util/save_file.h; hotd.log names the file and why): one notice a session,
+// 8 s from the first frame it is drawn
+static std::vector<std::string> saveNote()
+{
+    static Uint64 since = 0;
+    if (!hotd::util::saveFailed()) return {};
+    if (!since) since = SDL_GetTicks();
+    if (SDL_GetTicks() - since > 8000) return {};
+    return lang::wrapColumns(lang::tr("Your settings and scores cannot be saved (read-only folder or full disk). See hotd.log."), 38);
+}
+static bool gAutoPlayGame = false;  // GitHub #114: the --autoplay game (the first one after the launch): straight in, no title
+static bool gFreeze = false;   // GitHub #112: the game frozen by the Freeze Key (no menu; the pause and Photo Mode take over from it)
 static bool gTotdTest = false;
 // totd3 (testing, user 2026-11-03: "verify by real play"): --totd-play wpm,accuracy,seed: the scripted typist in the
 // real window (a game window on the second monitor, no focus): its keys are pushed into SDL's queue for the window's
@@ -1442,6 +1647,7 @@ static bool gTotdTest = false;
 static bool gTotdPlay = false;
 static const bool gTotdSkipTest = std::getenv("HOTD_TOTD_SKIP") != nullptr;   // totd5 (testing): Space held in cut-scenes
 static double gTotdSpeed = 1.0;   // totd3: the game's tick rate share (typing.ini game_speed by difficulty)
+// (#128: Word Speed no longer slows the game: it stretches the words' time, Typing::wordTime)
 static uint32_t gTotdWindowId = 0;
 static size_t gTotdPrinted = 0;
 static float gTotdWpm = 70.0f, gTotdAcc = 0.95f;   // --totd-typist wpm,accuracy,seed
@@ -1523,6 +1729,41 @@ static std::vector<game::Frontend::Extra> totdMenuRows(game::LaunchConfig& c, st
     r.back().off = []() {
         return util::tts::available() ? std::string() : std::string("No system voice found (Windows speech, say, spd-say or espeak)");
     };
+    // user 2026-12-17 (user 2026-12-17): the TotD games never spell out the space bar: off, a space in a word / phrase is passed over
+    // by itself and a pressed space bar is ignored; on, it is typed as before
+    r.push_back({"Type Spaces", [&c]() { return std::string(c.totdTypeSpaces ? "On" : "Off"); },
+                 [&c, save]() { c.totdTypeSpaces = !c.totdTypeSpaces; if (save) save(); },
+                 "Off: the spaces in phrases are skipped for you and the space bar does nothing, as in the Typing of the Dead games. On: you type the spaces too"});
+    r.back().choices = {"Off", "On"};
+    // user 2026-12-17: mix the words up: each game draws a fresh seed (off: the same words every game, as before)
+    r.push_back({"Word Randomizer", [&c]() { return std::string(c.totdRandomWords ? "On" : "Off"); },
+                 [&c, save]() { c.totdRandomWords = !c.totdRandomWords; if (save) save(); },
+                 "On: every game draws fresh words (the same lists and rules); Off: the same words every game"});
+    r.back().choices = {"Off", "On"};
+    // user 2026-12-17: the typewriter strapped on the players' backs in the cut-scenes (game/typewriter.h)
+    r.push_back({"Typewriter in Cut-scenes", [&c]() { return std::string(c.totdTypewriter ? "On" : "Off"); },
+                 [&c, save]() { c.totdTypewriter = !c.totdTypewriter; if (save) save(); },
+                 "On: the players carry an old typewriter on their backs in the cut-scenes (a nod to The Typing of the Dead's keyboards). Off: none"});
+    r.back().choices = {"Off", "On"};
+    // #128 (user-approved feature): bigger words and a slower game, for players who find the words small or the creatures fast
+    {
+        static const char* const sizes[3] = {"Normal", "Large", "Extra Large"};
+        static const char* const speeds[3] = {"Normal", "Slow", "Very Slow"};
+        r.push_back({"Word Size", [&c]() { return std::string(sizes[std::clamp(c.totdWordSize, 0, 2)]); },
+                     [&c, save]() { c.totdWordSize = (c.totdWordSize + 1) % 3; if (save) save(); },
+                     "How big the words over the creatures are: Normal, Large or Extra Large"});
+        r.back().clickBack = [&c, save]() { c.totdWordSize = (c.totdWordSize + 2) % 3; if (save) save(); };
+        r.back().choices = {"Normal", "Large", "Extra Large"};
+        r.back().choiceNow = [&c]() { return std::clamp(c.totdWordSize, 0, 2); };
+        r.back().pickAt = [&c, save](int k) { c.totdWordSize = k; if (save) save(); };
+        r.push_back({"Word Speed", [&c]() { return std::string(speeds[std::clamp(c.totdWordSpeed, 0, 2)]); },
+                     [&c, save]() { c.totdWordSpeed = (c.totdWordSpeed + 1) % 3; if (save) save(); },
+                     "How much time each word gives before its creature attacks (and a boss sentence runs): Normal, Slow (25 % more) or Very Slow (50 % more). The game itself never slows down"});
+        r.back().clickBack = [&c, save]() { c.totdWordSpeed = (c.totdWordSpeed + 2) % 3; if (save) save(); };
+        r.back().choices = {"Normal", "Slow", "Very Slow"};
+        r.back().choiceNow = [&c]() { return std::clamp(c.totdWordSpeed, 0, 2); };
+        r.back().pickAt = [&c, save](int k) { c.totdWordSpeed = k; if (save) save(); };
+    }
     r.push_back({"Statistics", []() { return std::string("Open >"); }, []() { if (gTotdStatsPage) gTotdStatsPage(); },
                  "Words per minute, accuracy, words and your most missed keys and words: this session and all games"});
     return r;
@@ -1655,8 +1896,9 @@ static void totdTextSave()
     std::map<std::string, size_t> m = totdTextRead();
     if (m[gTyping->textKey] == gTyping->textPos && std::filesystem::exists(totdTextFile())) return;
     m[gTyping->textKey] = gTyping->textPos;
-    std::ofstream f(totdTextFile(), std::ios::trunc);
+    std::ostringstream f;
     for (const auto& [k, v] : m) f << k << "=" << v << "\n";
+    hotd::util::writeSaveFile(totdTextFile(), f.str());
 }
 static void totdStatsSync()
 {
@@ -1724,6 +1966,7 @@ static bool totdPracticeBegin(const game::LaunchConfig& c, bool fromMisses, uint
         totdMisses(words, keys);
     gTyping->setPractice(fromMisses ? words : std::vector<std::string>{}, std::string());
     gTyping->mutators = {};   // (the mutators are the game's, not Practice's)
+    gTyping->typeSpaces = c.totdTypeSpaces || std::getenv("HOTD_TOTD_TYPE_SPACES");   // user 2026-12-17
     gTyping->drillStart(fromMisses);
     gTotdDrill = true, gTotdDrillMisses = fromMisses, gTotdDrillMs = 0;
     gTotdTts = (c.totdTts || std::getenv("HOTD_TOTD_TTS")) && gTotdPracticeTest.empty();   // (Speak the Words)
@@ -1828,13 +2071,23 @@ static int totdPracticeTest(const game::LaunchConfig& c, bool misses)
 static int gBossTick = 0;   // menus3: a Boss Mode game (Game Speed Auto: the PC's 60 Hz, as PC Mode)
 // Survival Mode (game/survival.h, docs/survival.md): --survival <arena> / the menu's Survival: the arena (-1 none); --survival-test N: the
 // headless self-test (N waves with the autofire, then the summary); --survival-seed / --survival-smg-wave / --survival-cap
+static std::string gSurvivalArenaWord;   // --survival <word> not (yet) a known arena: resolved once the arena mods are on
 static int gSurvivalArena = -1, gSurvivalTest = 0, gSurvivalSmgWave = 0, gSurvivalCap = 24;
 static int gSurvivalWeaponsWave = 0;   // --survival-weapons-wave N (testing: every weapon free from round N)
 static bool gSurvivalCycle = false;    // --survival-cycle-weapons (testing: the seats switch weapon every 300 frames)
 static bool gSurvivalBuyer = false;   // --bot in Survival (the balance runs): the bot buys by SurvivalMode::testBuy's rule
 static uint32_t gSurvivalSeed = 0x484F5244;
+// user 2026-12-24 ("each special round should be randomized"): a player's game draws a seed of its own each time (every game
+// had the same rounds in the same order); a given --survival-seed, a test or a headless run keeps the fixed one. Online the
+// host's goes to everyone (net::Settings::survivalSeed)
+static bool gSurvivalFresh = false, gSurvivalSeedGiven = false;
+static void survivalFreshSeed()
+{
+    if (gSurvivalFresh && !gSurvivalSeedGiven)
+        gSurvivalSeed = std::random_device{}();
+}
 static bool gSurvivalCut = true;
-std::string gSurvivalScoresFile;   // survival_scores.txt in the settings folder (empty: headless, not saved)
+std::string gSurvivalScoresFile;   // survival_arena_scores.txt (game/survival_scores.h) in the settings folder (empty: headless, not saved)
 #if HOTD_HORDE
 // Horde Mode (game/horde.h, docs/horde.md): the arcade game with copies of its creatures; the game's size (0 off,
 // 1-3 Low / Normal / High: --horde-mode [size] / --horde-size, the menu's More Modes > Horde + Chapter Select) and the
@@ -1863,11 +2116,11 @@ static bool charPicksParse(const std::string& s, int out[4])
         for (int c = 1; c < Gm::kPmPcChars; ++c)
             if (k == kBase[c])
                 return c;
-        for (int c = Gm::kPmPcChars; c < Gm::kPmCharCount; ++c)
-            if (k == Gm::pm_extra(c)->key)
+        for (int c = Gm::kPmPcChars; c < Gm::kPmCharEnd; ++c)
+            if (Gm::pm_extra(c) && k == Gm::pm_extra(c)->key)
                 return c;
         if (!k.empty() && std::all_of(k.begin(), k.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
-            if (const int n = std::atoi(k.c_str()); n >= 0 && n < Gm::kPmCharCount)
+            if (const int n = std::atoi(k.c_str()); Gm::pm_known(n) || (k.size() <= 4 && Gm::pm_custom(n)))   // (charmaker: 60..)
                 return n;
         return -1;
     };
@@ -1908,6 +2161,7 @@ static void pcModeTakePicks(const game::Frontend& fe)
     if (fe.pcSeats == 4)
         gPcChars[2] = fe.pcChars[2], gPcChars[3] = fe.pcChars[3];
 }
+static int gShotDamage = -1;           // --shot-damage N (percent; -1: launcher.ini shotdamage=)
 static float gBossStep = -1.0f;        // (-1: launcher.ini boss4p= / 100) --4p-boss-step S: the 4P bosses' hit points x (1 + S x (players - 2)); 0.25 from the balance runs (docs/coop4.md)
 static float gEnemyStep = -1.0f;       // (-1: launcher.ini enemy4p= / 100) --4p-enemy-step S: 3 / 4 players: the creatures' damage taken / (1 + S x (players - 2)) (docs/coop4.md "Enemy pressure")
 // the players' keyboard keys (players 3 / 4: the 4P mode, local games only; every key works as player 2's did): by key
@@ -1953,7 +2207,8 @@ struct ViewPrefetch {
         return std::to_string(chapter) + "|" + pcDir + "|" + std::to_string(blood) + (mix.on && !pcDir.empty() ? "|mix" + std::to_string(mix.pc) + (mix.extras ? "" : "x") : "");
     }
     void start(const std::string& regions, const std::string& dumps, const std::string& texsets, int chapter,
-               const std::string& pcDir, int blood, hotd::game::ModelMix mix = {})
+               const std::string& pcDir, int blood, hotd::game::ModelMix mix = {},
+               const hotd::game::GameView* now = nullptr)   // (the view in play: its rigs' slots, for the mods made ahead)
     {
         const std::string k = keyOf(chapter, pcDir, blood, mix);
         if (k == key || chapter < 0 || chapter > 3 || std::getenv("HOTD_NO_VIEW_PREFETCH"))
@@ -1963,8 +2218,8 @@ struct ViewPrefetch {
         if (job.valid())
             job.get();   // (another chapter or setting: dropped)
         key = k;
-        job = std::async(std::launch::async, [=] {
-            return hotd::game::GameView::prepare(regions, dumps, texsets, chapter, pcDir, blood, true, mix);
+        job = std::async(std::launch::async, [=, mods = now ? now->modsAhead() : hotd::game::GameView::modsAheadOfFirst()] {
+            return hotd::game::GameView::prepare(regions, dumps, texsets, chapter, pcDir, blood, true, mix, mods);
         });
         SDL_Log("view: chapter %d's world: preparing ahead", chapter + 1);
     }
@@ -1991,6 +2246,7 @@ struct ViewPrefetch {
     }
 };
 static ViewPrefetch gViewPrefetch;
+static hotd::game::MenuStalls gMenuStalls;   // menulag: HOTD_MENU_STALLS's gaps
 // mixmodels (GitHub #49): the view's model source for a config: the PC files for Models: PC or Mixed (pcOk: they are
 // there), and Mixed's rows (off for Arcade / PC: the view as before). The Quest has no Mixed (both sets' memory at
 // once; the menu hides it): a launcher.ini's Mixed is the arcade's there
@@ -2023,9 +2279,14 @@ static void runtimeModels(hotd::game::Runtime& r, const hotd::game::LaunchConfig
     r.mix.on = r.mix.on && pcOk;
     r.pcModels = (modelsOf(c) == 1 || (r.mix.on && r.mix.pcFor(hotd::game::kMixWorld))) && pcOk;
 }
+static std::function<void()> gRenderWait;   // headless --render: its view is a static, its worker is waited for before main returns
 // fix5: main's first local: its destructor runs on every return from main, before the statics' destruction
 struct ExitJoin {
-    ~ExitJoin() { gViewPrefetch.finish(); }
+    ~ExitJoin()
+    {
+        gViewPrefetch.finish();
+        if (gRenderWait) gRenderWait();
+    }
 };
 static std::function<void(hotd::game::Runtime&)> gViewTick;   // headless --render: the prefetch's start (gViewPrefetch)
 // --render (robust-2, with --frames): the headless run also draws every game frame (world + HUD) into an offscreen
@@ -2130,6 +2391,47 @@ static uint64_t romDigest(const std::string& regions)
 // --host / --join (docs/netplay.md): online co-op's lockstep; null = a local game. gNetTimeout: headless gives up after
 // that many seconds without the other PC
 static std::unique_ptr<hotd::net::NetGame> gNet;
+// charmaker: the other PCs' Character Maker presets (net_game.h onCharPreset: their seat checked there) into the library's
+// remote presets, validated (charmaker::decode) and rate-limited; a new online game starts with none
+static void charmakerNetHook(hotd::net::NetGame& g)
+{
+    hotd::game::charmaker::clearRemote();
+    g.onCharPreset = [](int seat, const uint8_t* b, size_t n) {
+        const bool ok = hotd::game::charmaker::takeRemote(seat, b, n, SDL_GetTicks());
+        static uint64_t said = 0;   // (once a seat and outcome: the log stays short)
+        if (const uint64_t key = uint64_t(1) << (seat * 2 + (ok ? 1 : 0)); !(said & key)) {
+            said |= key;
+            SDL_Log("[net] player %d's Character Creator preset: %s", seat + 1, ok ? "taken" : "not taken (invalid, or too soon)");
+        }
+    };
+}
+// charmaker: this PC's first / second seat's picks (Character Select numbers) as the presets it sends
+static std::vector<std::string> gPackNote;   // creator: the seats' characters whose pack is not on (shown at the game's start)
+static Uint64 gPackNoteAt = 0;
+static int gNetCharPick[2] = {0, 0};   // (the picks it last sent: this PC's seats' custom characters in the online game)
+static void charmakerNetArgs(hotd::net::NetArgs& a, const int picks[2])
+{
+    using Gm = hotd::port::Game<hotd::port::A>;
+    gNetCharPick[0] = picks[0], gNetCharPick[1] = picks[1];
+    for (int k = 0; k < 2; ++k) {
+        a.hasCharPreset[k] = false;
+        const auto& l = hotd::game::charmaker::library().list;
+        if (!Gm::pm_custom(picks[k]) || size_t(picks[k] - Gm::kPmCustomFirst) >= l.size())
+            continue;
+        if (const int rig = l[size_t(picks[k] - Gm::kPmCustomFirst)].rigChar; rig >= 0) {   // (roster3: its number and the HOTD1 one drawn without it)
+            if (const uint32_t id = hotd::game::modchars::netId(rig); id != 0) {
+                static_assert(size_t(hotd::game::charmaker::kWireRigBytes) == hotd::net::Session::kCharPresetRigBytes, "the online rig's size");
+                a.charPreset[k] = hotd::game::charmaker::wireRig(id, hotd::game::modchars::standIn(rig));
+                a.hasCharPreset[k] = true;
+            }
+            continue;
+        }
+        static_assert(size_t(hotd::game::charmaker::kWireBytes) == hotd::net::Session::kCharPresetBytes && size_t(hotd::game::charmaker::kWirePackBytes) == hotd::net::Session::kCharPresetPackBytes,
+                      "the online preset's sizes");
+        a.charPreset[k] = hotd::game::charmaker::wire(l[size_t(picks[k] - Gm::kPmCustomFirst)].preset);
+        a.hasCharPreset[k] = true;
+    }
+}
 static int gNetTimeout = 20;
 // HOTD_NET_QUIT_AT=F (testing): a window online game closes its window at game frame F (as a player closing it)
 static long long gNetQuitAt = std::getenv("HOTD_NET_QUIT_AT") ? std::atoll(std::getenv("HOTD_NET_QUIT_AT")) : 0;
@@ -2448,6 +2750,7 @@ static void totdReport(hotd::game::Runtime& rt)
             const uint32_t gap = uint32_t(c.attackGap[d] * 60.0f);
             std::printf("TOTD attacks: %u begun, %u hits taken, closest %u frames apart (attack_gap %u), wait %.1f s + %.2f s a letter\n",
                         t.attacks, t.hits, t.attackGapMin == UINT32_MAX ? 0u : t.attackGapMin, gap, c.attackWait[d], c.attackPerLetter[d]);
+            std::printf("TOTD boss shots: %u sentences, at most %u shot(s) each, %u hits given without one\n", t.game.bossPrompts, t.bossShotsMost, t.bossHitsGiven);
             std::printf("TOTD small targets / projectiles: %u typed, %u gone at the last letter, %u killing shots that never landed; letter kills %u\n",
                         t.smallTyped, t.smallKilled, t.smallMissed, t.letterKills);
             {   // totd5: the hits taken by the routine that made them; typed things that reached the screen harmlessly
@@ -2477,6 +2780,10 @@ static void totdReport(hotd::game::Runtime& rt)
             }
             std::printf("TOTD PROMPT CHECK: %u thrown things on the screen, %u prompted within 20 frames, %u later, %u not within 20 frames\n",
                         t.projSeen, t.projPrompted, t.projLate, t.projNever);
+            std::printf("TOTD SHOTS: %u fired at creature words (%u held back, covered): %u hit that creature, %u hit another object, %u hit only the stage or missed\n", t.shotsFired, t.shotsBlocked, t.shotsOnTarget, t.shotsOnOther,
+                        t.shotsFired - t.shotsOnTarget - t.shotsOnOther);
+            std::printf("TOTD OCCLUSION: %u creature words typed to the end, %u of them while the creature was covered (wall, pillar, another creature); %u target-ticks covered; hits held before their time %u\n",
+                        t.wordsDone, t.wordsDoneOccluded, t.occTicks, t.heldEarly);
             std::printf("TOTD CREATURE HITS: %u with the box up, %u with no box on the screen (over 20 frames); attacks held with the box "
                         "off the screen %u frames, strikes with their box just up held %u\n", t.hitsShown, t.hitsUnshown, t.offscreenHeld, t.heldFresh);
             if (t.practiceOn())
@@ -2605,6 +2912,38 @@ bool autofireTarget(game::Runtime& rt, int frame, float& ax, float& ay)
             ay = y;
         }
     }
+    // testing: HOTD_AIM_FLOOR=<units>: the ground that far in front of it (< 0: behind it; the Magician's Hand's splash)
+    static const float inFront = std::getenv("HOTD_AIM_FLOOR") ? float(std::atof(std::getenv("HOTD_AIM_FLOOR"))) : -999.0f;
+    if (best < 1e30f && inFront > -999.0f) {
+        const float* m = rt.camera;
+        const port::a::Obj& ob = rt.mem.at<port::a::Obj>(bestObj);
+        float cw[3], c[3];
+        for (int j = 0; j < 3; ++j)
+            cw[j] = -(m[3 * j] * m[9] + m[3 * j + 1] * m[10] + m[3 * j + 2] * m[11]);
+        const float dx = cw[0] - ob.pos[0], dz = cw[2] - ob.pos[2], d = std::max(1.0f, std::sqrt(dx * dx + dz * dz)), k = std::min(inFront / d, 0.8f);
+        const float w[3] = {ob.pos[0] + dx * k, rt.mem.f32(game::A::G::floor_y), ob.pos[2] + dz * k};
+        for (int a = 0; a < 3; ++a)
+            c[a] = m[a] * w[0] + m[3 + a] * w[1] + m[6 + a] * w[2] + m[9 + a];
+        if (c[2] < 5.0f || std::abs(c[0] * 496.0f / c[2]) > 248.0f || std::abs(c[1] * 496.0f / c[2]) > 192.0f)
+            return false;
+        ax = c[0] * 496.0f / c[2], ay = c[1] * 496.0f / c[2];
+    }
+    // testing: HOTD_AIM_ROLE=<n>[,...]: its part of that role, the next with each shot (an arm, the head: what comes off)
+    static const std::vector<int> roles = [] {
+        std::vector<int> v;
+        if (const char* s = std::getenv("HOTD_AIM_ROLE"))
+            for (char* e = nullptr; *s; s = *e ? e + 1 : e) {
+                v.push_back(int(std::strtol(s, &e, 10)));
+                if (e == s) break;
+            }
+        return v;
+    }();
+    if (best < 1e30f && !roles.empty())
+        for (const game::DrawModel& d : rt.drawList) {
+            if (d.body != bestObj || d.shadow || d.part == 0) continue;
+            const port::a::BodyPart& b = rt.mem.at<port::a::BodyPart>(d.part);
+            if (b.role == roles[size_t(shot) % roles.size()] && b.view_pos[2] > 1.0f) ax = b.view_pos[0] * 496.0f / b.view_pos[2], ay = b.view_pos[1] * 496.0f / b.view_pos[2];
+        }
     if (best < 1e30f && !gAutofireQuiet)
         std::printf("frame %d: fire at %.0f %.0f (z %.1f) obj 0x%X routine 0x%X\n", frame, ax, ay, best, bestObj, rt.mem.u32(bestObj));
     return best < 1e30f;
@@ -2843,6 +3182,14 @@ void stateTrace(game::Runtime& rt, uint64_t framesBefore)
 
 void autofire(game::Runtime& rt, int frame)
 {
+    // (trailer footage: HOTD_AUTOFIRE_STOP=F: no more shots from frame F, e.g. after a boss's killing shot)
+    static const long long fireStop = std::getenv("HOTD_AUTOFIRE_STOP") ? std::atoll(std::getenv("HOTD_AUTOFIRE_STOP")) : -1;
+    static const long long fireStart = std::getenv("HOTD_AUTOFIRE_START") ? std::atoll(std::getenv("HOTD_AUTOFIRE_START")) : -1;   // (.. none before F)
+    if ((fireStop >= 0 && frame >= fireStop) || frame < fireStart) {
+        if (rt.survival.active() && rt.survival.frozen)   // (Survival keeps the last pull until the next one)
+            for (int s = 0; s < rt.seat_count(); ++s) rt.gun[s] = {};
+        return;
+    }
     if (rt.survival.active() && rt.survival.frozen) {   // Survival Mode (game/survival.h): every seat in play shoots the nearest
         // target (the SMG held, the handgun a pull every gAutofireEvery frames), reloads by hand when empty, and between
         // the rounds shoots the sign of what the test players buy (SurvivalMode::testBuy: the shop's own path)
@@ -2869,7 +3216,7 @@ void autofire(game::Runtime& rt, int frame)
                 g.trigger = !noReload && frame % 2 == 0;
                 continue;
             }
-            if (on) {
+            if (on && !game::survivalCheckHold(sv, rt)) {
                 // testing: HOTD_SURVIVAL_AIM_UP=n: n arcade pixels above the target's centre (head shots: the head's points)
                 static const float up = game::survivalEnv("AIM_UP") ? float(std::atof(game::survivalEnv("AIM_UP"))) : 0.0f;
                 g.onScreen = true;
@@ -2908,9 +3255,6 @@ void autofire(game::Runtime& rt, int frame)
     // out of rounds: a shot off screen reloads (T1: before, an empty gun kept "firing" without effect)
     // HOTD_NO_RELOAD (testing): an empty gun stays empty (the RELOAD prompts stay up for renders)
     static const bool noReload = std::getenv("HOTD_NO_RELOAD") != nullptr;
-    // (trailer footage: HOTD_AUTOFIRE_STOP=F: no more shots from frame F, e.g. after a boss's killing shot)
-    static const long long fireStop = std::getenv("HOTD_AUTOFIRE_STOP") ? std::atoll(std::getenv("HOTD_AUTOFIRE_STOP")) : -1;
-    if (fireStop >= 0 && frame >= fireStop) return;
     if (frame % gAutofireEvery == 0 && rt.mem.at<uint8_t>(rt.player_rec(p) + 0x3D) == 0) {
         // spanish2 (testing): HOTD_EMPTY_PULL=1 with HOTD_NO_RELOAD: the empty gun is still fired on the screen (the
         // empty gun's "Reload!" voice, arcade code 0xA01404 = PC cue 161: the Reload Voice option's test)
@@ -3081,6 +3425,11 @@ void applyCheats(game::Runtime& rt, bool online)
                         (unsigned long long)rt.frameCount, int(rt.cheatInvincible), int(rt.cheatInfiniteAmmo));
         rt.cheated = true;
     }
+    if (play && rt.shot_changed()) {   // Shot Damage not 100%: as a cheat, no high scores (online too)
+        if (!rt.cheated)
+            std::printf("shot damage: %d%%: no high scores this game\n", rt.shotDamage);
+        rt.cheated = true;
+    }
     if (!rt.cheatInfiniteAmmo || rt.mem.u32(game::A::G::ammo_enabled) == 0)
         return;
     for (int p = 0; p < rt.seat_count(); ++p) {
@@ -3126,12 +3475,12 @@ net::Input netAutofire(game::Runtime& rt, bool fire, const std::vector<uint64_t>
         }
         static const int every = std::getenv("HOTD_NET_SURVIVAL_SWITCH") ? std::atoi(std::getenv("HOTD_NET_SURVIVAL_SWITCH")) : 0;
         if (every > 0 && frame % uint32_t(every) == uint32_t(p * 37) % uint32_t(every))
-            in.flags |= uint8_t(net::Input::kWeaponNext << net::Input::kWeaponShift);
+            in.flags |= uint16_t(net::Input::kWeaponNext << net::Input::kWeaponShift);
         if (rt.mem.at<uint8_t>(rt.player_rec(p) + 0x3D) == 0) {   // empty: off the screen (the reload)
             if (frame % 2 == 0) in.flags |= net::Input::kTrigger;
             return in;
         }
-        if (autofireTarget(rt, int(frame - frame % uint32_t(gAutofireEvery)), x, y)) {
+        if (autofireTarget(rt, int(frame - frame % uint32_t(gAutofireEvery)), x, y) && !game::survivalCheckHold(sv, rt)) {
             in.flags |= net::Input::kOnScreen;
             in.x = x + float(p * 3);
             in.y = y;
@@ -3251,11 +3600,11 @@ net::Input netAutofireSeats(game::Runtime& rt, bool fire, const std::vector<uint
     }
     // launcher "Auto reload" (the host's: netApply), as the window's sample: this PC's seats
     if (gAutoReload && autoReloadWanted(rt, lp)) {
-        in.flags = uint8_t((in.flags & ~net::Input::kOnScreen) | net::Input::kTrigger);
+        in.flags = uint16_t((in.flags & ~net::Input::kOnScreen) | net::Input::kTrigger);
         ++gAutoReloads[lp];
     }
     if (gAutoReload && s2 > 0 && autoReloadWanted(rt, s2)) {
-        in.flags2 = uint8_t((in.flags2 & ~net::Input::kOnScreen) | net::Input::kTrigger);
+        in.flags2 = uint16_t((in.flags2 & ~net::Input::kOnScreen) | net::Input::kTrigger);
         ++gAutoReloads[s2];
     }
     netTeamSeats(rt, in);
@@ -3431,7 +3780,9 @@ void pcModeFinish(game::Runtime& rt, unsigned seatMask = 0xF)
         const port::a::Player& pl = rt.mem.at<port::a::Player>(rt.player_rec(p));
         game::PcModeScores::Row r;
         r.score = pl.score;
-        r.ch = std::clamp(rt.pm_char[p], 0, port::Game<port::A>::kPmCharCount - 1);
+        r.ch = port::Game<port::A>::pm_custom(rt.pm_char[p]) ? port::Game<port::A>::pm_rules_char(rt.pm_char[p])   // (charmaker: its base's row)
+                 : port::zp::isMore(rt.pm_char[p])                                                                    ? rt.pm_char[p]
+                                                             : std::clamp(rt.pm_char[p], 0, port::Game<port::A>::kPmCharCount - 1);
         r.stage = game::pcModeStage(chapter, pl.lives, gPmStageKept[p]);
         rows.push_back(r);
     }
@@ -3474,7 +3825,8 @@ int gSurvivalShowRank = -1;   // the window: the new row's rank in the table sho
 bool gSurvivalDone = false;
 bool gSurvivalPending = false;      // the window: a new row waits for its name
 game::SurvivalScores::Row gSurvivalRow;
-int gSurvivalRankTable = -1;        // High Scores: the Survival table's index
+int gSurvivalRankTable = -1;        // High Scores: the first Survival table's index (All Arenas; one per arena follows)
+int gSurvivalRankTables = 0;        // .. and how many there are
 #if HOTD_HORDE
 int gHordeRankTable = -1;           // High Scores: the Horde table's index (Horde Mode: ranking_horde.bin)
 static int unreleasedTable() { return gHordeRankTable; }
@@ -3492,7 +3844,7 @@ void survivalFinish(game::Runtime& rt)
     }
     for (const auto& s : h.stats)
         std::printf("SURVIVAL round %d%s: creatures %d (cut %d), peak at once %d, frames %llu..%llu, earned %d banked %d lives lost %d\n", s.wave,
-                    s.special == 1 ? " (runners)" : s.special == 2 ? " (brutes)" : s.special == game::SurvivalMode::kDogs ? " (dogs)" : "", s.count, s.cut, s.peak,
+                    s.special == 1 ? " (runners)" : s.special == 2 ? " (brutes)" : s.special == game::SurvivalMode::kDogs ? " (special: dogs)" : s.special == game::SurvivalMode::kSlug ? " (special: slugs)" : s.special == game::SurvivalMode::kAxe ? " (special: axes)" : s.special == game::SurvivalMode::kFalling ? " (special: falling Ebitans)" : s.special == game::SurvivalMode::kHarris ? " (special: Harris)" : s.special == game::SurvivalMode::kBat ? " (special: bats)" : s.special == game::SurvivalMode::kMonkey ? " (special: monkeys)" : "", s.count, s.cut, s.peak,
                     (unsigned long long)s.start, (unsigned long long)s.end, s.earned, s.banked, s.hurt);
     const bool test = gSurvivalTest > 0;
     const bool ok = h.phase == game::SurvivalMode::Over || (h.wave >= gSurvivalTest && h.spawned > 0 && !rt.mem.bad);
@@ -3510,9 +3862,10 @@ void survivalFinish(game::Runtime& rt)
     game::SurvivalScores::Row row;
     const char* nm = game::survivalEnv("NAME");
     row.score = h.score, row.wave = h.wave, row.arena = h.arena;
+    gSurvivalRow = row;   // (its arena's table opens after the game)
     gSurvivalShowRank = -1;
     gSurvivalPending = false;
-    if (!test && !rt.cheated && t.isHigh(row.score)) {   // (smallfix: none with a cheat on)
+    if (!test && !rt.cheated && t.place(row) >= 0) {   // (smallfix: none with a cheat on)
         if ((nm && *nm) || gSurvivalScoresFile.empty()) {   // a test's name, or headless: filed at once
             row.name = nm && *nm ? nm : "PLAYER";
             gSurvivalShowRank = t.insert(row);
@@ -3520,7 +3873,6 @@ void survivalFinish(game::Runtime& rt)
                 SDL_Log("survival: %s not written", gSurvivalScoresFile.c_str());
         } else {
             gSurvivalPending = true;   // the window: the name entry first (survivalNameEntered)
-            gSurvivalRow = row;
         }
     }
     std::printf("SURVIVAL: rank=%d%s\n", gSurvivalShowRank + 1, gSurvivalPending ? " (name entry)" : "");
@@ -3539,6 +3891,25 @@ int survivalNameEntered(const std::string& name)
     std::fflush(stdout);
     gSurvivalPending = false;
     return rank;
+}
+
+// qa2: Survival's results card: the place the points take in this arena's table (looked up once a game over; -1 none)
+int survivalCardRank(game::Runtime& rt)
+{
+    static uint64_t rankFor = 0;
+    static int rankWas = -1;
+    if (rt.survival.phase != game::SurvivalMode::Over || gSurvivalTest > 0)
+        return -1;
+    if (rankFor != rt.survival.overFrame + 1) {
+        rankFor = rt.survival.overFrame + 1;
+        game::SurvivalScores t;
+        if (!gSurvivalScoresFile.empty())
+            t.load(gSurvivalScoresFile);
+        game::SurvivalScores::Row row;
+        row.score = rt.survival.score, row.arena = rt.survival.arena;
+        rankWas = t.place(row);
+    }
+    return rankWas;
 }
 
 int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint64_t>& out, const std::vector<uint64_t>& startAt,
@@ -3710,14 +4081,14 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                                 int32_t(rt.mem.u32(0x51F438 + p * 4)));
                 }
             }
-        if (static int lastZone = -1; std::getenv("HOTD_EVENT_FLAGS") && rt.mem.at<uint8_t>(game::A::G::draw_zone) != lastZone) {
+        if (static int lastZone = -1; HOTD_ENV("HOTD_EVENT_FLAGS") && rt.mem.at<uint8_t>(game::A::G::draw_zone) != lastZone) {
             lastZone = rt.mem.at<uint8_t>(game::A::G::draw_zone);   // developer (bossbug): the draw zone's changes (BGTB)
             std::printf("frame %llu: draw zone %d\n", (unsigned long long)rt.frameCount, lastZone);
         }
         if (const int8_t ev = rt.mem.at<int8_t>(game::A::G::event_index); ev != lastEvent) {   // T1: the route's frames
             lastEvent = ev;
             std::printf("frame %llu: event %d\n", (unsigned long long)rt.frameCount, ev);
-            if (std::getenv("HOTD_EVENT_FLAGS")) {   // developer (bossbug): the event flags set (ITEMON ..) and the area
+            if (HOTD_ENV("HOTD_EVENT_FLAGS")) {   // developer (bossbug): the event flags set (ITEMON ..) and the area
                 std::printf("  texture area %d, event flags:", rt.textureArea);
                 for (uint32_t f = 0; f < 0x100; ++f)
                     if (const uint8_t v = rt.mem.at<uint8_t>(game::A::G::event_flags + f))
@@ -3725,9 +4096,9 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                 std::printf("\n");
             }
         }
-        if (std::getenv("HOTD_KEEP_LIVES") && int32_t(rt.mem.u32(game::A::G::player1_lives)) < 2)   // testing: never out
+        if (HOTD_ENV("HOTD_KEEP_LIVES") && int32_t(rt.mem.u32(game::A::G::player1_lives)) < 2)   // testing: never out
             rt.mem.set32(game::A::G::player1_lives, 2);
-        if (std::getenv("HOTD_KEEP_LIVES") && rt.coop4_on())   // (4P: players 3 / 4 too)
+        if (HOTD_ENV("HOTD_KEEP_LIVES") && rt.coop4_on())   // (4P: players 3 / 4 too)
             for (int p = 2; p < 4; ++p)
                 if (rt.mem.u32(rt.player_rec(p)) == 5 && int32_t(rt.mem.u32(rt.player_rec(p) + 0xC)) < 2)
                     rt.mem.set32(rt.player_rec(p) + 0xC, 2);
@@ -3763,11 +4134,13 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
             }
             netKeyAimPrint(rt);
         }
-        else if (gBot)
+        else if (gBot && !(rt.survival.active() && game::survivalCheckHold(rt.survival, rt)))
             gBot->frame(rt, totalFrames);
+        else if (gBot)
+            rt.gun[0] = rt.gun[1] = rt.gun[2] = rt.gun[3] = {};
         else if (!gGunReplay.empty())   // HOTD_GUN_REPLAY: a PC trace's gun (pccap)
             gunReplay(rt);
-        else if (fire && !(std::getenv("HOTD_AUTOFIRE_UNTIL") && rt.frameCount >= std::strtoull(std::getenv("HOTD_AUTOFIRE_UNTIL"), nullptr, 10)))   // (clips: the bot stops)
+        else if (fire && !(HOTD_ENV("HOTD_AUTOFIRE_UNTIL") && rt.frameCount >= std::strtoull(HOTD_ENV("HOTD_AUTOFIRE_UNTIL"), nullptr, 10)))   // (clips: the bot stops)
             autofire(rt, i);
         if (gVr && gVrTest && !gNet)   // vr: --vr-preview-test --vr-dual: the VR guns as player 1's input
             vrDualTestInput(rt);
@@ -3779,7 +4152,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
         applyCheats(rt, gNet != nullptr);   // (smallfix: Invincibility / Infinite Ammo; HOTD_CHEATS)
         if (!gNet)
             autoReloadSeats(rt, gAutoReload);   // launcher "Auto reload" / --auto-reload, every seat
-        if (static const bool edgeTest = std::getenv("HOTD_EDGE_TEST") != nullptr; edgeTest && !gNet) {
+        if (static const bool edgeTest = HOTD_ENV("HOTD_EDGE_TEST") != nullptr; edgeTest && !gNet) {
             // HOTD_EDGE_TEST=1 (testing, bugs3 / GitHub #42): Gameplay > Edge Reload on, player 1's crosshair onto the
             // screen's edge for 2 frames every 40; each edge reload counted (the run's last line: "edge reloads: N")
             static int edgeReloads = 0;
@@ -3797,8 +4170,18 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
             if (!gNet && (s & 0xFFFFFFFF) == rt.frameCount)
                 rt.player_join(int(s >> 32));
         audio.frameNo = rt.frameCount;
+        if (static const char* mt = std::getenv("HOTD_MUSIC_TOGGLE_TEST"); mt) {
+            // testing (#120 proof): "OFF,ON[,VOL]": Music Off at game frame OFF, back on (volume VOL % when given) at ON
+            unsigned off = 0, on = 0, vol = 0;
+            const int n = std::sscanf(mt, "%u,%u,%u", &off, &on, &vol);
+            if (n >= 2 && rt.frameCount == off) audio.setMusicOn(false);
+            if (n >= 2 && rt.frameCount == on) {
+                if (n >= 3) audio.setVolume(0.8f, 0.6f * float(vol) / 100.0f);
+                audio.setMusicOn(true);
+            }
+        }
         const uint64_t sonicCostH = gSonic.account(rt);
-        if (static int sonicWas = -1; sonicCostH && std::getenv("HOTD_TRACE_SONIC") && gSonic.lastPhase != sonicWas) {
+        if (static int sonicWas = -1; sonicCostH && HOTD_ENV("HOTD_TRACE_SONIC") && gSonic.lastPhase != sonicWas) {
             // Sonic Mode: this tick's display time (its phase before it runs); HOTD_TRACE_SONIC: the phase changes
             sonicWas = gSonic.lastPhase;
             std::printf("frame %llu: sonic phase %s (scene_state %d, voice %d, card %d)\n", (unsigned long long)rt.frameCount,
@@ -3846,7 +4229,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
             }
         }
         // HOTD_TRACE_SCENES (the cut-scene viewer, game/scene_view.h): every player cut-scene's start and end
-        if (static const bool ts = std::getenv("HOTD_TRACE_SCENES") != nullptr; ts) {
+        if (static const bool ts = HOTD_ENV("HOTD_TRACE_SCENES") != nullptr; ts) {
             static uint32_t starts = 0;
             static int now = -1;
             if (rt.scene_starts != starts) {
@@ -3868,7 +4251,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
         }
         teamStatsFrame(rt);
         // developer (rollback): HOTD_ROLLBACK_PROBE=N: every N frames a snapshot / restore / re-run check (docs/netplay.md)
-        if (static const int probe = std::getenv("HOTD_ROLLBACK_PROBE") ? std::atoi(std::getenv("HOTD_ROLLBACK_PROBE")) : 0;
+        if (static const int probe = HOTD_ENV("HOTD_ROLLBACK_PROBE") ? std::atoi(HOTD_ENV("HOTD_ROLLBACK_PROBE")) : 0;
             probe > 0 && rt.frameCount % uint64_t(probe) == 0)
             net::NetGame::rollbackProbe(rt, 30);
         frameMs.push_back(float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
@@ -3891,13 +4274,32 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
             return sv.active() && ((online ? sv.phase == game::SurvivalMode::Over : sv.justFinished) ||
                                    (gSurvivalTest > 0 && sv.wave >= gSurvivalTest && sv.phase == game::SurvivalMode::Break));
         };
-        if (survivalEnd(gNet != nullptr)) {
+        // online each PC stops at the same frame, half a second after the end (the rollback is far shorter): a PC that ran the
+        // end's frame on a guessed input and again with the real one saw the end a frame late, and the ends' check failed
+        // (module.special_online_falling, now and then on a busy PC)
+        const auto sinceEnd = [&rt] {
+            const game::SurvivalMode& sv = rt.survival;
+            return sv.phase == game::SurvivalMode::Over ? int64_t(rt.frameCount) - int64_t(sv.overFrame) : int64_t(game::SurvivalMode::kBreakFrames - sv.breakTimer);
+        };
+        if (survivalEnd(gNet != nullptr) && (!gNet || sinceEnd() >= 30)) {
             if (gNet && !gNet->settled())
                 gNet->settle(rt, gNetTimeout * 1000);
             if (!gNet || survivalEnd(true)) {
                 survivalFinish(rt);
                 break;
             }
+        }
+        // hordedet (developer, HOTD_HASH_LOG=<file>): each frame's game state hash (the online desync check's
+        // NetGame::gameHash), rand state and Horde's counts: two runs' files diffed find the first frame they part
+        // (drawn vs headless, Models settings, ...)
+        if (static FILE* hashLog = std::getenv("HOTD_HASH_LOG") ? std::fopen(std::getenv("HOTD_HASH_LOG"), "w") : nullptr; hashLog) {
+            std::string horde;
+#if HOTD_HORDE
+            if (rt.horde.on())
+                horde = rt.horde.summary();
+#endif
+            std::fprintf(hashLog, "%llu %016llx %08X %s\n", (unsigned long long)rt.frameCount, (unsigned long long)net::NetGame::gameHash(rt),
+                         rt.mem.u32(game::A::G::rand_state), horde.c_str());
         }
         if (!rt.boss.nextStarted)   // (not the frame whose state is already the next boss's game: the PC shows the old one)
             stateTrace(rt, framesBefore);   // HOTD_STATE_TRACE (pccap): the differential run's state, Boss Mode's clock too
@@ -3945,7 +4347,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                 if (!firstBad) firstBad = host.mem().badAddr;
             }
         }
-        if (std::getenv("HOTD_TRACE_ENEMIES") && rt.frameCount % (std::getenv("HOTD_TRACE_EVERY") ? std::atoi(std::getenv("HOTD_TRACE_EVERY")) : 60) == 0) {
+        if (HOTD_ENV("HOTD_TRACE_ENEMIES") && rt.frameCount % (HOTD_ENV("HOTD_TRACE_EVERY") ? std::atoi(HOTD_ENV("HOTD_TRACE_EVERY")) : 60) == 0) {
             // debugging: every shootable object's routine, world position, state and its attack slot, and the camera
             std::printf("frame %llu camera %.1f %.1f %.1f heading 0x%X\n", (unsigned long long)rt.frameCount, rt.mem.f32(game::A::G::camera_pos),
                         rt.mem.f32(game::A::G::camera_pos + 4), rt.mem.f32(game::A::G::camera_pos + 8), rt.mem.u32(0x51F260));
@@ -3956,7 +4358,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                             rt.mem.at<int8_t>(o + 0x2E7), rt.mem.f32(o + 0x40), rt.mem.at<int16_t>(o + 0xD0),
                             rt.mem.at<int16_t>(o + 0xF4), rt.mem.at<int16_t>(o + 0xF6), rt.mem.at<int16_t>(o + 0x64),
                             rt.mem.u32(o + 0x30));
-            for (const char* t = std::getenv("HOTD_TRACE_OBJ"); t && *t; t = std::strchr(t, ',') ? std::strchr(t, ',') + 1 : "") {
+            for (const char* t = HOTD_ENV("HOTD_TRACE_OBJ"); t && *t; t = std::strchr(t, ',') ? std::strchr(t, ',') + 1 : "") {
                 // objects by address (hex, comma-separated)
                 const uint32_t o = uint32_t(std::strtoul(t, nullptr, 16));
                 std::printf("    obj 0x%X routine 0x%X pos %.1f %.1f %.1f state %d motion %d frame %d flags 0x%X magic 0x%X hp %d / %d\n", o, rt.mem.u32(o),
@@ -3969,7 +4371,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                                 rt.mem.f32(prey + 0x20), rt.mem.f32(prey + 0x24), rt.mem.f32(prey + 0x28), rt.mem.u32(prey + 0x58),
                                 rt.mem.u32(prey + 0xC));
         }
-        if (static const char* hk = std::getenv("HOTD_TRACE_HANG"); hk) {
+        if (static const char* hk = HOTD_ENV("HOTD_TRACE_HANG"); hk) {
             // debugging (hangcheck): every frame, one object (hex address) in tools/mame_hang_trace.lua's line format:
             // frame, state, position, rotation words +0x2C / +0x30 / +0x34, +0x50, +0x54, motion, motion frame, flags, camera
             static const uint32_t o = uint32_t(std::strtoul(hk, nullptr, 16));
@@ -3980,7 +4382,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                         m.at<uint16_t>(o + 0xF4), m.u32(o + 0x58), m.f32(game::A::G::camera_pos), m.f32(game::A::G::camera_pos + 4),
                         m.f32(game::A::G::camera_pos + 8));
         }
-        static const bool drawHash = std::getenv("HOTD_DRAW_HASH") != nullptr;
+        static const bool drawHash = HOTD_ENV("HOTD_DRAW_HASH") != nullptr;
         if (drawHash) {   // debugging (proofs-7): a hash of each frame's draw list and skins (runtime refactors: same draws)
             uint64_t h = 1469598103934665603ull;
             auto mix = [&h](const void* p, size_t n) {
@@ -3990,13 +4392,13 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
             for (const game::DrawModel& d : rt.drawList) {
                 mix(&d.model, 4), mix(d.m, sizeof d.m), mix(d.light, sizeof d.light), mix(&d.background, 1);
                 mix(&d.shadow, 1), mix(&d.shadowFloor, 4), mix(d.shadowM, sizeof d.shadowM);
-                if (std::getenv("HOTD_DRAW_HASH")[0] != '2')   // 2: without the fade
+                if (HOTD_ENV("HOTD_DRAW_HASH")[0] != '2')   // 2: without the fade
                     mix(&d.fade, 1);
             }
             for (const game::Runtime::SkinDraw& s : rt.skinDraws)
                 mix(&s, sizeof s);
             std::printf("drawhash %d %zu %016llx\n", i, rt.drawList.size(), (unsigned long long)h);
-            static const int drawFrame = std::getenv("HOTD_DRAW_FRAME") ? std::atoi(std::getenv("HOTD_DRAW_FRAME")) : -1;
+            static const int drawFrame = HOTD_ENV("HOTD_DRAW_FRAME") ? std::atoi(HOTD_ENV("HOTD_DRAW_FRAME")) : -1;
             if (i == drawFrame)
                 for (const game::DrawModel& d : rt.drawList)
                     std::printf("  model 0x%X m %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.3f %.3f %.3f bg %d sh %d %.3f fade %d\n",
@@ -4016,7 +4418,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
         }
         // GitHub #5 (testing): HOTD_RETRY_AT=<frame> a Chapter Retry then (as from the pause), =over at the game over
         // (its Retry Chapter); once a run
-        if (static const char* retryAt = std::getenv("HOTD_RETRY_AT"); retryAt && gRetry &&
+        if (static const char* retryAt = HOTD_ENV("HOTD_RETRY_AT"); retryAt && gRetry &&
             ((std::strcmp(retryAt, "over") == 0 && rt.gameOverDone) || (retryAt[0] >= '0' && retryAt[0] <= '9' && i == std::atoi(retryAt)))) {
             retryAt = nullptr;
             std::printf("frame %d: Chapter Retry\n", i);
@@ -4059,7 +4461,7 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
     if (gTotd && gTyping)
         totdReport(rt);
     std::printf("%d frames, last draw list %zu models\n", frames, rt.drawList.size());
-    if (std::getenv("HOTD_DUMP_DRAWLIST")) {   // debugging: the skins and the players' character bodies
+    if (HOTD_ENV("HOTD_DUMP_DRAWLIST")) {   // debugging: the skins and the players' character bodies
         for (const game::Runtime::SkinDraw& s : rt.skinDraws)
             std::printf("  skin of type %d\n", s.type);
         for (uint32_t p = 0; p < 2; ++p) {
@@ -4069,13 +4471,13 @@ int runHeadless(game::Host& host, int frames, bool fire, const std::vector<uint6
                             rt.mem.at<int16_t>(b + 0xD0), rt.mem.at<uint8_t>(b + 0x3C4));
         }
     }
-    if (std::getenv("HOTD_DUMP_DRAWLIST"))   // debugging: every model of the last frame with its camera-space matrix
+    if (HOTD_ENV("HOTD_DUMP_DRAWLIST"))   // debugging: every model of the last frame with its camera-space matrix
         for (const game::DrawModel& d : rt.drawList)
             std::printf("  model 0x%X  x %.2f %.2f %.2f  y %.2f %.2f %.2f  z %.2f %.2f %.2f  t %.1f %.1f %.1f  light %.3f %.3f %.3f\n",
                         d.model, d.m[0], d.m[1], d.m[2], d.m[3], d.m[4], d.m[5], d.m[6], d.m[7], d.m[8], d.m[9], d.m[10], d.m[11],
                         d.light[0], d.light[1], d.light[2]);
     report(rt);
-    if (std::getenv("HOTD_DUMP_TASKS")) {   // debugging (T1): every task in the ring of the last task run, and the counters
+    if (HOTD_ENV("HOTD_DUMP_TASKS")) {   // debugging (T1): every task in the ring of the last task run, and the counters
         std::printf("enemies_alive %d enemy_count %d enemy_left_route %u evt_players_active %u camera job %s drive %d stopped %u "
                     "frame %.2f\ntasks:\n", rt.mem.at<int16_t>(game::A::G::enemies_alive),
                     rt.mem.at<int16_t>(game::A::G::enemy_count), rt.mem.at<uint8_t>(game::A::G::enemy_left_route),
@@ -4218,6 +4620,18 @@ void drawGunAids(const hotd::game::LaunchConfig& c, int ww, int wh, bool flash)
     gl::Disable(gl::SCISSOR_TEST);
 }
 
+// GitHub #112: the Freeze Key setting (launcher.ini freezekey=: 0 off, 1 Pause / Break, 2 Scroll Lock, 3 F2, 4 F6) and a key
+bool freezeKeyIs(int setting, SDL_Scancode sc)
+{
+    static const SDL_Scancode k[5] = {SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_PAUSE, SDL_SCANCODE_SCROLLLOCK, SDL_SCANCODE_F2, SDL_SCANCODE_F6};
+    return setting >= 1 && setting <= 4 && sc == k[setting];
+}
+// (a game in play: the arcade's game mode 4, not a menu, the attract or the game over)
+bool freezeMayStart(const hotd::game::Runtime& rt)
+{
+    return rt.mem.at<int16_t>(hotd::game::A::G::game_mode) == 4 && !rt.gameOverDone;
+}
+
 // keys that are not a player's input: a volume knob / media keys, the Windows keys, Print Screen, a modifier alone
 // (user 2026-10-18: turning the volume knob skipped the attract demo); they never skip the splash / attract
 bool isSystemKey(const SDL_Event& e)
@@ -4243,6 +4657,48 @@ std::string packageFolder()
     const std::filesystem::path pkg = (std::filesystem::path(base ? base : ".") / "..").lexically_normal();
     std::error_code ec;
     return std::filesystem::exists(pkg / "hotd_package.txt", ec) ? pkg.string() : std::string();
+}
+
+// modsfolder (2026-12-19): the game folders to look in for mods\ and languages\ (docs/modding.md, docs/translating.md): the
+// package's, the checkout given as root, and the checkout the exe was built in (<checkout>\build\Release\hotd.exe)
+std::vector<std::string> gameFolders(const std::string& root)
+{
+    std::vector<std::string> dirs;
+    if (const std::string pk = packageFolder(); !pk.empty()) dirs.push_back(pk);
+    if (!root.empty()) dirs.push_back(root);
+    const char* base = SDL_GetBasePath();
+    dirs.push_back((std::filesystem::path(base ? base : ".") / ".." / "..").lexically_normal().string());
+    std::vector<std::string> out;   // (the same folder twice, e.g. the package as the root and as the exe's parent: once)
+    for (const std::string& d : dirs) {
+        std::error_code ec;
+        if (std::none_of(out.begin(), out.end(), [&](const std::string& q) { return std::filesystem::equivalent(d, q, ec) && !ec; })) out.push_back(d);
+    }
+    return out;
+}
+
+// the folder players put their mods in: the package's mods\ (made with its category folders), else the checkout's, else the
+// settings folder's mods\ (a package folder that cannot be written, e.g. under Program Files)
+std::string modsFolderForPlayers(const std::string& root, const std::string& cache)
+{
+    std::vector<std::string> cands;
+    if (const std::string pk = packageFolder(); !pk.empty()) cands.push_back(pk + "/mods");
+    else if (!root.empty()) cands.push_back(root + "/mods");
+    cands.push_back(cache + "mods");
+    for (const std::string& c : cands) {
+        ensureModsFolders(c);
+        std::error_code ec;
+        const std::filesystem::path probe = std::filesystem::path(c) / "textures";
+        if (std::filesystem::is_directory(probe, ec)) {
+            // writable? (a probe file: a read-only folder only shows its folders)
+            const std::filesystem::path t = std::filesystem::path(c) / ".hotd_write_test";
+            if (FILE* f = std::fopen(t.string().c_str(), "wb")) {
+                std::fclose(f);
+                std::filesystem::remove(t, ec);
+                return std::filesystem::absolute(c, ec).generic_string();
+            }
+        }
+    }
+    return std::filesystem::absolute(cache + "mods").generic_string();
 }
 
 // setup2: What's New: this version's section of the changelog (the package's CHANGELOG.txt, else the repository's
@@ -4334,7 +4790,8 @@ bool loadSoundRoms(const std::string& regions, const std::string& arcade, std::v
 
 // the Jukebox's arcade lengths (game/jukebox.h ArcadeLength): Jukebox::kMeasureParts copies of this program with
 // --jukebox-lengths (one sound board per process), hidden (no console window) and below normal priority; they write
-// the cache files in the settings folder as they go, the menu reads them
+// the cache files in the settings folder as they go, the menu reads them. They end with the game (what is measured is
+// kept, the next visit goes on from there): before, a game quit from the Jukebox left four of them running for minutes
 struct LengthsJob {
     bool started = false;
 #ifdef _WIN32
@@ -4369,6 +4826,14 @@ struct LengthsJob {
             if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                                nullptr, nullptr, &si, &pi)) {
                 CloseHandle(pi.hThread);
+                static const HANDLE withGame = [] {   // (never closed: the system ends its processes when this one is gone, crashed too)
+                    const HANDLE j = CreateJobObjectW(nullptr, nullptr);
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+                    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    if (j) SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof li);
+                    return j;
+                }();
+                if (withGame) AssignProcessToJobObject(withGame, pi.hProcess);
                 procs.push_back(pi.hProcess);
             }
 #else
@@ -4386,6 +4851,12 @@ struct LengthsJob {
         }
         SDL_Log("jukebox: measuring the arcade lengths (%d processes)", int(procs.size()));
     }
+#ifndef _WIN32
+    ~LengthsJob()
+    {
+        for (SDL_Process* p : procs) SDL_KillProcess(p, false), SDL_DestroyProcess(p);
+    }
+#endif
     // one still runs (the finished ones let go)
     bool running()
     {
@@ -4581,7 +5052,7 @@ static game::Frontend::GalleryText galleryPreview(int i)
     t.source = "Arcade";
     t.background = game::galleryBackgroundName(0);
     t.category = e.category;
-    for (int c = 0; c < game::kGalCategories; ++c) t.categories.push_back(game::galleryCategoryName(c));
+    game::galleryColumnInfo(e.category, t.categories, t.categoryIds, t.section, t.sections);   // (gallery3: the section's categories)
     for (size_t k = 0; k < all.size(); ++k)
         if (all[k].category == e.category) {
             if (int(k) == i) t.index = int(t.entries.size());
@@ -4664,7 +5135,8 @@ static int langTool(const game::LaunchConfig& cfg, const std::string& exportCode
         lang::addPattern(p);
     for (const game::SceneView::Actor& ac : game::SceneView::actors())   // actors2: every actor's name (the page shows four)
         lang::tr(ac.name);
-    for (int ch = 1; ch < port::Game<port::A>::kPmCharCount; ++ch) {   // pmextra: PC Mode's Extra Characters and their lines
+    for (int ch = 1; ch < port::Game<port::A>::kPmCharEnd; ++ch) {   // pmextra: PC Mode's Extra Characters and their lines
+        if (!port::Game<port::A>::pm_known(ch)) continue;
         lang::tr(port::Game<port::A>::pm_table(ch).name);
         for (const std::string& s : game::Frontend::pcExtraNotes(ch))
             lang::tr(s);
@@ -4712,6 +5184,30 @@ static int langTool(const game::LaunchConfig& cfg, const std::string& exportCode
         "Show All", "Show Fewer", "Only the display modes of your screen's shape", "Every display mode, in every shape",
         // menufb: Reset to Defaults' question (the host's page)
         "Reset to Defaults?", "Reset", "Cancel", "Put every setting on this page back to its default", "Keep the settings as they are",
+        "Your settings and scores cannot be saved (read-only folder or full disk). See hotd.log.",   // (saveNote)
+        // the files check's sentences (game/files_check.cpp; lang::tr finds them, the values filled in)
+        "That place does not exist any more (moved, renamed or a drive not connected): choose the arcade ROMs again.",
+        "That place does not exist any more (moved, renamed or a drive not connected): choose the PC game again.",
+        "A {ext} archive is not read: unpack it (or repack it as a .zip) and choose that.",
+        "That is the SEGA Saturn version (a disc image), not the PC game: ReWrithe needs the 1998 Windows PC version.",
+        "That is a disc image, not the arcade ROMs: the arcade ROMs are MAME's hotd zip.",
+        "A CD image is not read: copy all the files of the PC game's CD (open or mount the image) into a folder and choose that folder.",
+        "That file is not a zip (or it is damaged): choose the arcade ROMs as a .zip or a folder.",
+        "That file is not a zip (or it is damaged): choose the PC game as a .zip or a folder.",
+        "This zip holds another archive ({file}): unpack the outer one and choose the inner zip.",
+        "These look like ROMs of another game (or another revision): The House of the Dead needs MAME's hotd set (Revision A).",
+        "No THOTD.EXE in there: choose the folder the PC game was installed to (where THOTD.EXE is), or a .zip of it.",
+        "{file} is a {ext} archive that could not be opened: unpack it (or repack it as a .zip) and choose that.",
+        "'{folder}' not found. Choose the folder (or the .zip) of your installed PC version (1998).",
+        "cannot read the zip: {err}",
+        "Spanish release (Castilian Spanish, Spain): {n} file(s) of the 2003 Spanish CD (the Spanish voices, its textures and THOTD.EXE), accepted: fully playable (on that CD the reload voice is silent).",
+        "{file}: the European CD's version (5 bits off), made the US file when installed.",
+        "{file}: the Japanese PC release's version, accepted; an unpatched 1998 copy is recommended.",
+        "{file}: a patched or other version, accepted; an unpatched 1998 copy is recommended.",
+        "{file}: a different version of the file, accepted; an unpatched 1998 copy is recommended.",
+        "{n} more file(s) of another version accepted (the list: settings\\hotd.log).",
+        "{n} sound file(s) missing: those sounds stay silent.",
+        "SPRITE\\SPR.RBH not found: the simple menu instead of the PC game's menu art.",
         // the setup dialog (game/launcher.cpp) and its result lines
         "The House of the Dead: ReWrithe Setup", "Unofficial. Plays from your own arcade ROMs and 1998 PC game.",
         "Arcade ROMs:", "PC Game:", "(not chosen)", "Choose Zip...", "Choose Folder...",
@@ -4747,7 +5243,7 @@ static int langTool(const game::LaunchConfig& cfg, const std::string& exportCode
         "unknown",
         "This is a developer build: it can only play from here (Install needs the release package).",
         "You can also play from this folder without installing (on the Install page).",
-        "Drop a zip, a folder or a CD image on each box, or click it to choose. They are checked at once.",
+        "Drop a zip / .7z, a folder or a CD image on each box, or click it to choose. They are checked at once.",
         "Arcade ROMs",
         "PC game",
         "Revision A (MAME set \"hotd\")",
@@ -4847,7 +5343,43 @@ static int langTool(const game::LaunchConfig& cfg, const std::string& exportCode
         "Remote disconnected", "WII REMOTE CALIBRATION", "Player {n}: point at the top left target",
         "Player {n}: point at the top right target", "Player {n}: point at the bottom right target",
         "Player {n}: point at the bottom left target", "Press A when both IR dots are visible", "B or Esc: cancel",
-        "Calibration geometry invalid; repeat the four points"};
+        "Calibration geometry invalid; repeat the four points",
+        // addon (12-24): the setup's HOTD2 Add-on page (game/addon_page.cpp), the states the tour does not reach
+        "Prototype Add-on", "Prototype Add-on...", "Optional. Made on your PC from your own copy of the HOTD1 prototype.", "HOTD1 Prototype:",
+        "Needed: the arcade prototype (MAME set \"hotdp\"). You can also drop a zip or a folder here.",
+        "Not all of the prototype's files are here: {files}", "Continue Screen", "Game Over", "Bacchus Picture", "Devilon Picture",
+        "HOTD2 Add-on", "HOTD2 Add-on...", "Optional. Made on your PC from your own copy of HOTD2.", "HOTD2 Arcade:",
+        "not chosen",
+        "Needed: the Sega NAOMI arcade version (MAME set \"hotd2\"). You can also drop a zip or a folder here.",
+        "A hotd2.zip is next to your HOTD1 files.", "Use it", "Characters, zombies and creatures",
+        "HUD, blood and crosshairs", "Sounds and voices", "The HOTD1 recap intro", "What you get",
+        "Nothing is downloaded, and your files are only read.",
+        "Without your HOTD1 arcade files these are left out: creatures, corpses, the gun model and the car.",
+        "A HOTD2 pack the setup did not make is here. It will be moved to {dir}, not deleted. Build?",
+        "Remove the add-on? You can build it again from your files.", "Building the add-on ...",
+        "Done. The add-on is built.",
+        "The HOTD1 recap intro and the Bullseye, Scope and Cross crosshairs need the PC version.", "HOTD2 PC (optional):",
+        "Adds the HOTD1 recap intro, its characters and the Bullseye, Scope and Cross crosshairs. Other models always come from the arcade version, the best quality.",
+        "Arcade + PC", "Bullseye, Scope and Cross crosshairs", "Missing from the PC version: {files}",
+        "Changed, or another release: {files}. An unchanged copy is needed.",
+        "This zip holds a CD image. Unpack it, then choose the .iso or .cue file.",
+        "Build again to add what the PC version gives.",
+        "Choose your arcade files too, then build again to add what the PC version gives.",
+        "The add-on could not be built.", "Details: {file}", "Cancelled. Nothing was changed.",
+        "This add-on was made by an older ReWrithe. Build it again to update it.", "The add-on is installed.",
+        "Remove the Add-on", "Build the Add-on", "Rebuild the Add-on", "Turn on and play", "OK: {name} is complete.",
+        "That file or folder was not found.",
+        "This is HOTD1, not HOTD2. Choose your HOTD2 arcade files (MAME set \"hotd2\").",
+        "This is the PC version of HOTD2. The arcade version is needed here (MAME set \"hotd2\").",
+        "This zip is damaged. Copy or make it again.",
+        "The game cannot write in its folder (read-only, disk full or path too long). Move it to another folder.",
+        "This zip holds another zip. Unpack it once, then choose what is inside.",
+        "Damaged or from another dump: {files}. A good copy of the set \"hotd2\" is needed.",
+        "1 file is missing: {files}", "{n} files are missing: {files}",
+        "This is the set \"{set}\" (another region). Only \"hotd2\" is supported.",
+        "No HOTD2 arcade files found here.", "A .7z or .rar archive cannot be opened here. Unpack it, then choose what is inside.", "Not enough disk space: {n} MB needed, {n2} MB free.",
+        // (the game's Mods page: an add-on an older importer made)
+        "Made by an older ReWrithe. To update it, open {menu}, then {page}."};
     int rc = 0;
     if (!exportCode.empty()) {
         std::string err;
@@ -4879,12 +5411,12 @@ static int langTool(const game::LaunchConfig& cfg, const std::string& exportCode
         for (const char* k : kNotes) add(k);
         // survpub: Survival's arenas (the tour's row shows the first) and the texts built with one
         for (const game::SurvivalArena& ar : game::survivalArenas()) add(ar.name);
-        for (const char* k : {"Survival Arena: {arena}", "Survival - {arena}", "Survival: {arena}", "Survival Arena", "Horde - {size}",
+        for (const char* k : {"Survival Arena: {arena}", "Survival - {arena}", "Survival: {arena}", "Survival Arena", "Horde - {size}", "All Arenas",
                               "Where everyone fights the rounds"})   // (the online Host page's row)
             add(k);
         const auto subs = subtitleTable(regions);
         const std::string file = !outFile.empty() ? outFile
-                                 : (lang::dataDirs().empty() ? std::string(".") : lang::dataDirs()[0]) + "/data/lang/" +
+                                 : (lang::dataDirs().empty() ? std::string(".") : lang::dataDirs()[0]) + "/languages/" +
                                        (exportCode == "en" ? "en.txt" : exportCode + ".all.txt");
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
@@ -5091,6 +5623,7 @@ int main(int argc, char* argv[])
     int soundOpt = -1;   // --sound auto|arcade|pc (LaunchConfig::sound)
     int frames = -1, w = 992, h = 768, players = -1, event = 0, models = -1, difficulty = -1, lives = -1, blood = -1;
     int startLivesOpt = -1, maxLivesOpt = -1;   // GitHub #30: --start-lives N / --max-lives N (over --lives / launcher.ini)
+    bool autoPlayOpt = false;                   // GitHub #114: --autoplay
     int soloSeatOpt = -1;                       // GitHub #29: --solo-seat 1|2 (over launcher.ini soloseat=)
     int chapterRetryOpt = -1;                   // GitHub #5: --chapter-retry (Gameplay > Chapter Retry on)
     bool devLines = false;    // --dev-lines: the developer lines from the start (F1 toggles them; polish: off for players)
@@ -5128,6 +5661,10 @@ int main(int argc, char* argv[])
     struct Checkpoint { std::string name; int event = -1; uint64_t after = 0; bool done = false; int mode = -1, sub = -1; };
     std::vector<Checkpoint> checkpoints;
     std::string checkpointFile, shotDir;
+    std::string sceneOpt;            // recap: --scene <mod folder> (game/scene_cli.h)
+    std::string sceneFontOpt;        // subfont: --scene-font <ttf> (the captions in it)
+    bool sceneMenuOpt = false;       // --scene-menu: as behind the menu (no captions, menu_filter)
+    bool sceneStandInsOpt = false;   // recap: --scene-standins: the actors as their stand-ins (the pack's models off)
     std::string inputTestFile;   // --input-test <file> (input): injected mouse / keyboard events, checked per frame
     // --render-fps N (display, debug): the render rate limit (default 60; 0 = unlimited, vsync off). The game logic
     // ticks at 60 Hz whatever this is (fixed time step). --stop-at F: a window run ends after game frame F (report).
@@ -5151,7 +5688,7 @@ int main(int argc, char* argv[])
     std::string scene4pOpt;  // --scene4p 00:B,09:C (docs/coop4.md section 16): players 3 / 4's cut-scene variations
     int crossSizeOpt = -1, crossThickOpt = -1;   // --crosshair-size tiny..huge / 0-4, --crosshair-thickness thin..bold / 0-3
     int widen2dOpt = -1;     // --widen-2d stretch|original (wide2d): over the launcher's Widen 2D Screens
-    int aspectOpt = -1;      // --aspect wide|16:10|4:3 (display): over the launcher's choice
+    int aspectOpt = -1;      // --aspect wide|16:9|16:10|4:3 (display): over the launcher's choice
     int musicOpt = -1, musicVolOpt = -1, sfxVolOpt = -1;   // --no-music / --music-volume N / --sfx-volume N (audio)
     int menuMusicOpt = -1;   // --menu-music N (a PC CD track 2-12): the main menu's song
     int menuStyleOpt = -1;   // --menu-style classic|remake (remakemenu: the menu's look)
@@ -5172,6 +5709,8 @@ int main(int argc, char* argv[])
     std::vector<std::string> modOpts, modSetOpts;
     bool noModsOpt = false;
     std::string exportTexOpt;
+    std::string exportAllOpt, exportAllModelsOpt;   // modkit: --export-all <folder> [--models arcade|pc] (both when not given)
+    std::string exportHudOpt;   // hudmods: --export-hud <folder> [--models arcade|pc]: every 2D sprite as hud\<arcade|pc>\<label>_<id>.png
     std::string modsDirOpt;   // --mods-dir <folder>: another folder of packs (searched first)
     std::string jukeboxTestOpt = std::getenv("HOTD_JUKEBOX_TEST") ? std::getenv("HOTD_JUKEBOX_TEST") : "";   // --jukebox-test <folder> (game/jukebox.h)
     std::string exportSounds[2];     // --export-sounds <folder> <arcade zip>
@@ -5196,6 +5735,7 @@ int main(int argc, char* argv[])
     int menuGammaOpt = -1;   // polish: --menu-gamma 0.6-2.0: over launcher.ini menugamma= (Menu Gamma)
     int blackLevelOpt = -1;  // bugs4 (#23): --black-level 0-64 (render/gamma.h): over launcher.ini blacklevel=
     int vrrOpt = -1;         // bugs4 (#20): --vrr 0|1: over launcher.ini vrr= (Video > Variable Refresh Rate)
+    int blinkOpt = -1;       // flicker2: --blink-smoothing 0|1: over launcher.ini blinksmoothing= (Video > Blink Smoothing)
     bool vrCheckOpt = false;   // vrship (user 2026-11-09): --vr-check: the OpenXR runtime, headset, formats (vr/vr_check.h), then quit
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -5211,7 +5751,150 @@ int main(int argc, char* argv[])
         }
         if (a == "--setup-test") { setupTestDest = next(); continue; }
         if (a == "--setup") { gForceSetup = true; continue; }
+        if (a == "--write-test-rig") {   // rigswap (testing): the procedural test mannequin (docs/rigged_characters.md), then quit
+            const std::string file = next();
+            hotd::rig::TestRigOptions o;
+            for (; i + 1 < argc && argv[i + 1][0] != '-'; ++i) {
+                const std::string w = argv[i + 1];
+                if (w == "apose") o.aPose = true;
+                else if (w == "back") o.facingBack = true;
+                else if (w == "clip") o.clip = true;
+                else if (w == "mixamo") o.scheme = hotd::rig::TestScheme::Mixamo;
+                else if (w == "generic") o.scheme = hotd::rig::TestScheme::Generic;
+                else if (w == "rigify") o.scheme = hotd::rig::TestScheme::Rigify;
+            }
+            std::string err;
+            if (!hotd::rig::writeTestRig(file, o, err)) { std::fprintf(stderr, "--write-test-rig: %s\n", err.c_str()); return 1; }
+            std::printf("wrote %s\n", file.c_str());
+            return 0;
+        }
+        if (a == "--rig-test-mod") {   // rigswap (testing): <folder>\rigtest\ = the mannequin replacing the people and the zombies; used as --mods-dir + --mod rigtest
+            // [clip]: the mannequin's own clip (raise_left_arm) played for every game motion (step 2: custom animations)
+            namespace fs = std::filesystem;
+            const fs::path dir = fs::path(next()) / "rigtest";
+            const bool clip = i + 1 < argc && std::string(argv[i + 1]) == "clip";
+            if (clip) ++i;
+            std::error_code ec;
+            fs::create_directories(dir / "rig", ec);
+            std::string err;
+            hotd::rig::TestRigOptions o;
+            o.scheme = hotd::rig::TestScheme::Generic;   // (numbered bones: the shape's matching, as a ripped rig)
+            o.clip = clip;
+            if (!hotd::rig::writeTestRig((dir / "rig" / "mannequin.gltf").string(), o, err)) { std::fprintf(stderr, "--rig-test-mod: %s\n", err.c_str()); return 1; }
+            std::ofstream ini(dir / "mod.ini");
+            ini << "[mod]\nname = Rig test mannequin\nauthor = ReWrithe tests\ndescription = test only\n\n"
+                   "[rig]\nfile = rig/mannequin.gltf\nreplaces = players, hostages, zombies\n";
+            for (int m = 0; clip && m < 674; ++m) ini << "anim." << m << " = raise_left_arm\n";
+            ini.close();
+            modsDirOpt = dir.parent_path().string();
+            modOpts.push_back("rigtest");
+            continue;
+        }
+        if (a == "--export-rigs") {   // rigswap: only the rigs\ part of --export-all (the skeleton templates and motions as clips), then quit
+            const std::string folder = next(), regions = next();
+            hotd::CreatureAnimations anim;
+            std::string err;
+            if (!anim.load(regions, err)) { std::fprintf(stderr, "--export-rigs <folder> <regions>: %s\n", err.c_str()); return 1; }
+            std::vector<std::string> rows;
+            const int n = hotd::rig::exportRigTemplates(folder, anim, rows, err);
+            std::printf("export-rigs: %d families, %zu clips%s%s\n", n, rows.size(), err.empty() ? "" : ": ", err.c_str());
+            return n == 2 ? 0 : 1;
+        }
+        if (a == "--rig-families") {   // rigswap (testing / docs): the human-bodied skeletons by role (rest places, facing), then quit
+            hotd::CreatureAnimations anim;
+            std::string err;
+            if (!anim.load(next(), err)) { std::fprintf(stderr, "--rig-families <regions>: %s\n", err.c_str()); return 1; }
+            int bad = 0;
+            for (int t = 0; t < anim.typeCount(); ++t) {
+                auto cls = [&](int j) { return anim.partClass(t, j); };
+                const bool human = hotd::rig::humanBodied(anim.skeleton(t), cls);
+                if (!human && t != 2 && t != 11) continue;
+                const hotd::rig::GameRig g = hotd::rig::buildGameRig(anim, t);
+                bad += human && g.standMotion < 0;
+                std::printf("type %d %s: %zu nodes, joints %d, standing in motion %d %s (up %.2f %.2f %.2f, front %.2f %.2f %.2f), leg %.3f%s%s\n", t, anim.bodyName(t).c_str(), anim.skeleton(t).nodes.size(),
+                            anim.skeleton(t).joints, g.standMotion, g.standMotion >= 0 ? anim.motionName(g.standMotion).c_str() : "(none)", g.up[0], g.up[1], g.up[2], g.fwd[0], g.fwd[1], g.fwd[2], g.legLength, g.standMotion < 0 ? "  (NO STANDING FRAME)" : "",
+                            human ? "" : "  (NOT human-bodied)");
+                if (t == 2 || t == 11)
+                    for (size_t n = 0; n < g.restPos.size(); ++n)
+                        std::printf("  node %2zu joint %2d class %2d parent %2d model %#6x %-11s rest %8.3f %8.3f %8.3f\n", n, anim.skeleton(t).nodes[n].joint,
+                                    cls(anim.skeleton(t).nodes[n].joint), anim.skeleton(t).nodes[n].parent, anim.skeleton(t).nodes[n].model,
+                                    hotd::rig::gameNodeName(g, int(n)).c_str(), g.standPos[n][0], g.standPos[n][1], g.standPos[n][2]);
+            }
+            return bad;
+        }
+        if (a == "--rig-template") {   // rigswap: a rig file's bone matching as mod.ini lines (docs/rigged_characters.md), then quit
+            const std::string file = next();
+            hotd::rig::RigModel m;
+            std::string err;
+            if (!hotd::rig::loadRig(file, hotd::rig::RigOptions{}, hotd::rig::kGameForwardZ, m, err)) {
+                std::fprintf(stderr, "--rig-template: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("; %s: %zu joints, %zu triangles. Paste into the mod's mod.ini [rig] section and fix what is wrong\n", file.c_str(),
+                        m.bones.size(), m.bind.size() / 3);
+            std::printf("[rig]\nfile = %s\nreplaces = rogan\n", std::filesystem::path(file).filename().string().c_str());
+            for (const std::string& l : m.log) std::printf("%s\n", l.c_str());
+            return 0;
+        }
+        if (a == "--rig-audit") {   // rigfix (testing): a rig posed by every motion of a type's family; worst angles / stretch, then quit
+            const std::string file = next();
+            const int type = std::atoi(next().c_str());
+            hotd::CreatureAnimations anim;
+            std::string err;
+            if (!anim.load(next(), err) || type < 0 || type >= anim.typeCount()) { std::fprintf(stderr, "--rig-audit <file> <type> <regions>: %s\n", err.c_str()); return 1; }
+            const hotd::rig::GameRig g = hotd::rig::buildGameRig(anim, type);
+            hotd::rig::RigModel m;
+            if (!hotd::rig::loadRig(file, hotd::rig::RigOptions{}, g.forwardZ, m, err)) { std::fprintf(stderr, "--rig-audit: %s\n", err.c_str()); return 1; }
+            const hotd::rig::Fit fit = hotd::rig::fitRig(m, g);
+            const hotd::rig::Audit au = hotd::rig::auditRig(m, fit, g, anim, type);
+            std::printf("rig-audit: %s on type %d (%s): %d motions, %d frames, size x%.3f\n", file.c_str(), type, anim.bodyName(type).c_str(),
+                        au.motions, au.frames, fit.k);
+            for (int r = 0; r < hotd::rig::kRoles; ++r)
+                if (au.roleWorst[size_t(r)].motion >= 0)
+                    std::printf("  role %-11s worst %6.1f deg  motion %d (%s) frame %d\n", hotd::rig::roleName(r), au.roleWorst[size_t(r)].value,
+                                au.roleWorst[size_t(r)].motion, anim.motionName(au.roleWorst[size_t(r)].motion).c_str(), au.roleWorst[size_t(r)].frame);
+            for (size_t b = 0; b < m.bones.size(); ++b)
+                if (au.boneWorst[b].motion >= 0)
+                    std::printf("  bone %-16s (%-10s) stretch %5.2f  motion %d frame %d\n", m.bones[b].name.c_str(), hotd::rig::roleName(m.bones[b].role),
+                                au.boneWorst[b].value, au.boneWorst[b].motion, au.boneWorst[b].frame);
+            std::printf("  triangles stretched over 1.5x: %zu of %zu triangle-frames (%.3f %%)\n", au.stretchedTris, au.triTests,
+                        au.triTests ? 100.0 * double(au.stretchedTris) / double(au.triTests) : 0.0);
+            std::printf("  reference frame (motion %d) vs the mean: head from chest %.1f deg, chest from hips %.1f deg\n", g.standMotion,
+                        au.headStandDeg, au.chestStandDeg);
+            std::printf("  from the rest (every joint angle 0): head stand %.1f mean %.1f deg, chest stand %.1f mean %.1f deg\n", au.headStandRestDeg,
+                        au.headMeanRestDeg, au.chestStandRestDeg, au.chestMeanRestDeg);
+            // each driven role's alignment turn: how far the rig's rest bone is turned from its upright place to meet the part
+            for (int r = 0; r < hotd::rig::kRoles; ++r) {
+                const hotd::rig::M3& al = fit.align[size_t(r)];
+                float tr = 0;   // the angle between align and B
+                for (int i = 0; i < 9; ++i) tr += al[size_t(i)] * fit.B[size_t(i)];
+                if (m.boneOfRole[size_t(r)] >= 0)
+                    std::printf("  align %-11s turned %6.1f deg from the upright rest\n", hotd::rig::roleName(r),
+                                std::acos(std::clamp((tr - 1) / 2, -1.0f, 1.0f)) * 57.29578f);
+            }
+            return 0;
+        }
+        if (a == "--rig-audit-mods") {   // rigqa (testing): every rig of a folder of mods (its mod.ini options) over every HOTD1 motion
+            const std::string root = next(), regions = next(), outPrefix = next();
+            const int bad = hotd::game::rigAuditMods(root, regions, outPrefix);
+            return bad < 0 ? 1 : bad > 0 ? 2 : 0;
+        }
+        if (a == "--creator-gaps") {   // creator (testing): <mods folder> <regions> <out.tsv> <group, -1 all> <motion name prefixes>, then quit
+            const std::string root = next(), regions = next(), tsv = next(), group = next(), names = next();
+            return hotd::game::packparts::auditGaps(root, regions, tsv, std::atoi(group.c_str()), names) < 0 ? 1 : 0;
+        }
+        if (a == "--charmaker-audit") {   // charmaker (testing / research): the skeleton families, then quit
+            hotd::CreatureAnimations anim;
+            std::string err;
+            if (!anim.load(next(), err)) { std::fprintf(stderr, "--charmaker-audit <regions>: %s\n", err.c_str()); return 1; }
+            std::fputs(hotd::game::charmaker::audit(anim).c_str(), stdout);
+            return 0;
+        }
+        if (a == "--export-all") { exportAllOpt = next(); continue; }   // modkit: models (glTF + OBJ), textures, sounds, songs: docs/modding.md
+        if (a == "--export-hud") { exportHudOpt = next(); continue; }   // hudmods: the 2D sprites alone (docs/modding.md "Custom HUDs")
+        if (a == "--models") exportAllModelsOpt = i + 1 < argc ? argv[i + 1] : "";
         // subs (docs/subtitles.md): --subtitles off|original|custom, --subtitle-size <percent>: Gameplay > Subtitles / Subtitle Size for this run
+        if (a == "--warm-shaders") return shaderwarm::child(next());   // (render/shader_warm.h: the game's own hidden copy)
         if (a == "--subtitles") { gSubsModeOpt = subs::modeParse(next()); continue; }
         if (a == "--subtitle-size") { gSubsSizeOpt = std::atoi(next().c_str()); continue; }
         if (a == "--totd-practice-test") { gTotdPracticeTest = next(); continue; }   // totdpacks (testing): packs | misses
@@ -5290,6 +5973,7 @@ int main(int argc, char* argv[])
         if (a == "--start-lives") { startLivesOpt = std::atoi(next().c_str()); continue; }   // GitHub #30
         if (a == "--max-lives") { maxLivesOpt = std::atoi(next().c_str()); continue; }
         if (a == "--chapter-retry") { chapterRetryOpt = 1; continue; }   // GitHub #5 (launcher.ini chapterretry=1)
+        if (a == "--autoplay") { autoPlayOpt = true; continue; }   // GitHub #114: straight into Arcade at launch (launcher.ini autoplay=1)
         if (a == "--solo-seat") { soloSeatOpt = std::atoi(next().c_str()) == 2 ? 1 : 0; continue; }   // GitHub #29: 1 / 2
         if (a == "--gamma") {
             const std::string v = next();
@@ -5299,6 +5983,7 @@ int main(int argc, char* argv[])
         }
         if (a == "--black-level") { blackLevelOpt = std::clamp(std::atoi(next().c_str()), int(kBlackMin), int(kBlackMax)); continue; }   // (bugs4, #23)
         if (a == "--vrr") { vrrOpt = std::atoi(next().c_str()) != 0 ? 1 : 0; continue; }   // (bugs4, #20)
+        if (a == "--blink-smoothing") { blinkOpt = std::atoi(next().c_str()) != 0 ? 1 : 0; continue; }   // (flicker2)
         if (a == "--menu-gamma") {   // polish: Menu Gamma (the menus, the Gallery, the front-end screens)
             const std::string v = next();
             menuGammaOpt = gammaParse(v.c_str());
@@ -5383,6 +6068,7 @@ int main(int argc, char* argv[])
             continue;
         }
 #endif
+        if (a == "--shot-damage") { gShotDamage = std::clamp(std::atoi(next().c_str()), port::kShotDamageMin, port::kShotDamageMax); continue; }   // GitHub #65
         if (a == "--survival" || a == "--survival-test") {   // Survival Mode (game/survival.h): an arena (word or 1-based number)
             if (a == "--survival-test") {   // the self-test: N waves, headless, the autofire, lives kept, muted
                 gSurvivalTest = std::max(1, std::atoi(next().c_str()));
@@ -5395,6 +6081,10 @@ int main(int argc, char* argv[])
             const std::string v = next();
             gAutofireQuiet = true;   // (--autofire in Survival, the balance runs: no line per shot)
             gSurvivalArena = game::survivalArenaParse(v);
+            if (gSurvivalArena < 0 && !v.empty() && !std::isdigit(uint8_t(v[0]))) {   // (survmenu: maybe a custom arena's folder name: checked after the mods are on)
+                gSurvivalArenaWord = v;
+                gSurvivalArena = 0;
+            } else
             if (gSurvivalArena < 0 || gSurvivalArena >= survivalArenaCount()) {
                 gSurvivalArena = -1;
                 std::fprintf(stderr, "--survival %s: one of", v.c_str());
@@ -5404,7 +6094,7 @@ int main(int argc, char* argv[])
             }
             continue;
         }
-        if (a == "--survival-seed") { gSurvivalSeed = uint32_t(std::strtoul(next().c_str(), nullptr, 0)); continue; }
+        if (a == "--survival-seed") { gSurvivalSeed = uint32_t(std::strtoul(next().c_str(), nullptr, 0)), gSurvivalSeedGiven = true; continue; }
         if (a == "--survival-smg-wave") { gSurvivalSmgWave = std::max(0, std::atoi(next().c_str())); continue; }
         // weapons (game/weapons.h, testing): every weapon free from round N; each seat switches weapon every 300 frames
         if (a == "--survival-weapons-wave") { gSurvivalWeaponsWave = std::max(0, std::atoi(next().c_str())); continue; }
@@ -5421,6 +6111,13 @@ int main(int argc, char* argv[])
         if (a == "--board-wav") { for (std::string& s : boardWav) s = next(); continue; }
         if (a == "--diff-replay") {   // (its own if: the chain below is at the compiler's nesting limit)
             diffReplayDir = next();
+            continue;
+        }
+        if (a == "--scene" || a == "--scene-standins" || a == "--scene-menu" || a == "--scene-font") {   // recap: a scene mod played headless (its own if: the nesting limit)
+            if (a == "--scene") sceneOpt = next();
+            else if (a == "--scene-menu") sceneMenuOpt = true;
+            else if (a == "--scene-font") sceneFontOpt = next();
+            else sceneStandInsOpt = true;
             continue;
         }
         if (a == "--gl-check")   // compat: the graphics test (glCheck)
@@ -5549,7 +6246,10 @@ int main(int argc, char* argv[])
             { if (a == "--pc-mode") gPcMode = 1; else gPcFreePlay = true; }
         else if (a == "--pc-char") {   // --pc-char 2,0 : the seats' PC Mode characters (implies --pc-mode)
             std::stringstream ss(next()); std::string t; int k = 0;
-            while (std::getline(ss, t, ',') && k < 4) gPcChars[k++] = std::clamp(std::atoi(t.c_str()), 0, port::Game<port::A>::kPmCharCount - 1);   // (pmextra: 7..19 the extras)
+            while (std::getline(ss, t, ',') && k < 4) {
+                const int c = std::atoi(t.c_str());   // (a Character Creator character too: 60 + its place, as the menus' picks)
+                gPcChars[k++] = port::Game<port::A>::pm_custom(c) || port::Game<port::A>::pm_known(c) ? c : std::clamp(c, 0, port::Game<port::A>::kPmCharCount - 1);
+            }   // (pmextra: 7..19 the extras)
             gPcMode = 1;
         }
         else if (a == "--seat-bot") {   // computer teammate: P:L (player 2-4, level 1 easy .. 3 hard, 4 expert; 0 human)
@@ -5595,7 +6295,7 @@ int main(int argc, char* argv[])
         }
         else if (a == "--fullscreen") fullscreenOpt = 1;
         else if (a == "--windowed") fullscreenOpt = 0;
-        else if (a == "--aspect") { const std::string v = next(); aspectOpt = v == "4:3" ? 1 : v == "16:10" ? 2 : 0; }
+        else if (a == "--aspect") { const std::string v = next(); aspectOpt = v == "4:3" ? 1 : v == "16:10" ? 2 : v == "16:9" ? 3 : 0; }
         else if (a == "--no-music") musicOpt = 0;
         else if (a == "--menu-music") menuMusicOpt = game::menuSongOf(std::atoi(next().c_str())).track;
         else if (a == "--menu-style") menuStyleOpt = next() == "remake" ? 1 : 0;
@@ -5716,6 +6416,7 @@ int main(int argc, char* argv[])
         if (!loadSoundRoms("", boardWav[1], prog, samples, e)) { std::fprintf(stderr, "board wav: %s\n", e.c_str()); return 1; }
         audio::SoundBoard board;
         if (!board.load(prog, samples, e)) { std::fprintf(stderr, "board wav: %s\n", e.c_str()); return 1; }
+        if (const char* mg = std::getenv("HOTD_BOARD_MUSICGAIN")) board.setMusicGain(float(std::atof(mg)));   // (#120 test: the song's gain)
         std::vector<std::pair<size_t, uint32_t>> sends;   // (sample, code)
         for (size_t p = 0; p < boardWav[2].size();) {
             const size_t q = std::min(boardWav[2].find(',', p), boardWav[2].size());
@@ -5827,6 +6528,8 @@ int main(int argc, char* argv[])
                            !std::getenv("HOTD_ONLINE_TEST") && !std::getenv("HOTD_FS_LOG") &&
                            // (menuperf: the env-driven test runs never show a box either; the user saw one)
                            !std::getenv("HOTD_MENU_SHOT") && !std::getenv("HOTD_GALLERY_SHOT") && !std::getenv("HOTD_JUKEBOX_SHOT") &&
+                           !std::getenv("HOTD_MAKER_SHOT") &&
+                           !std::getenv("HOTD_CHARSEL_SHOT") &&
                            !std::getenv("HOTD_MENU_PERF_TOUR") && !std::getenv("HOTD_MENU_PERF") && !std::getenv("HOTD_SCENE_TEST") &&
                            !std::getenv("HOTD_STARTUP_TIME") && !std::getenv("HOTD_MENU_TYPE") && !std::getenv("HOTD_RES_LOG") &&
                            !std::getenv("HOTD_NET_KEYAIM_TEST") && !std::getenv("HOTD_NET_EDGE_TEST") && !std::getenv("HOTD_MENU_SEQ") && !std::getenv("HOTD_KEYS") &&
@@ -5852,8 +6555,10 @@ int main(int argc, char* argv[])
         gBossTimesFile = cache + "bosstimes.cfg";          // (or a test run naming the time: HOTD_BOSS_NAME)
     if (frames < 0 || std::getenv("HOTD_PM_NAME"))     // PC Mode's high scores (the PC's table 1): the same
         gPmScoresFile = cache + "pcmode_scores.txt";
+    gSurvivalFresh = (frames < 0 && !fire && gSurvivalTest <= 0 && inputTestFile.empty()) || game::survivalEnv("FRESH");   // (HOTD_SURVIVAL_FRESH=1: a test of it)
+    survivalFreshSeed();
     if (frames < 0 || game::survivalEnv("NAME")) {  // Survival Mode's table (game/survival.h): the same
-        gSurvivalScoresFile = cache + "survival_scores.txt";
+        gSurvivalScoresFile = cache + game::SurvivalScores::kFile;
     }
     // a test run without its own HOTD_PREF_DIR never writes the player's launcher.ini (a worker's test once did)
     if ((!std::getenv("HOTD_PREF_DIR") && (frames >= 0 || !inputTestFile.empty() || !frontendPng.empty() ||
@@ -5872,7 +6577,9 @@ int main(int argc, char* argv[])
         cfg = d;
         game::LaunchConfig::readOnly = true;
     }
-    // lang (translations, docs/translating.md): data\lang of the package (or the checkout); --lang for this run, else
+    game::zp::init(cache, game::LaunchConfig::readOnly);   // zombieplay: the unlock (any Chapter 4 finish; HOTD_UNLOCK_ALL for proof runs)
+    game::zp::unlockedFlag() = true;   // (user 2026-12-28: nothing is locked any more)
+    // lang (translations, docs/translating.md): languages\ of the package (or the checkout); --lang for this run, else
     // launcher.ini's lang=, else (not chosen yet, a player's run) Windows' UI language when there is a file for it
     {
         std::vector<std::string> dirs;
@@ -5881,6 +6588,8 @@ int main(int argc, char* argv[])
         const char* base = SDL_GetBasePath();
         dirs.push_back((std::filesystem::path(base ? base : ".") / ".." / "..").lexically_normal().string());
         lang::setDataDirs(dirs);
+        if (playerRun) lang::ensureCustomFolder();   // (modsfolder: languages\custom\, the players' own fixes that updates leave alone)
+        lang::setUserDir(cache + "languages");   // (modsfolder: the settings folder's languages\, the last place a language file is looked for)
         if (cfg.language.empty() && playerRun)
             if (const std::string pick = lang::autoPick(); !pick.empty()) {
                 cfg.language = pick;
@@ -5898,29 +6607,71 @@ int main(int argc, char* argv[])
     if (const std::string pk = packageFolder(); !pk.empty()) xhairDirs.push_back(pk + "/data/crosshairs");
     if (!root.empty()) xhairDirs.push_back(root + "/data/crosshairs");
     xhairDirs.push_back(cache + "crosshairs");
+    const size_t xhairOwn = xhairDirs.size();   // (h2front: the On mods' crosshairs folders come after them: applyMods)
     // texture packs (assets/mods.h, docs/mods.md): data\mods\<pack>\ of the package (or the checkout) and mods\ in the
     // settings folder. The active list (the renderer reads it when a chapter's models are uploaded): --no-mods none,
     // --mod only those (in the given order), else launcher.ini's mods= order, then the packs it does not know yet (on),
     // without modsoff=. Visual only: netplay peers may use different packs
-    std::vector<std::string> modDirs;
-    if (!modsDirOpt.empty()) modDirs.push_back(modsDirOpt);
-    if (const std::string pk = packageFolder(); !pk.empty()) modDirs.push_back(pk + "/data/mods");
-    if (!root.empty()) modDirs.push_back(root + "/data/mods");
-    modDirs.push_back(cache + "mods");
+    // modsfolder (docs/modding.md "The mods folder"): the game folder's mods\<category>\<mod>\ first (the package's, the checkout's),
+    // then the old places (data\mods of the package / checkout, the settings folder's mods\), all still read; --mods-dir first of all.
+    // When two folders hold a mod of the same name, the first one found wins
+    std::vector<ModRoot> modDirs;
+    if (!modsDirOpt.empty()) modDirs.push_back({modsDirOpt, false});
+    for (const std::string& g : gameFolders(root)) modDirs.push_back({g + "/mods", true});
+    for (const std::string& g : gameFolders(root)) modDirs.push_back({g + "/data/mods", false});
+    modDirs.push_back({cache + "mods", false});
     // mods (docs/modding.md): every folder's mod.ini (type textures: a texture pack; ragdoll: the built-in Ragdoll mod,
     // which findMods adds when no folder holds it). Off by default where its mod.ini says so (the Ragdoll mod)
+    const Uint64 modScanT0 = SDL_GetPerformanceCounter();
+    setModGameVersion(HOTD_VERSION);   // (compat: a mod's game = newer than this: it stays off)
     std::vector<ModPack> allPacks = findMods(modDirs);
+    SDL_Log("[mods] scan: %.2f ms (%zu mods)", double(SDL_GetPerformanceCounter() - modScanT0) * 1000.0 / double(SDL_GetPerformanceFrequency()), allPacks.size());
     // the mods in the Mods page's order (on ones by priority first, then the others) and whether each is on
-    auto packOrder = [&](const game::LaunchConfig& c) { return game::modOrder(c, allPacks); };
-    auto applyMods = [&](const game::LaunchConfig& c) {
+    // (compat / packuses, game/mod_rules.h: as the game uses them: the On packs' [uses], incompatible and held-off mods off)
+    auto packOrder = [&](const game::LaunchConfig& c) { return game::modsInEffect(c, allPacks); };
+    auto applyMods = [&](game::LaunchConfig& own) {
+        game::LaunchConfig c = game::modsWithPackUses(own, allPacks);   // (packuses: the On packs' [uses] over the player's own)
         std::vector<ModPack> act;
         if (noModsOpt) {
         } else if (!modOpts.empty()) {
             for (const std::string& id : modOpts) {
                 bool found = false;
                 for (const ModPack& p : allPacks)
-                    if (SDL_strcasecmp(p.id.c_str(), id.c_str()) == 0) { act.push_back(p); found = true; }
-                if (!found) std::fprintf(stderr, "--mod %s: no such mod in data\\mods or the settings folder's mods\n", id.c_str());
+                    if (SDL_strcasecmp(p.id.c_str(), id.c_str()) == 0) {
+                        act.push_back(p);
+                        found = true;
+                        if (p.type == "pack" && !p.uses.empty()) {   // (--mod <pack>: its [uses] too, as the Mods page: the game's own mods + settings)
+                            c = game::modsWithForcedPack(c, allPacks, p.id);
+                            const auto eff = game::modsInEffect(c, allPacks);
+                            for (const std::string& uid : game::packUsesMods(p, allPacks))
+                                for (const auto& [m, mon] : eff)
+                                    if (m->id == uid && mon && game::packUsePartOn(c, p, uid) &&
+                                        std::none_of(act.begin(), act.end(), [&](const ModPack& a) { return a.id == uid; }))
+                                        act.push_back(*m);
+                        }
+                        for (const std::string& mid : p.members)   // (modsfolder: --mod <pack>: its members too)
+                            for (const ModPack& m : allPacks)
+                                if (m.id == mid) {
+                                    bool chosen = true;   // (a choice group's member: only the chosen option, as the Mods page)
+                                    for (const ModPack::Choice& ch : p.choices)
+                                        if (std::find(ch.optionIds.begin(), ch.optionIds.end(), m.id) != ch.optionIds.end()) {
+                                            std::string pick = game::packChoiceId(c, p, ch);
+                                            const std::string pre = p.id + "." + ch.key + "=";   // --mod-set <pack>.choice.<name>=<option>
+                                            for (const std::string& o : modSetOpts)
+                                                if (o.rfind(pre, 0) == 0)
+                                                    for (size_t i = 0; i < ch.optionIds.size(); ++i) {
+                                                        const std::string v = o.substr(pre.size());
+                                                        if (v == ch.optionNames[i] || (!ch.optionIds[i].empty() && (v == ch.optionIds[i] || p.id + "/" + v == ch.optionIds[i])) ||
+                                                            (ch.optionIds[i].empty() && (v == "none" || v == "None")))
+                                                            pick = ch.optionIds[i];
+                                                    }
+                                            chosen = pick == m.id;
+                                            break;
+                                        }
+                                    if (chosen) act.push_back(m);
+                                }
+                    }
+                if (!found) std::fprintf(stderr, "--mod %s: no such mod in the mods folder, data\\mods or the settings folder's mods\n", id.c_str());
             }
         } else {
             for (const auto& [p, on] : packOrder(c))
@@ -5930,11 +6681,13 @@ int main(int argc, char* argv[])
         // first, over every other pack, while that language is on
         if (!noModsOpt && lang::active()) {
             std::vector<std::string> langDirs;
-            for (const std::string& d : modDirs) langDirs.push_back(d + "/lang/" + lang::code());
+            for (const ModRoot& d : modDirs)
+                if (!d.categorized) langDirs.push_back(d.path + "/lang/" + lang::code());
             std::vector<ModPack> lp = findModPacks(langDirs);
             for (ModPack& p : lp) p.id = "lang/" + lang::code() + "/" + p.id;
             act.insert(act.begin(), lp.begin(), lp.end());
         }
+        const std::vector<ModPack> cast = noModsOpt || !modOpts.empty() ? std::vector<ModPack>{} : castOf(allPacks, act);
         std::string names;
         for (const ModPack& p : act) names += (names.empty() ? "" : ", ") + p.id;
         SDL_Log("[mods] %zu mod(s) found, active: %s", allPacks.size(), names.empty() ? "none" : names.c_str());
@@ -5943,6 +6696,31 @@ int main(int argc, char* argv[])
             for (const ModPack& p : act)
                 if (!p.builtin && !p.dir.empty()) subDirs.push_back(p.dir);
             subs::setModDirs(subDirs);
+            std::string subFont;   // subfont (docs/modding/fonts.md "Subtitle font"): the highest On mod's [font] subtitles
+            for (const ModPack& p : act)
+                if (!p.subtitleFont.empty()) { subFont = p.subtitleFont; break; }
+            subs::setModFont(subFont);
+        }
+        {   // (docs/modding/packs.md "Chapter cards"): the highest On mod's cards folder
+            std::string cardDir;
+            for (const ModPack& p : act)
+                if (std::error_code ec; !p.builtin && !p.dir.empty() &&
+                                        std::filesystem::is_regular_file(std::filesystem::path(p.dir) / "cards" / "cards.ini", ec)) {
+                    cardDir = p.dir;
+                    break;
+                }
+            game::packcards::setDir(cardDir);
+        }
+        {   // modkit (docs/modding.md "Folder layout"): the On mods' sounds\, music\ and weapons\ folders (the highest mod first)
+            const std::vector<std::string> audioDirs = modAudioDirsOf(act);   // (launchqa #L4: never a pack's own folder)
+            std::vector<std::string> referenced;   // the cries a [character] names (hurt_sound / death_sound)
+            for (const ModPack& p : act)
+                for (const ModPack::CharDef& c : p.chars) {
+                    referenced.insert(referenced.end(), c.hurt.begin(), c.hurt.end());
+                    if (!c.death.empty()) referenced.push_back(c.death);
+                    if (!c.fall.empty()) referenced.push_back(c.fall);
+                }
+            setModAudioDirs(audioDirs, referenced);
         }
         // the code mods (game/ragdoll.h): on with their settings (launcher.ini modset.<mod>.<key>=, --mod-set; else
         // the mod.ini defaults); the texture packs to the renderer
@@ -5966,13 +6744,27 @@ int main(int argc, char* argv[])
         std::map<std::string, std::string> ragdollValues, rainbowValues, bigHeadValues;
         const bool ragdollOn = codeMod("ragdoll", ragdollValues);
         game::ragdollConfigure(ragdollOn, ragdollValues);
-        const bool rainbowOn = codeMod("rainbowblood", rainbowValues);
+        const bool rainbowMod = codeMod("rainbowblood", rainbowValues);
+        bool rainbowOn = rainbowMod, rainbowImages = rainbowMod;
+        if (!rainbowMod)   // a pack's own Rainbow (game/pack_blood.h): the same mod, its settings kept with the pack
+            for (const ModPack& p : act) {
+                if (p.type != "pack" || !(p.blood[0].have || p.blood[1].have)) continue;
+                const game::packblood::Rainbow r = game::packblood::rainbowOf(c, p.id);
+                rainbowOn = r.on, rainbowImages = r.images, rainbowValues = r.values;
+                break;
+            }
         game::rainbowBloodConfigure(rainbowOn, rainbowValues);
+        const bool rainbowBlood = game::rainbowBloodSettings().blood();   // (its Blood row; the menu, the HUD have their own)
         const bool bigHeadOn = codeMod("bighead", bigHeadValues);
         game::bigHeadConfigure(bigHeadOn, bigHeadValues);
         std::map<std::string, std::string> hermitHeadValues;   // (the Hermit Fly Head Mod, user 2026-11-09)
         game::hermitHeadConfigure(codeMod("hermithead", hermitHeadValues), hermitHeadValues);
-        game::magicianAfterimageConfigure(rainbowOn, rainbowValues);   // (GitHub #54: the Magician's afterimages, Rainbow Blood's)
+        std::map<std::string, std::string> hotd2fxValues;   // (hotd2fx: the HOTD2 Effects mod, game/hotd2fx.h)
+        game::hotd2fxConfigure(codeMod("hotd2effects", hotd2fxValues), hotd2fxValues);
+        std::map<std::string, std::string> staysValues;   // (Bodies Stay, game/bodies_stay.h)
+        const bool staysOn = codeMod("bodiesstay", staysValues);
+        game::bodiesStayConfigure(staysOn, staysValues);
+        game::magicianAfterimageConfigure(rainbowImages, rainbowValues);   // (GitHub #54: the Magician's afterimages, Rainbow Blood's)
         // menu141 (GitHub #83, docs/modding.md "Splash screens"): the highest On splash screen mod's folder (the boot's
         // splash takes its pictures: gSplashModDir)
         gSplashModDir.clear();
@@ -5981,10 +6773,135 @@ int main(int argc, char* argv[])
                 gSplashModDir = p.dir;
                 break;
             }
+        {   // survmenu (docs/modding.md "Custom Survival arenas"): the On arena mods' arenas, the Survival menu's Custom tab
+            std::vector<std::string> arenaDirs;
+            for (const ModPack& p : act)
+                if (p.type == "arena" && !p.dir.empty()) arenaDirs.push_back(p.dir);
+            const std::string said = game::survivalSetCustomArenas(arenaDirs);
+            if (!said.empty()) std::fprintf(stderr, "%s", said.c_str());
+        }
+        game::setSceneChoices(act);   // recap (docs/modding/scenes.md): the On scene mods offered as the intro / the menu's background
+        {   // charmaker (docs/modding.md "Characters"): the player's characters (settings folder's characters\) and the On
+            // character mods' (type = character: their .ini files, read-only), Character Select's names after them
+            std::vector<std::pair<std::string, std::string>> charDirs;
+            for (const ModPack& p : act)
+                if (p.type == "character" && !p.dir.empty()) charDirs.push_back({p.name.empty() ? p.id : p.name, p.dir});
+            game::charmaker::loadLibrary(cacheDir(), charDirs);
+            std::vector<ModPack> named = act;   // (the Off HOTD2 pack's characters too)
+            named.insert(named.end(), cast.begin(), cast.end());
+            game::modchars::load(named);   // rigchars: the On rig mods' [character]s after them (docs/rigged_characters.md)
+            game::charmaker::syncCharacterTable(true);
+        }
+        {   // modsfolder (docs/modding.md "The mods log"): mods.log in the settings folder: every mod, what it changes, its problems
+            modlog::setKnownMods(allPacks);
+            std::vector<std::pair<const ModPack*, bool>> ord = packOrder(c);
+            for (auto& [p, on] : ord) {
+                on = false;
+                for (const ModPack& q : act) on |= q.id == p->id;
+            }
+            std::vector<ModPack> snap;   // (the log's copies: with each pack's choices)
+            snap.reserve(ord.size());
+            for (const auto& [p, on] : ord) {
+                snap.push_back(*p);
+                if (p->type == "pack") snap.back().choiceLog = game::packChoiceLines(c, *p);
+                snap.back().ruleLog = game::modRuleLines(own, allPacks, *p);   // (compat: held off, requires ...)
+            }
+            for (size_t i = 0; i < ord.size(); ++i) ord[i].first = &snap[i];
+            modlog::setSnapshot(cache, ord, lang::report());
+        }
+        {   // packblood (docs/modding/packs.md "Blood colors"): the On pack's Creature Blood / Player Blood; the Rainbow
+            // Blood mod, when the player has it on, replaces both as it replaces the Blood Color
+            game::LaunchConfig picks = c;
+            for (const std::string& o : modSetOpts)
+                if (const size_t eq = o.find('='); eq != std::string::npos) picks.modSettings[o.substr(0, eq)] = o.substr(eq + 1);
+            namespace pb = game::packblood;
+            pb::creature() = rainbowBlood ? pb::Pick{} : pb::pickAmong(picks, act, pb::kCreature);
+            pb::player() = rainbowBlood ? pb::Pick{} : pb::pickAmong(picks, act, pb::kPlayer);
+        }
+        std::string bloodPack;   // (whose creatures bleed that Creature Blood: game/body_blood.h)
+        if (game::packblood::creature().on)
+            for (const ModPack& p : act)
+                if (p.type == "pack" && p.blood[game::packblood::kCreature].have) { bloodPack = p.id; break; }
+        std::set<std::string> hotd2Mods;   // (asked before the characters, who say so, are taken out)
+        for (const ModPack& p : act)
+            if (modIsHotd2(p, act)) hotd2Mods.insert(p.id);
         act.erase(std::remove_if(act.begin(), act.end(), [](const ModPack& p) { return p.type != "textures"; }), act.end());
+        {   // zombielook (game/zombie_looks.h): the On mix_looks mod's creatures, and the pack page's pick for them
+            namespace zl = game::zombielooks;
+            zl::Config z;
+            for (const ModPack& p : act) {
+                if (!p.mixLooks || p.parent.empty()) continue;
+                const std::string key = p.parent + ".zombies";
+                std::string v;
+                if (auto it = c.modSettings.find(key); it != c.modSettings.end()) v = it->second;
+                for (const std::string& o : modSetOpts)
+                    if (o.rfind(key + "=", 0) == 0) v = o.substr(key.size() + 1);
+                z.look = zl::parseLook(v);
+                for (const ModPack::RigRepl& rg : p.rigs)
+                    for (const std::string& n : rg.replaces)
+                        for (int t : game::rigTypesOf(n)) z.types.insert(t);
+                for (const std::string& n : p.wholeTypes)
+                    for (int t : game::rigTypesOf(n)) z.types.insert(t), z.wholeTypes.insert(t);
+                for (const ModPack::ModelRepl& m : p.modelRepls) z.models.insert(m.id);
+                for (const ModPack& q : allPacks)
+                    if (q.id == p.parent) z.packDir = q.dir;
+                break;
+            }
+            // (the players' HOTD1 characters keep HOTD1's own parts: every one a HOTD2 pack replaces, not its gun)
+            for (const ModPack& p : act)
+                if (hotd2Mods.count(p.id) && std::none_of(p.modelRepls.begin(), p.modelRepls.end(), [](const ModPack::ModelRepl& m) { return m.id == kGunOnlyKey; }))
+                    for (const ModPack::ModelRepl& m : p.modelRepls) z.models.insert(m.id);
+            zl::configure(std::move(z));
+        }
+        act.insert(act.end(), cast.begin(), cast.end());
+        {   // menulag (2026-12-22): the On mods' rig files, read ahead by every view's prepare (its worker): the [rig]s (the
+            // picked characters' few are read when the game starts)
+            std::vector<rig::RigFileJob> warm;
+            for (const ModPack& p : act)
+                for (const ModPack::RigRepl& rg : p.rigs) warm.push_back({rg.file, rg.attach});
+            rig::setRigWarmList(std::move(warm));
+            std::vector<std::string> models;
+            for (const ModPack& p : act) {
+                for (const ModPack::ModelRepl& m : p.modelRepls)
+                    if (!m.file.empty()) models.push_back(m.file);
+                for (const auto& [oid, file] : p.objs) models.push_back(file);
+            }
+            setModelWarmList(std::move(models));
+            std::vector<int> types;
+            bool anyRig = false;
+            for (const ModPack& p : act)
+                for (const ModPack::RigRepl& rg : p.rigs) {
+                    anyRig = true;
+                    for (const std::string& n : rg.replaces)
+                        for (int t : game::rigTypesOf(n)) types.push_back(t);
+                }
+            if (anyRig || std::any_of(act.begin(), act.end(), [](const ModPack& p) { return !p.chars.empty(); }))
+                for (const char* n : {"rogan", "g"})
+                    for (int t : game::rigTypesOf(n)) types.push_back(t);
+            game::setRigWarmTypes(std::move(types));
+        }
         texturePacks().setActive(std::move(act));
+        {   // h2front (game/mod_sights.h): the On mods' crosshairs in the Crosshair list, and a mod's default one over the players'
+            xhairDirs.resize(xhairOwn);
+            for (const std::string& d : game::modSightDirs(texturePacks().active())) xhairDirs.push_back(d);
+            std::string mod, set;
+            game::modSightOf(texturePacks().active(), mod, set);
+            game::modSightsApply(own.modSights, own.sights, mod, set);
+            if (!mod.empty()) modlog::noteStr("mods: " + mod + ": crosshair " + set + ": every player's while the mod is On (a player's own later pick wins)");
+        }
+        game::galleryRegisterMods(game::rigTypesOf);   // gallery3: the On mods' HOTD2 entries (franchise = HOTD2) in the Gallery's HOTD2 section
+        game::bodyblood::setMods(texturePacks().active(), game::rigTypesOf, bloodPack);
     };
     applyMods(cfg);
+    if (!gSurvivalArenaWord.empty()) {   // survmenu: --survival <a custom arena's folder name> (its mod on: --mod <name>)
+        gSurvivalArena = game::survivalArenaParse(gSurvivalArenaWord);
+        if (gSurvivalArena < 0 || gSurvivalArena >= survivalArenaCount()) {
+            std::fprintf(stderr, "--survival %s: one of", gSurvivalArenaWord.c_str());
+            for (int i = 0; i < survivalArenaCount(); ++i) std::fprintf(stderr, " %s", game::survivalArenas()[size_t(i)].key);
+            std::fprintf(stderr, " (a custom arena needs its mod on: --mod <name>)\n");
+            return 1;
+        }
+    }
     // a portable package finds the player's own files in its data\ by itself (what Play.bat did, in the same order),
     // so Steam or a shortcut can start bin\hotd.exe directly (user, 2026-10-17): arcade = data\hotd.zip, else the first
     // data\arcade\*.zip; PC = data\pc with THOTD.EXE, else a folder one down with it, else the first data\pc\*.zip.
@@ -6038,7 +6955,7 @@ int main(int argc, char* argv[])
     if (!arcade.empty()) cfg.arcade = arcade;
     if (!pcRoot.empty()) cfg.pc = pcRoot;
     if (models >= 0) cfg.models = models;
-    if (soundOpt >= 0) cfg.sound = soundOpt;
+    if (soundOpt >= 0) cfg.musicSource = cfg.sfxSource = soundOpt;
     if (players > 0) cfg.players = players;
     if (gTotdTest && frames < 0)   // --totd-test: headless, Chapter 1's length and some
         frames = 40000;
@@ -6070,6 +6987,12 @@ int main(int argc, char* argv[])
         std::fill(gCharPick, gCharPick + 4, 0);
     if (!castOpt && !gScene.castFrom(cfg.sceneCast))   // actors2: the viewer's Actors as last picked (scenecast=)
         gScene.castReset();
+    // aspect169 (user 2026-12-17, after #122): a new install (no launcher.ini yet) starts at 16:9 (side bars on an
+    // ultrawide, the same picture as Fill on 16:9 and narrower screens); saved choices stay, and test / automated runs
+    // keep the struct's default (Fill), which their checks expect
+    if (!cfgExisted && frames < 0 && inputTestFile.empty() && frontendPng.empty() && shotAt.empty() &&
+        checkpoints.empty() && !autoStart && !renderHeadless && !game::LaunchConfig::readOnly)
+        cfg.aspect = 3;
     if (aspectOpt >= 0) cfg.aspect = aspectOpt;
     if (widen2dOpt >= 0) cfg.widen2d = widen2dOpt;
     if (musicOpt >= 0) cfg.music = false;
@@ -6077,7 +7000,7 @@ int main(int argc, char* argv[])
     if (gVoiceOpt >= 0) cfg.voice = gVoiceOpt;
     if (gReloadVoiceOpt >= 0) cfg.reloadVoice = gReloadVoiceOpt != 0;
     if (!gSpanishPcOpt.empty()) cfg.spanishPc = gSpanishPcOpt;
-    if (menuMusicOpt >= 0) cfg.menuMusic = menuMusicOpt;
+    if (menuMusicOpt >= 0) cfg.menuMusic = menuMusicOpt, cfg.songPick[game::kMenuSongSlot].clear();
     if (menuStyleOpt >= 0) cfg.menuStyle = menuStyleOpt;
     if (liveBgOpt >= 0) cfg.liveBackground = liveBgOpt;
     if (musicVolOpt >= 0) cfg.musicVolume = musicVolOpt;
@@ -6102,6 +7025,7 @@ int main(int argc, char* argv[])
     if (gMixedPcOpt >= 0) cfg.mixedPc = gMixedPcOpt;   // (mixmodels)
     if (gMixExtrasOpt >= 0) cfg.mixExtras = gMixExtrasOpt != 0;
     if (gPcRendererOpt >= 0) cfg.pcRenderer = gPcRendererOpt;
+    game::GameView::setPcDirectTextures(cfg.pcRenderer == 1);   // #103 (3): Direct3D's 16-bit PC textures
     if (gameTextOpt >= 0) cfg.gameText = gameTextOpt;
     if (gameSpeedOpt >= 0) cfg.gameSpeed = gameSpeedOpt == 2 ? -1 : gameSpeedOpt;
     if (frameRateOpt >= -1) cfg.frameRate = frameRateOpt;
@@ -6136,6 +7060,7 @@ int main(int argc, char* argv[])
     if (menuGammaOpt > 0) cfg.menuGamma = menuGammaOpt;
     if (blackLevelOpt >= 0) cfg.blackLevel = blackLevelOpt;   // (bugs4, #23)
     if (vrrOpt >= 0) cfg.vrr = vrrOpt != 0;                   // (bugs4, #20)
+    if (blinkOpt >= 0) cfg.blinkSmooth = blinkOpt != 0;       // (flicker2)
     setGamma100(cfg.gamma);
     setBlackLevel(cfg.blackLevel);
     util::borderlessExact() = cfg.vrr;   // bugs4 (#20): the start's Borderless exactly the display with VRR on
@@ -6165,9 +7090,20 @@ int main(int argc, char* argv[])
     // PcConfig::kBloodCustom | 0xRRGGBB
     // texture packs: a pack's [recolour] blood = #RRGGBB takes the custom path while the setting is Red (the default),
     // display only (the game logic keeps red)
-    auto bloodOf = [](const game::LaunchConfig& c) {
+    // ownBloodOf: the Blood Color option (the frame's color: HOTD1's creatures; a pack's bleed their own, game/body_blood.h)
+    auto ownBloodOf = [](const game::LaunchConfig& c) {
         if (c.blood == 0 && texturePacks().bloodRgb() >= 0) return PcConfig::kBloodCustom | texturePacks().bloodRgb();
         return c.blood == 5 ? (PcConfig::kBloodCustom | (c.bloodRgb & 0xFFFFFF)) : c.blood;
+    };
+    auto bloodOf = [&](const game::LaunchConfig& c) {
+        game::bodyblood::setOptionPicked(c.blood != 0);
+        const int own = ownBloodOf(c);
+        game::bodyblood::setHotd1Color((own & PcConfig::kBloodCustom) ? own & 0xFFFFFF : game::charmaker::bloodPreset(own));
+        game::bloodwounds::drawn() = game::bloodwounds::on(c);
+        // a pack's Creature Blood on: the game logic keeps red (settings.bloodColor 0), so a preset color is drawn as a custom one
+        // (so is one whose wounds take it: game/blood_wounds.h)
+        if ((game::packblood::creature().on || game::bloodwounds::asCustom(c)) && own > 0 && !(own & PcConfig::kBloodCustom)) return PcConfig::kBloodCustom | game::charmaker::bloodPreset(own);
+        return own;
     };
     auto viewBlood = [&]() { return bloodOf(cfg); };
     if (strict) cfg.cuts = false;
@@ -6335,6 +7271,126 @@ int main(int argc, char* argv[])
         return true;
     };
 
+    // recap (docs/modding/scenes.md): hotd --scene <mod folder> [--scene-standins] --shot-at N ... --shot-dir <folder>
+    if (!sceneOpt.empty()) {
+        game::SceneCliArgs sa;
+        sa.modDir = sceneOpt, sa.width = w, sa.height = h, sa.shotAt = shotAt;
+        if (!shotDir.empty()) sa.shotDir = shotDir;
+        sa.renderer = cfg.renderer;
+        sa.options.standIns = sceneStandInsOpt;
+        sa.options.background = sceneMenuOpt;
+        sa.subtitleFont = sceneFontOpt;
+        std::string e;
+        if (arcadeRegions(e)) sa.options.paths.regions = regions, sa.options.paths.dumps = dumps, sa.options.paths.texsets = texsets;
+        sa.options.paths.pc = cfg.pc, sa.options.paths.blood = bloodOf(cfg), sa.options.paths.preferPc = cfg.models == 1;
+        return game::sceneCli(sa);
+    }
+
+    // hudmods (docs/modding.md "Custom HUDs"): hotd --export-hud <folder> [--models arcade|pc]: the 2D sprites alone (what --export-all
+    // writes into hud\), from the player's own files
+    if (!exportHudOpt.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code fec;
+        fs::create_directories(exportHudOpt, fec);
+        const bool doArcade = exportAllModelsOpt != "pc", doPc = exportAllModelsOpt != "arcade" && !cfg.pc.empty();
+        std::string e;
+        std::vector<std::string> hIndex;
+        int n[2] = {0, 0};
+        const bool arcadeOk = doArcade && arcadeRegions(e);
+        if (doArcade && !arcadeOk) std::fprintf(stderr, "export-hud: arcade skipped (%s)\n", e.c_str());
+        for (int src = 0; src < 2; ++src) {
+            if (src == 0 ? !arcadeOk : !doPc) continue;
+            std::string e2;
+            const int nh = game::hudmods::exportHudSprites(exportHudOpt, src, regions, cfg.pc, hIndex, e2);
+            if (nh < 0) std::fprintf(stderr, "export-hud: %s: %s\n", src ? "PC" : "arcade", e2.c_str());
+            else n[src] = nh;
+        }
+        {
+            std::ofstream f(fs::path(exportHudOpt) / "hud_index.tsv");
+            f << "model source\tHUD id\tfile (in <arcade|pc>\\)\tsize\n";
+            for (const std::string& r : hIndex) f << r << "\n";
+        }
+        std::printf("export-hud: %s\\\n  arcade: %d sprites\n  pc:     %d sprites\n  hud_index.tsv written\n", exportHudOpt.c_str(), n[0], n[1]);
+        return n[0] + n[1] > 0 ? 0 : 1;
+    }
+    // modkit (docs/modding.md "Exporting everything"): hotd --export-all <folder> [--models arcade|pc]: the models as glTF + OBJ,
+    // the textures as PNG, the PC sounds as WAV and the songs' places, with index files and a README, from the player's own files
+    if (!exportAllOpt.empty()) {
+        namespace fs = std::filesystem;
+        const std::string& out = exportAllOpt;
+        std::error_code fec;
+        fs::create_directories(out, fec);
+        const bool doArcade = exportAllModelsOpt != "pc", doPc = exportAllModelsOpt != "arcade" && !cfg.pc.empty();
+        std::string e;
+        int nModels[2] = {0, 0}, nTex[2] = {0, 0}, nHud[2] = {0, 0}, nSounds = 0;
+        std::vector<std::string> mIndex, sIndex, songs, hIndex;
+        bool arcadeOk = doArcade && arcadeRegions(e);
+        if (doArcade && !arcadeOk) std::fprintf(stderr, "export-all: arcade skipped (%s)\n", e.c_str());
+        for (int src = 0; src < 2; ++src) {
+            if (src == 0 ? !arcadeOk : !doPc) continue;
+            std::string e2;
+            const int nm = exportAllModels((fs::path(out) / "models").string(), src, regions, cfg.pc, mIndex, e2);
+            if (nm < 0) { std::fprintf(stderr, "export-all: %s models: %s\n", src ? "PC" : "arcade", e2.c_str()); continue; }
+            nModels[src] = nm;
+            const int nt = exportTextures((fs::path(out) / "textures").string(), src, regions, cfg.pc, e2);
+            if (nt < 0) std::fprintf(stderr, "export-all: %s textures: %s\n", src ? "PC" : "arcade", e2.c_str());
+            else nTex[src] = nt;
+            // hudmods: every 2D sprite as hud\<arcade|pc>\<label>_<id>.png (the ids a mod's hud\ folder uses)
+            const int nh = game::hudmods::exportHudSprites((fs::path(out) / "hud").string(), src, regions, cfg.pc, hIndex, e2);
+            if (nh < 0) std::fprintf(stderr, "export-all: %s HUD sprites: %s\n", src ? "PC" : "arcade", e2.c_str());
+            else nHud[src] = nh;
+        }
+        if (!cfg.pc.empty()) {
+            game::Audio xa;
+            std::string e3;
+            if (xa.init(cfg.pc, false, e3)) {
+                xa.packageRoot = root;
+                xa.musicNumbering = cfg.musicNumbering;
+                nSounds = xa.exportSounds(out, sIndex, songs);
+            } else {
+                std::fprintf(stderr, "export-all: sounds: %s\n", e3.c_str());
+            }
+        }
+        auto writeTsv = [&](const char* name, const char* head, const std::vector<std::string>& rows) {
+            std::ofstream f(fs::path(out) / name);
+            f << head << "\n";
+            for (const std::string& r : rows) f << r << "\n";
+        };
+        writeTsv("models_index.tsv", "object ID (hex)\tname\tglTF (in models\\)\tOBJ (in models\\)\ttriangles\tfirst stage that has it", mIndex);
+        writeTsv("hud_index.tsv", "model source\tHUD id\tfile (in hud\\<arcade|pc>\\)\tsize", hIndex);
+        // rigswap (docs/rigged_characters.md): the people's and the zombies' skeletons (the game-ready templates) and
+        // their motions as glTF clips, from the arcade program's tables
+        int nRigs = 0;
+        if (arcadeOk) {
+            CreatureAnimations anim;
+            std::string e4;
+            std::vector<std::string> clipRows;
+            if (anim.load(regions, e4)) nRigs = rig::exportRigTemplates((fs::path(out) / "rigs").string(), anim, clipRows, e4);
+            if (!e4.empty()) std::fprintf(stderr, "export-all: rigs: %s\n", e4.c_str());
+            writeTsv("rigs_clips.tsv", "family\tclip (the developers' motion name)\tgame motion number\tframes (60 a second)\tseconds", clipRows);
+        }
+        writeTsv("sounds_index.tsv", "PC cue\tfile\twhat the cue plays\tseconds", sIndex);
+        writeTsv("music_index.tsv", "CD track (the number in music\\track<NN>.ogg)\tyour file\twhere it was found", songs);
+        {
+            std::ofstream f(fs::path(out) / "README.txt");
+            f << "HOTD ReWrithe export (hotd --export-all). Made from YOUR OWN game files.\n\n"
+                 "DO NOT SHARE anything in this folder: the models, pictures and sounds are the game's (Sega's), not yours.\n"
+                 "Share only what you made yourself (a mod made from your own work). docs/modding.md says how.\n\n"
+                 "models\\<arcade|pc>\\   every model as <name>_o<ID>.gltf (+ .bin, .png: Blender opens it) and .obj (+ .mtl). The ID at the end\n"
+                 "                    of the name is what a mod uses: put your edited file in your mod's models\\ keeping that ending.\n"
+                 "textures\\<arcade|pc>\\ every texture as <label>_<ID>.png; index.tsv lists them. Edit, put into your mod's textures\\.\n"
+                 "hud\\<arcade|pc>\\   every 2D sprite (the HUD's frames, bullets, torches, labels, cards) as <label>_<ID>.png; hud_index.tsv lists them. Edit, put into your mod's hud\\ (docs/modding.md \"Custom HUDs\").\n"
+                 "sounds\\            every PC cue's sound as cue<N>_<label>.wav (16-bit mono). Put your own cue<N>.wav (or .ogg) into your mod's sounds\\.\n"
+                 "music_index.tsv     the CD tracks the game found (your own rips); a mod's music\\track<NN>.ogg / .mp3 / .wav replaces track NN.\n"
+                 "rigs\\              people_ / zombies_skeleton.gltf: the game's skeletons with ReWrithe's standard bone names (skin your character\n"
+                 "                    to one: docs/rigged_characters.md); *_motions.gltf: the same with every motion as a clip (rigs_clips.tsv lists them).\n"
+                 "*_index.tsv         the IDs, what each is and where it is first used.\n\n"
+                 "Your mod's folder: mods\\<category>\\<your mod>\\ (category: textures, models, sounds, music, weapons, hud, maps, characters or gameplay) with models\\, textures\\, sounds\\, music\\, weapons\\ and an optional mod.ini (docs/modding.md).\n";
+        }
+        std::printf("export-all: %s\\\n  arcade: %d models (glTF + OBJ), %d textures, %d HUD sprites\n  pc:     %d models (glTF + OBJ), %d textures, %d HUD sprites\n  sounds: %d WAV files (sounds_index.tsv), %zu CD tracks found (music_index.tsv)\n  README.txt, models_index.tsv written\n  rigs:   %d skeleton families (rigs\\, rigs_clips.tsv)\n",
+                    out.c_str(), nModels[0], nTex[0], nHud[0], nModels[1], nTex[1], nHud[1], nSounds, songs.size(), nRigs);
+        return 0;
+    }
     // texture packs: hotd --export-textures <folder> [--models arcade|pc] (docs/mods.md), from the player's own files
     if (!exportTexOpt.empty()) {
         std::string e;
@@ -6398,7 +7454,7 @@ int main(int argc, char* argv[])
         ns.difficulty = uint8_t(std::clamp(c.difficulty, 0, 4));
         ns.lives = uint8_t(game::livesCodeValid(c.lives) ? c.lives : 9);   // (#30: a pair's code too)
         ns.blood = uint8_t(std::clamp(c.blood, 0, 5));
-        ns.sound = uint8_t(std::clamp(c.sound, 0, 2));
+        ns.sound = net::soundByte(std::clamp(c.musicSource, 0, 2), std::clamp(c.sfxSource, 0, 2));
         ns.livesKept = livesKept, ns.cuts = c.cuts, ns.defaultRoute = defaultRoute;
         ns.continueChapters = continueChapters, ns.chapterStart = chapterStart;
         ns.delay = uint8_t(netArgs.delay);   // 0: auto (hostStart picks it from the ping)
@@ -6415,6 +7471,7 @@ int main(int argc, char* argv[])
         // its launcher.ini), as whole percents (every PC the same steps)
         ns.boss4p = uint8_t(std::clamp(gBossStep >= 0 ? int(std::lround(gBossStep * 100.0f)) : c.boss4p, 0, 200));
         ns.enemy4p = uint8_t(std::clamp(gEnemyStep >= 0 ? int(std::lround(gEnemyStep * 100.0f)) : c.enemy4p, 0, 200));
+        ns.shotDamage = uint16_t(gShotDamage >= 0 ? gShotDamage : c.shotDamage);
         for (const auto& [key, v] : routeForce)
             if (key >= 0 && key < 1000 && v <= 2 && ns.routes.size() < 32)
                 ns.routes.push_back({uint16_t(key), v});
@@ -6463,10 +7520,12 @@ int main(int argc, char* argv[])
         c.players = ns.players, c.difficulty = ns.difficulty, c.lives = ns.lives;
         c.models = (ns.models & 0x80) ? 2 : ns.models;   // (mixmodels: Mixed, its rows)
         if (ns.models & 0x80) c.mixedPc = ns.models & game::kMixAll, c.mixExtras = (ns.models & 0x40) == 0;
-        c.blood = ns.blood, c.sound = ns.sound, c.cuts = ns.cuts != 0, c.gameSpeed = ns.gameSpeed, c.sonic = ns.sonic;
+        c.blood = ns.blood, c.musicSource = net::soundByteMusic(ns.sound), c.sfxSource = ns.sound % 3, c.cuts = ns.cuts != 0, c.gameSpeed = ns.gameSpeed, c.sonic = ns.sonic;
         c.autoReload = ns.autoReload != 0;
         c.gameText = ns.gameText;
         c.boss4p = ns.boss4p, c.enemy4p = ns.enemy4p;   // the host's 4P Boss Hit Points / 4P Enemy Toughness (protocol 14)
+        c.shotDamage = ns.shotDamage;                   // the host's Shot Damage (protocol 24)
+        gShotDamage = -1;
         gBossStep = gEnemyStep = -1.0f;                 // (this PC's --4p-boss-step / --4p-enemy-step: the host's instead)
         livesKept = ns.livesKept != 0, defaultRoute = ns.defaultRoute != 0, continueChapters = ns.continueChapters != 0;
         chapterStart = ns.chapterStart != 0;
@@ -6482,6 +7541,7 @@ int main(int argc, char* argv[])
         gPcMode = netSaved->pcMode;
         bossModeOpt = netSaved->bossMode;
         gSurvivalArena = netSaved->survivalArena, gSurvivalSeed = netSaved->survivalSeed, gSurvivalCap = netSaved->survivalCap;
+        survivalFreshSeed();   // (this PC may host the next game)
         gSurvivalCut = netSaved->survivalCut, gSurvivalSmgWave = netSaved->survivalSmgWave;
         gSurvivalWeaponsWave = netSaved->survivalWeaponsWave, gSurvivalBuyer = netSaved->survivalBuyer, gSurvivalCycle = netSaved->survivalCycle;
         for (int k = 0; k < 4; ++k) gPcChars[k] = netSaved->pcChars[size_t(k)];
@@ -6494,6 +7554,7 @@ int main(int argc, char* argv[])
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         gNetTimeout = netArgs.timeout;
         gNet = std::make_unique<net::NetGame>();
+        charmakerNetHook(*gNet);
         // (natpunch: public addresses redacted in the logs; HOTD_NET_LOG_IPS=1 shows them)
         gNet->log = [](const std::string& s) { std::printf("[net] %s\n", net::redactLog(s).c_str()); };
         gNet->askOnDrop = frames < 0;   // (a window: a player leaving waits for the host's choice)
@@ -6509,7 +7570,15 @@ int main(int argc, char* argv[])
         // charsel: an arcade game's Character Select picks online (--char / characters=: this PC's first and second
         // seat, sent as its characters; the host's game then has every seat's, protocol 21). PC Mode keeps --net-pc-char
         if (!netArgs.pcMode && netArgs.pcChar[0] == 0 && netArgs.pcChar[1] == 0 && !bossModeOpt) {
+            charmakerNetArgs(netArgs, gCharPick);   // (charmaker: the presets of this PC's seats)
             netArgs.pcChar[0] = gCharPick[0], netArgs.pcChar[1] = gCharPick[1];
+            for (int k = 0; k < 2; ++k)   // (charmaker: a Character Maker character goes as its base, Rogan / Sophie: the wire's 1-19)
+                if (port::Game<port::A>::pm_custom(netArgs.pcChar[k])) {
+                    const auto& l = game::charmaker::library().list;
+                    const size_t i = size_t(netArgs.pcChar[k] - port::Game<port::A>::kPmCustomFirst);
+                    netArgs.pcChar[k] = i < l.size() && l[i].rigged() ? game::charmaker::entryBase(l[i], k)   // (rigchars)
+                                        : i < l.size() && l[i].preset.female() ? 5 : 1;
+                }
             netArgs.charPick = hosting && (gCharPick[0] != 0 || gCharPick[1] != 0);
         }
         net::Settings ns = hosting ? netSettingsOf(cfg, netArgs.pcMode) : net::Settings{};
@@ -6533,6 +7602,7 @@ int main(int argc, char* argv[])
             cfg.players = gNet->gameSettings().players;
             // the 4P steps as sent (whole percents: the joiners play these; a --4p-boss-step of 0.333 is 33 here too)
             cfg.boss4p = gNet->gameSettings().boss4p, cfg.enemy4p = gNet->gameSettings().enemy4p;
+            cfg.shotDamage = gNet->gameSettings().shotDamage, gShotDamage = -1;
             gBossStep = gEnemyStep = -1.0f;
             const net::Settings& gs = gNet->gameSettings();   // PC Mode: the seats' characters as settled (the joiners' picks)
             if (gs.pcMode)
@@ -6565,6 +7635,32 @@ int main(int argc, char* argv[])
         return util::fatalError(std::string("Windows' video could not be started (SDL: ") + SDL_GetError() + ").\nUpdate the graphics driver and start the game again.", playerRun);
     audio.log = [](const std::string& s) { SDL_Log("[sound] %s", s.c_str()); };
     audio.packageRoot = root;   // data\music: the CD tracks when the PC files have none
+    // songpick (game/song_pick.h): the player's own music for the chapters and the credits: Custom Soundtracks beside
+    // mods\ (the settings folder's, when that one was made there: a game folder that cannot be written)
+    auto songFolder = [&]() {
+        const std::string pk = packageFolder(), base = !pk.empty() ? pk : !root.empty() ? root : cache;
+        const std::string in = base + "/" + game::kSongFolder, other = cache + game::kSongFolder;
+        std::error_code ec;
+        return !std::filesystem::is_directory(in, ec) && std::filesystem::is_directory(other, ec) ? other : in;
+    };
+    auto songSources = [&]() {
+        game::SongSources s;
+        s.folder = songFolder();
+        const std::vector<ModPack>& on = texturePacks().active();
+        for (const ModPack& p : on)
+            if (!p.castOnly && modIsHotd2(p, on)) s.hotd2Mods.push_back({p.dir, p.name});
+        return s;
+    };
+    audio.songPick = [&](uint32_t code, int chapter) {
+        const int slot = game::songSlotOfCode(code, chapter);
+        if (slot < 0 || cfg.songPick[slot].empty())
+            return game::SongTarget{};
+        const game::SongTarget t = game::songTarget(cfg.songPick[slot], songSources());
+        static std::set<std::string> said;
+        if (t.missing && said.insert(cfg.songPick[slot]).second)
+            SDL_Log("[sound] song pick: %s is not there (%s): the default plays", cfg.songPick[slot].c_str(), game::songSlotName(slot));
+        return t;
+    };
     bool audioOn = false;
     auto audioStart = [&](const std::string& pc) {
         if (audioOn)
@@ -6583,6 +7679,7 @@ int main(int argc, char* argv[])
         hotd_scsp_set_chip(cfg.soundChip);   // (sound2: Audio > Sound Chip)
         if (!audio.voiceDir().empty())
             SDL_Log("[sound] the Spanish voices (Castilian Spanish, Spain) from %s", audio.voiceDir().c_str());
+        audio.pcOptional = true;
         if (!audio.init(pc, frames < 0 && !mute && audioWav.empty(), err)) {
             SDL_Log("no sound: %s", err.c_str());
             return;
@@ -6594,9 +7691,11 @@ int main(int argc, char* argv[])
         audio.traceCues = std::getenv("HOTD_TRACE_SOUND") != nullptr;
         if (!audioWav.empty() && !audio.openWav(audioWav, err))
             SDL_Log("no WAV output: %s", err.c_str());
-        // the sound source (LaunchConfig::sound; user 2026-10-20): Auto and Arcade = the arcade sound board (every mode,
-        // PC Mode too), PC = the PC sound. No arcade sound ROMs: the PC sound.
-        if (cfg.sound != 2) {
+        // the sound sources (LaunchConfig::musicSource / sfxSource; user 2026-10-20): Auto and Arcade = the arcade sound
+        // board (every mode, PC Mode too), PC = the PC sound. No arcade sound ROMs: the PC sound. The board is started
+        // when either source has a part for it
+        audio.setSources(cfg.musicSource == 2, cfg.sfxSource == 2);
+        if (audio.boardNeeded()) {
             static std::vector<uint8_t> prog, samples;   // read once
             std::string e;
             if ((!prog.empty() || loadSoundRoms(regions, cfg.arcade, prog, samples, e)) && audio.startBoard(prog, samples, e))
@@ -6658,7 +7757,12 @@ int main(int argc, char* argv[])
                 if (const auto it = at.find(gTyping->textKey); it != at.end()) gTyping->textPos = it->second;
             }
             totdStatsSync();   // (totdex: the last game's rest, before its stats are reset)
-            gTyping->start(cfg.difficulty);
+            // user 2026-12-17: Word Randomizer: a fresh seed for this game (the words, the picks); HOTD_TOTD_SEED=n fixes one for a run
+            uint64_t totdSeed = 0x70D0;
+            if (const char* se = std::getenv("HOTD_TOTD_SEED")) totdSeed = std::strtoull(se, nullptr, 10);
+            else if (cfg.totdRandomWords && !(gTotdTest || gTotdPlay)) totdSeed = game::Typing::freshSeed();
+            std::printf("TOTD seed: %llu%s\n", (unsigned long long)totdSeed, cfg.totdRandomWords ? " (Word Randomizer)" : "");
+            gTyping->start(cfg.difficulty, totdSeed);
             gTotdTaken = {};
             if (!(gTotdTest || gTotdPlay) || std::getenv("HOTD_TOTD_STATS")) {   // (totdex: a game counted)
                 totdStatsRead();
@@ -6690,6 +7794,12 @@ int main(int argc, char* argv[])
                 const char* me = std::getenv("HOTD_TOTD_MUTATORS");
                 gTyping->mutators = game::TypingMutators::parse(me ? std::string(me) : cfg.totdMutators);
                 if (gTyping->mutators.doubleSpeed) gTotdSpeed *= 2.0;
+                // #128 (reworked 2026-12-17: "the world speed should not be slowed down"): Word Speed Slow / Very Slow give each word
+                // 25 % / 50 % more time (how long a creature waits idle before it attacks, a boss sentence's window); the game runs as it was
+                gTyping->wordTime = cfg.totdWordSpeed == 1 ? 1.25f : cfg.totdWordSpeed == 2 ? 1.5f : 1.0f;
+                if (const char* ws = std::getenv("HOTD_TOTD_WORDTIME")) gTyping->wordTime = std::max(0.5f, float(std::atof(ws)));   // (testing: the headless runs)
+                gTyping->wordSize = std::clamp(cfg.totdWordSize, 0, 2);
+                gTyping->typeSpaces = cfg.totdTypeSpaces || std::getenv("HOTD_TOTD_TYPE_SPACES");   // user 2026-12-17
                 if (gTyping->mutators.any())
                     std::printf("TOTD mutators: %s (no high score table)\n", gTyping->mutators.csv().c_str());
             }
@@ -6703,6 +7813,8 @@ int main(int argc, char* argv[])
         } else if (gNet)
             gTotd = 0;   // (online: not yet; docs/typing.md)
         r.noStartPrompt = gTotd != 0;   // (totd5: no PRESS START for the other players in The Typing of the Dead 0)
+        game::typewriterSettings().on = gTotd != 0;   // (typewriter: TotD 0's typewriter on the players' backs in the cut-scenes)
+        game::typewriterSettings().cutscenes = cfg.totdTypewriter;   // (Options > Gameplay > Typing of the Dead 0 > Typewriter in Cut-scenes)
         r.noAmmoRow = gTotd != 0;       // (totd6: no bullet row for the typist: the PC TotD shows none)
         r.nameKeysTest = nameKeysOpt;
         r.rankingLowTest = rankingLowOpt;
@@ -6720,7 +7832,7 @@ int main(int argc, char* argv[])
         // fifth file), i.e. not red, so its "not red" model choices (0x5E7 / 0x5E9 / 0x5E5, the props' +1) apply; the
         // arcade logic (four GGSET colours) gets green for that with PC models (GGSET's rows recolour only the arcade
         // palette) and red with arcade models (the arcade has no yellow)
-        r.settings.bloodColor = cfg.blood == 5 ? 0 : cfg.blood == 4 ? (cfg.models == 1 ? 1 : 0) : cfg.blood;
+        r.settings.bloodColor = cfg.blood == 5 || game::packblood::creature().on || game::bloodwounds::asCustom(cfg) ? 0 : cfg.blood == 4 ? (cfg.models == 1 ? 1 : 0) : cfg.blood;
         r.cuts.guards = cfg.cuts;   // T1 (2026-10-16): the route is no longer held at 0 (all branches play); --default-route holds it
         r.cuts.defaultRoute = false;
         if (defaultRoute)   // --default-route (T1): route_choice held at 0 also with --strict
@@ -6760,6 +7872,10 @@ int main(int argc, char* argv[])
         r.log = [](const std::string& s) { SDL_Log("[runtime] %s", s.c_str()); };
         if (frames >= 0)
             r.log = [&r](const std::string& s) { std::printf("[runtime %llu] %s\n", (unsigned long long)r.frameCount, s.c_str()); };
+        r.onEndingOver = []() {   // unlocks (user 2026-12-18): any Chapter 4 finish unlocks the Character Maker's Creature group
+            if (!game::LaunchConfig::readOnly) game::unlocks::markGameCleared(cacheDir());
+            game::zp::onGameCleared();   // zombieplay: the playable zombies unlock with the same flag (game/zombieplay.h)
+        };
         r.continueUnplayable = continueChapters;
         // fix140a (user 2026-11-10: "I do not expect VR to support online. Only single player"): a VR run starts one
         // player (no 2P / 4P / computer teammates / player 2's seat), and a second player's Start never joins
@@ -6774,7 +7890,7 @@ int main(int argc, char* argv[])
         r.jaText = (gNet ? gNet->gameSettings().gameText : cfg.gameText) == 1;
         r.teammateFlash = cfg.teamFlash;   // Teammate Flashes (draws only; each PC its own)
         r.hideMarks = gTrailer;   // (--trailer)
-        r.hideSparks = !cfg.hitSparks, r.shotFlashScale = game::shotFlashScaleOf(cfg.shotFlashSize), r.hideMuzzle = !cfg.muzzleFlash; r.hideBlood = !cfg.bloodParticles; r.transparency = cfg.transparency; r.pcD3d = cfg.pcRenderer == 1;
+        r.hideSparks = !cfg.hitSparks, r.shotFlashScale = game::shotFlashScaleOf(cfg.shotFlashSize), r.hideMuzzle = !cfg.muzzleFlash; r.hideBlood = !cfg.bloodParticles; r.transparency = cfg.transparency; r.blinkSmooth = cfg.blinkSmooth; r.pcD3d = cfg.pcRenderer == 1;
         if (gTotd && !gNet)   // (totd5: TotD 0's shots: a small flash, no muzzle; as the loop's below)
             r.shotFlashScale = std::min(r.shotFlashScale, 0.25f), r.hideMuzzle = true;
         r.scene4p = cfg.scene4p;   // players 3 / 4's cut-scene variations (draws only; each PC its own)
@@ -6793,21 +7909,75 @@ int main(int argc, char* argv[])
                 r.pm_char[k] = r.pcmode || r.charpick ? gs.pmChar[k] : gPcChars[k];
                 r.pm_reload_at[k] = 0;
             }
+            // charmaker: this PC's own seats' Character Maker characters (the other PCs': their presets, charmakerNetHook)
+            const int mine[2] = {gNet->localPlayer(), gNet->secondSeat()};
+            for (int k = 0; k < 4; ++k) r.charCustom[k] = -1;
+            for (int j = 0; j < 2; ++j)
+                if (mine[j] >= 0 && mine[j] < 4 && port::Game<port::A>::pm_custom(gNetCharPick[j]))
+                    r.charCustom[mine[j]] = gNetCharPick[j] - port::Game<port::A>::kPmCustomFirst;
             if (r.pcmode)
                 r.pm_auto_reload = gs.autoReload != 0;
         } else {
+            game::charmaker::clearRemote();   // (roster3: nothing of an earlier online game's players stays on a seat)
             r.pcmode = gPcMode && !bossModeOpt ? 1 : 0;
             r.pm_continues = cfg.continues;   // PC Mode's Continues option (docs/pcmode.md row 8)
             r.pm_free_play = cfg.freePlay || gPcFreePlay;   // the Cheat screen's Free-Play (0xD5B35C), --pc-free-play
             // charsel: the Character Select's picks outside PC Mode (a seat left 0: the arcade's Rogan / G / Rogan 2 / G 2)
-            r.charpick = !r.pcmode && !bossModeOpt && std::any_of(gCharPick, gCharPick + 4, [](int c) { return c != 0; }) ? 1 : 0;
+            int picks[4];   // h2play: Boss Mode: a seat without a pick is an On pack's own (pack.ini boss_players: HOTD2's James)
+            for (int k = 0; k < 4; ++k) picks[k] = gCharPick[k] == 0 && bossModeOpt ? game::modchars::bossPlayer(k) : gCharPick[k];
+            r.charpick = !r.pcmode && std::any_of(picks, picks + 4, [](int c) { return c != 0; }) ? 1 : 0;
             for (int k = 0; k < 4; ++k) {
-                r.pm_char[k] = r.charpick ? (gCharPick[k] != 0 ? gCharPick[k] : k + 1) : gPcChars[k];
+                r.pm_char[k] = r.charpick ? (picks[k] != 0 ? picks[k] : k + 1) : gPcChars[k];
                 r.pm_reload_at[k] = 0;
             }
+            // charmaker: a seat's Character Maker character (60 + its list index) plays as the seat's own character (Sophie
+            // for the Female group): the game logic, the proofs and the online hashes are that character's; the body is drawn
+            // from the preset (Runtime::charCustom, actor_pm_sync)
+            for (int k = 0; k < 4; ++k) {
+                r.charCustom[k] = -1;
+                if (port::Game<port::A>::pm_custom(r.pm_char[k])) {
+                    const int i = r.pm_char[k] - port::Game<port::A>::kPmCustomFirst;
+                    const auto& l = game::charmaker::library().list;
+                    r.charCustom[k] = i;
+                    r.pm_char[k] = size_t(i) < l.size() && l[size_t(i)].rigged() ? game::charmaker::entryBase(l[size_t(i)], k)   // (rigchars)
+                                   : size_t(i) < l.size() && l[size_t(i)].preset.female() ? 5 : k + 1;
+                }
+            }
+        }
+        {   // rigfix: only the picked rig mod characters' meshes go into the stages (a stage has 2047 picture keys)
+            std::set<int> picked;
+            const auto& l = game::charmaker::library().list;
+            for (int k = 0; k < 4; ++k)
+                if (r.charCustom[k] >= 0 && size_t(r.charCustom[k]) < l.size() && l[size_t(r.charCustom[k])].rigChar >= 0)
+                    picked.insert(l[size_t(r.charCustom[k])].rigChar);
+            std::vector<game::charmaker::Preset> mixed;   // creator: a pack's parts: those characters' meshes too
+            for (int k = 0; k < 4; ++k)
+                if (r.charCustom[k] >= 0 && size_t(r.charCustom[k]) < l.size() && l[size_t(r.charCustom[k])].preset.packed()) mixed.push_back(l[size_t(r.charCustom[k])].preset);
+            for (int k = 0; k < 4; ++k)   // (online: the others', as sent in the waiting room)
+                if (const auto& rl = game::charmaker::library(); rl.remote[k] && rl.remotePreset[k].packed() && game::packparts::usable(rl.remotePreset[k])) mixed.push_back(rl.remotePreset[k]);
+            for (int k = 0; k < 4; ++k)   // (roster3: the others' rig mod characters this PC has too)
+                if (const auto& rl = game::charmaker::library(); rl.remote[k] && rl.remoteRig[k])
+                    if (const int i = game::modchars::byNetId(rl.remoteRig[k]); i >= 0) picked.insert(i);
+            gPackNote.clear();
+            for (const auto& p : mixed)   // (his pack is not on: the seat's own character plays, and the game says why for a while)
+                if (!game::packparts::usable(p)) {
+                    const std::string why = lang::tr("This character needs a pack that is not on");
+                    const bool plain = std::all_of(why.begin(), why.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });   // (this text's font)
+                    gPackNote.push_back(p.name + ": " + (plain ? why : std::string("This character needs a pack that is not on")));
+                }
+            gPackNoteAt = SDL_GetTicks();
+            game::packparts::setPicked(mixed);
+            for (const auto& p : game::packparts::picked()) {
+                int d[3];
+                game::packparts::parts(p, d);
+                picked.insert(d, d + 3);
+            }
+            game::modchars::setPicked(picked);
         }
         r.coop4BossStep = gBossStep >= 0 ? gBossStep : cfg.boss4p / 100.0f;   // --4p-boss-step, else launcher.ini boss4p= (docs/coop4.md: the bosses' hit points for 3 / 4 players)
         r.coop4EnemyStep = gEnemyStep >= 0 ? gEnemyStep : cfg.enemy4p / 100.0f;   // --4p-enemy-step, else launcher.ini enemy4p= (docs/coop4.md "Enemy pressure")
+        // Shot Damage: --shot-damage, else launcher.ini shotdamage=; not Boss Mode (its times) nor The Typing of the Dead 0
+        r.shotDamage = bossModeOpt || gTotd ? port::kShotDamageNormal : gShotDamage >= 0 ? gShotDamage : cfg.shotDamage;
         {   // computer teammates: the seats set to a bot (players 3 / 4 only in the 4P mode). Online (docs/netplay.md
             // "CPU teammates") only seats this PC owns that no one plays: its second seat in the 4P game on two PCs
             // (player 3 or 4 set to CPU on this PC), the free seats of a host of up to four PCs; their input goes
@@ -6844,8 +8014,9 @@ int main(int argc, char* argv[])
                                                                                     : int(r.mem.at<int8_t>(game::A::G::chapter));
         // the title / attract (src/game/attract.cpp): the boot's first mode runs; the start button starts Chapter 1
         // (only when Chapter 1 is chosen: another chapter starts straight away)
+        const bool autoPlayGame = std::exchange(gAutoPlayGame, false);   // (#114: that one game only)
         const bool title = titleNow >= 0 ? titleNow == 1
-                           : chapter == 0 && (titleOpt >= 0 ? titleOpt == 1 : launcher && cfg.title && inputTestFile.empty() && !autoStart);
+                           : chapter == 0 && (titleOpt >= 0 ? titleOpt == 1 : launcher && cfg.title && inputTestFile.empty() && !autoStart && !autoPlayGame);
         // menus3 (user 2026-10-28: "make clock start accurately like on pc"): Boss Mode is the PC's mode: its game runs
         // at the PC's 60 Hz (pc_main_loop 0x419168: timeGetTime x 60 / 1000) with Game Speed Auto, as PC Mode, so the
         // fight and its clock (1000 / 60 ms a tick) go as on the PC; it ran at the arcade's 57.52 Hz (the times 4 % long)
@@ -6864,6 +8035,7 @@ int main(int argc, char* argv[])
         // every seat's input through the lockstep, its state in rollback's snapshot (docs/netplay.md "Survival online")
         if (gSurvivalArena >= 0 && chapterStart) {
             r.survival.arena = gSurvivalArena;
+            if (!gNet) survivalFreshSeed();
             r.survival.seed = gSurvivalSeed;
             r.survival.smgWave = gSurvivalSmgWave;
             r.survival.weaponsWave = gSurvivalWeaponsWave;
@@ -6939,7 +8111,9 @@ int main(int argc, char* argv[])
         if (r.log)
             r.log("Chapter Retry: chapter " + std::to_string(rp.chapter + 1) + " again (P1 " +
                   (rp.in[0] ? std::to_string(rp.score[0]) + " points, " + std::to_string(rp.lives[0]) + " lives" : std::string("out")) +
-                  "; P2 " + (rp.in[1] ? std::to_string(rp.score[1]) + " points, " + std::to_string(rp.lives[1]) + " lives" : std::string("out")) + ")");
+                  "; P2 " + (rp.in[1] ? std::to_string(rp.score[1]) + " points, " + std::to_string(rp.lives[1]) + " lives" : std::string("out")) + "), rescued " +
+                  std::to_string(r.mem.at<int16_t>(game::A::G::hostages_rescued)) + " of " +
+                  std::to_string(r.mem.at<int16_t>(game::A::G::hostages_appeared)));
         return true;
     };
     gRetry = [&]() { return canRetry(host.runtime()) && retryChapter(); };
@@ -7031,6 +8205,7 @@ int main(int argc, char* argv[])
             uint32_t firstError = 0;
         };
         static RenderRun rr;
+        gRenderWait = [] { if (rr.view) rr.view->waitAhead(); };
         if (renderHeadless) {
             if (!SDL_Init(SDL_INIT_VIDEO)) { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
             gl::contextAttributes();   // (compat: + the debug flag with HOTD_GL_DEBUG=1)
@@ -7054,13 +8229,16 @@ int main(int argc, char* argv[])
             gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, rr.color, 0);
             gl::GenRenderbuffers(1, &rr.depth);
             gl::BindRenderbuffer(gl::RENDERBUFFER, rr.depth);
-            gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, w, h);
+            // zfight (testing): HOTD_DEPTH32F=1 gives the picture a 32-bit float depth buffer (as AMD drivers do for DEPTH24), where
+            // depth ties are not hidden by rounding: with HOTD_ZFIGHT=1 it reproduces #66 / #129 (renderer.cpp, Arcade Sort)
+            gl::RenderbufferStorage(gl::RENDERBUFFER, std::getenv("HOTD_DEPTH32F") ? 0x8CACu : gl::DEPTH_COMPONENT24, w, h);
             gl::FramebufferRenderbuffer(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::RENDERBUFFER, rr.depth);
             if (gl::CheckFramebufferStatus(gl::FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE) { std::fprintf(stderr, "render: framebuffer incomplete\n"); return 1; }
             rr.view = std::make_unique<game::GameView>();
             const std::string pcDir = viewPcDirOf(cfg);   // (mixmodels: PC or Mixed)
             const auto v0 = std::chrono::steady_clock::now();
             const int vc = int(host.mem().at<uint8_t>(game::A::G::chapter));   // slots past Chapter 4: 6 = Chapter 4's world
+            if (gSurvivalArena >= 0) rr.view->extraAhead = 3;
             if (!rr.view->init(regions, dumps, texsets, vc >= 4 ? (vc == 6 ? 3 : 0) : vc, err, pcDir, viewBlood(), viewMixOf(cfg))) {
                 std::fprintf(stderr, "render: %s\n", err.c_str());
                 return 1;
@@ -7070,7 +8248,7 @@ int main(int argc, char* argv[])
             host.runtime().modelAvailable = [](uint32_t m) { return rr.view && rr.view->hasModel(m); };   // (PC Mode's car models)
             host.runtime().ragdollWorld = []() { return rr.view ? rr.view->ragdollWalls() : nullptr; };   // (leftovers: the ragdolls' walls)
             rr.hud.anchorEdges = cfg.aspect != 1;   // display2: widescreen (and 16:10): the corners at the edges
-            rr.hud.maxAspect = cfg.aspect == 2 ? 1.6f : 0.0f;
+            rr.hud.maxAspect = cfg.aspect == 2 ? 1.6f : cfg.aspect == 3 ? 16.0f / 9.0f : 0.0f;
             std::copy(cfg.sights, cfg.sights + 4, rr.hud.sights);
             rr.hud.showSights = cfg.showCrosshairs;   // (gunfb)
             rr.hud.cutSights = cfg.cutCross;   // (vr141: Cut-scene Crosshairs)
@@ -7165,7 +8343,7 @@ int main(int argc, char* argv[])
                     game::FrameSnapshot prev;
                 } ic = [] {
                     InterpClip c;
-                    if (const char* e = std::getenv("HOTD_INTERP_CLIP")) {
+                    if (const char* e = HOTD_ENV("HOTD_INTERP_CLIP")) {
                         std::vector<std::string> f;
                         for (const char* p = e;;) {
                             const char* q = std::strchr(p, ',');
@@ -7252,7 +8430,7 @@ int main(int argc, char* argv[])
                 // HOTD_SCENE_FREECAM="F,right,up,forward,yaw,pitch[,zoom]" (testing the cut-scene viewer's Free Cam
                 // headless): F frames after the watch starts it goes on from the scene's camera, moved by that much
                 // (world units along its axes, degrees, wheel notches), then held there
-                if (const char* fc = std::getenv("HOTD_SCENE_FREECAM"); fc && gScene.active()) {
+                if (const char* fc = HOTD_ENV("HOTD_SCENE_FREECAM"); fc && gScene.active()) {
                     float f[7] = {0, 0, 0, 0, 0, 0, 0};
                     std::sscanf(fc, "%f,%f,%f,%f,%f,%f,%f", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6]);
                     if (!gScene.cam.on && rt.frameCount == gScene.watchFrom + uint64_t(f[0])) {
@@ -7270,7 +8448,7 @@ int main(int argc, char* argv[])
                 }
                 rr.view->camOverride = gScene.freeCamNow();
                 // developer (clips): HOTD_DEV_CAM="x,y,z,yaw,pitch,fov" (world units, degrees) holds a free camera there
-                if (static const char* dc = std::getenv("HOTD_DEV_CAM"); dc) {
+                if (static const char* dc = HOTD_ENV("HOTD_DEV_CAM"); dc) {
                     static Camera devCam;
                     float v[6] = {0, 0, 0, 0, 0, 46};
                     std::sscanf(dc, "%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
@@ -7284,7 +8462,7 @@ int main(int argc, char* argv[])
                 static gl::GLuint q3d = 0, qfs = 0;
                 // HOTD_FS_COUNT=1 (earlyz): the 3D's fragment shader runs a frame too (ARB_pipeline_statistics_query:
                 // what the early depth test saves, whatever the GPU's speed)
-                static const bool fsCount = std::getenv("HOTD_FS_COUNT") != nullptr;
+                static const bool fsCount = HOTD_ENV("HOTD_FS_COUNT") != nullptr;
                 constexpr gl::GLenum kFsInvocations = 0x82F4;   // GL_FRAGMENT_SHADER_INVOCATIONS_ARB
                 if (!q3d) gl::GenQueries(1, &q3d);
                 if (fsCount && !qfs) gl::GenQueries(1, &qfs);
@@ -7300,7 +8478,7 @@ int main(int argc, char* argv[])
                 } else {
                     rr.view->overlay.clear();
                     if (rt.weapons.live && !gTrailer)   // the weapons (game/weapons.h): the seats' guns, the shop's items, pickups
-                        rt.weapons.overlay(rt, rr.view->overlay);
+                        { rt.weapons.overlay(rt, rr.view->overlay); rr.hud.appendWeaponIcons(rt, rr.view->overlay); }
                     rr.view->draw(rt, w, h);
                 }
                 if (fsCount) gl::EndQuery(kFsInvocations);
@@ -7310,11 +8488,11 @@ int main(int argc, char* argv[])
                 rr.hud.deferSights = crisp || gClipPipe;   // (a clip: no sights)
                 // (#5, testing: HOTD_PAUSE_TEST=<selection>: --render draws the pause with Chapter Retry's items;
                 // HOTD_PAUSE_TEST_OVER=1 the game over's)
-                if (static const char* pt = std::getenv("HOTD_PAUSE_TEST"); pt) {
+                if (static const char* pt = HOTD_ENV("HOTD_PAUSE_TEST"); pt) {
                     game::Pause tp;
-                    tp.retry = !std::getenv("HOTD_PAUSE_TEST_SETTINGS");   // (relfix2: =1 the release's Continue / Settings / Exit)
+                    tp.retry = !HOTD_ENV("HOTD_PAUSE_TEST_SETTINGS");   // (relfix2: =1 the release's Continue / Settings / Exit)
                     tp.settings = !tp.retry;
-                    if (std::getenv("HOTD_PAUSE_TEST_OVER")) tp.openGameOver();
+                    if (HOTD_ENV("HOTD_PAUSE_TEST_OVER")) tp.openGameOver();
                     rr.hud.pauseSelection = std::atoi(pt);
                     rr.hud.pauseLines = pauseLinesOf(tp);
                 }
@@ -7327,7 +8505,14 @@ int main(int argc, char* argv[])
                     coverBefore = rr.view->renderer.readBack(w, h);
                     rr.hud.deferSights = true;
                 }
+                static gl::GLuint qHud = 0;   // (the 2D layer's own GPU time: a timer query, read with the frame's)
+                if (!qHud) gl::GenQueries(1, &qHud);
+                if (!gVr) gl::BeginQuery(gl::TIME_ELAPSED, qHud);
+                rr.hud.survivalRank = survivalCardRank(rt);
                 if (!gVr) rr.hud.draw(rt, w, h, aim, false, {});
+                if (!gVr) gl::EndQuery(gl::TIME_ELAPSED);
+                if (static const bool touchUi = HOTD_ENV("HOTD_TOUCH_UI") != nullptr; touchUi && !gVr)   // (mobile: --render shows the buttons too)
+                    gTouchOpt.button = HOTD_ENV("HOTD_TOUCH_RELOAD_BTN") != nullptr, touchDrawButtons(w, h, w, h, hotd::touch::Page::Game), gTouchDrawn = false;   // (testing: the Reload button too)
                 rr.hud.deferSights = false;
                 if (!gVr && gTotd && gTyping && rt.mem.at<int16_t>(game::A::G::game_mode) == 4) {   // its prompts (headless pictures)
                     static game::TypingHud typingHud;
@@ -7377,7 +8562,7 @@ int main(int argc, char* argv[])
                 // skipfix (developer): HOTD_SKIP_SHOT=1 with --render --shot-at: the hold-to-skip's ring drawn 60 % full
                 // wherever it could be (a cut-scene the arcade cannot skip, bars up, not the card), to check its place
                 // against the prompts in the bars (4P: every seat's HOLD YOUR FIRE!)
-                if (static const bool skipShot = std::getenv("HOTD_SKIP_SHOT") != nullptr; skipShot &&
+                if (static const bool skipShot = HOTD_ENV("HOTD_SKIP_SHOT") != nullptr; skipShot &&
                     rt.mem.at<int16_t>(game::A::G::game_mode) == 4 && rt.mem.u32(game::A::G::shot_enable) == 0 && rt.letterbox > 0 &&
                     rt.mem.u32(game::A::G::evt_skip_on) == 0 && (rt.mem.u32(game::A::G::evt_clrgfst_flags) & 0x20u) == 0) {
                     static SkipRing ring;
@@ -7403,6 +8588,10 @@ int main(int argc, char* argv[])
                     uint64_t ns = 0;
                     gl::GetQueryObjectui64v(q3d, gl::QUERY_RESULT, &ns);   // (the frame is finished: no wait)
                     gPerf.gpu3d.push_back(float(double(ns) / 1e6));
+                    if (!gVr) {
+                        gl::GetQueryObjectui64v(qHud, gl::QUERY_RESULT, &ns);
+                        gPerf.gpuHud.push_back(float(double(ns) / 1e6));
+                    }
                     if (fsCount) {
                         gl::GetQueryObjectui64v(qfs, gl::QUERY_RESULT, &ns);
                         gPerf.fs3d.push_back(float(double(ns) / double(w) / double(h)));   // (screens of pixels)
@@ -7417,17 +8606,32 @@ int main(int argc, char* argv[])
                                 std::chrono::duration<double, std::milli>(tCpu - tView).count(),
                                 std::chrono::duration<double, std::milli>(t1 - tCpu).count(),
                                 (unsigned long long)(rr.view->renderer.drawCalls - c0), rt.drawList.size(), rt.greyPalette.on ? 1 : 0);
+                // testing (docs/performance.md): HOTD_RENDER_PACE=1: 60 frames a second, as played: the loads on worker threads
+                // take as many frames as for a player
+                static const bool pace = std::getenv("HOTD_RENDER_PACE") != nullptr;
+                if (pace) {
+                    static auto due = t0;
+                    due = std::max(due + std::chrono::microseconds(16667), t0);
+                    std::this_thread::sleep_until(due);
+                }
                 if (gClipPipe && gClipOn && rt.frameCount % 2 == 0) {   // HOTD_SCENE_CLIP: this frame to ffmpeg
                     const std::vector<uint8_t> a = rr.view->renderer.readBack(w, h);
                     std::fwrite(a.data(), 1, a.size(), gClipPipe);
                 }
                 // depthfix (testing): HOTD_SHOT_EVERY=N also shoots every Nth frame; HOTD_SHOT_MODES=1 adds the frame drawn
                 // with each Draw Depth (render_f<F>_buffer.png / _sort.png; draw-only, the setting comes back)
-                static const int shotEvery = std::getenv("HOTD_SHOT_EVERY") ? std::max(1, std::atoi(std::getenv("HOTD_SHOT_EVERY"))) : 0;
+                static const int shotEvery = HOTD_ENV("HOTD_SHOT_EVERY") ? std::max(1, std::atoi(HOTD_ENV("HOTD_SHOT_EVERY"))) : 0;
                 if (std::find(rr.shotAt.begin(), rr.shotAt.end(), rt.frameCount) != rr.shotAt.end() ||
                     (shotEvery && rt.frameCount % uint64_t(shotEvery) == 0)) {   // --shot-at F
                     std::filesystem::create_directories(rr.shotDir);
-                    if (const char* sm = std::getenv("HOTD_SHOT_MODES"); sm && *sm && *sm != '0') {
+                    if (static const bool who = HOTD_ENV("HOTD_SHOT_TYPES") != nullptr; who) {   // testing: the creature types in the shot and where
+                        std::set<uint32_t> said;
+                        for (const game::DrawModel& d : rt.drawList)
+                            if (d.body && !d.shadow && rt.mem.mapped(d.body + 0xCC) && said.insert(d.body).second)
+                                std::printf("SHOTTYPE %llu type %d at %.1f %.1f %.1f\n", (unsigned long long)rt.frameCount,
+                                            int(rt.mem.at<int16_t>(d.body + 0xCC)), d.m[9], d.m[10], d.m[11]);
+                    }
+                    if (const char* sm = HOTD_ENV("HOTD_SHOT_MODES"); sm && *sm && *sm != '0') {
                         const int was = hotd::drawDepth();
                         for (int m = 0; m < 2; ++m) {
                             hotd::setDrawDepth(m);
@@ -7444,7 +8648,7 @@ int main(int argc, char* argv[])
                         std::printf("render: screenshot %s\n", path.c_str());
                     // debugging: HOTD_IDSHOT=1: ids_f<F>.png, every 3D item drawn in a flat colour = its index (red + green * 256),
                     // and the list of indexes with what they are
-                    if (std::getenv("HOTD_IDSHOT")) {
+                    if (HOTD_ENV("HOTD_IDSHOT")) {
                         rr.view->renderer.debugIds = true;
                         rr.view->renderer.debugNames.clear();
                         rr.view->opt.clearColor = !rr.hud.drawUnder(rt, w, h, rr.view->opt.clear);
@@ -7454,6 +8658,27 @@ int main(int argc, char* argv[])
                         for (size_t k = 0; k < rr.view->renderer.debugNames.size(); ++k)
                             std::printf("render: id %zu %s\n", k, rr.view->renderer.debugNames[k].c_str());
                     }
+                    // (#59, module.canal_water) HOTD_WATER_CHECK=1: the 3D drawn with the scrolling water held at 0, at a
+                    // whole turn of its texture (128 texels: the same picture, the texture repeats) and at half a turn
+                    // (another one, so there is water to see); the pixels that differ from the first are counted
+                    if (HOTD_ENV("HOTD_WATER_CHECK")) {
+                        auto drawAt = [&](float texels) {
+                            rr.view->holdWaterScroll = texels;
+                            rr.view->opt.clearColor = !rr.hud.drawUnder(rt, w, h, rr.view->opt.clear);
+                            rr.view->draw(rt, w, h);
+                            rr.view->holdWaterScroll = -1.0f;
+                            return rr.view->renderer.readBack(w, h);
+                        };
+                        const std::vector<uint8_t> still = drawAt(0.0f), whole = drawAt(128.0f), half = drawAt(64.0f);
+                        auto count = [&](const std::vector<uint8_t>& other) {
+                            size_t n = 0;
+                            for (size_t o = 0; o + 2 < still.size(); o += 3)
+                                n += std::abs(int(other[o]) - int(still[o])) > 16 || std::abs(int(other[o + 1]) - int(still[o + 1])) > 16 ||
+                                     std::abs(int(other[o + 2]) - int(still[o + 2])) > 16;
+                            return n;
+                        };
+                        std::printf("water check: whole turn %zu pixels, half turn %zu pixels\n", count(whole), count(half));
+                    }
                     // polish3: HOTD_ZFIGHT=1: the 3D drawn twice more with every triangle's depth moved a hair to a
                     // pseudo-random side, then to the other (Renderer::debugTie); pixels whose winner changes inside an
                     // area (all 3x3 neighbours too, not a crossing line) are depth ties between surfaces (z-fighting,
@@ -7461,11 +8686,11 @@ int main(int argc, char* argv[])
                     // render5: HOTD_JITTER=d: the 3D drawn again with the eye moved d units along x, y and z (Renderer::
                     // debugJitter); areas (5x5) whose colour changes are surfaces whose order flips with a hair of camera
                     // motion (the flicker of #66 under either Draw Depth): jitter_f<F>.png marks them magenta
-                    if (const char* jd = std::getenv("HOTD_JITTER"); jd && *jd) {
+                    if (const char* jd = HOTD_ENV("HOTD_JITTER"); jd && *jd) {
                         const float d = float(std::atof(jd));
                         // HOTD_JITTER_IDS=1: compares the draw items' ids (Renderer::debugIds) instead of the colours: only
                         // a change of which item covers the pixel counts (not texture shifts)
-                        const bool ids = std::getenv("HOTD_JITTER_IDS") != nullptr;
+                        const bool ids = HOTD_ENV("HOTD_JITTER_IDS") != nullptr;
                         auto drawAt = [&](float j, bool asIds) {
                             for (float& v : rr.view->renderer.debugJitter) v = j;
                             rr.view->renderer.debugIds = asIds;
@@ -7498,7 +8723,7 @@ int main(int argc, char* argv[])
                         writePng(rr.shotDir + "/jitter_f" + std::to_string(rt.frameCount) + ".png", w, h, out);
                         std::printf("render: jitter frame %llu: %zu pixels\n", (unsigned long long)rt.frameCount, n);
                     }
-                    if (std::getenv("HOTD_ZFIGHT")) {
+                    if (HOTD_ENV("HOTD_ZFIGHT")) {
                         auto again = [&](int tie, bool ids = false) {
                             rr.view->renderer.debugTie = tie;
                             rr.view->renderer.debugIds = ids;
@@ -7551,6 +8776,112 @@ int main(int argc, char* argv[])
                         }
                     }
                 }
+                // flicker (testing, render/flicker.h): HOTD_FLICKER=1: every frame's 3D drawn again as an id picture (item = flat
+                // colour), the detector looks for pixels that go A, B, A. HOTD_FLICKER_FROM / _TO limit the frames; the report
+                // (pairs, frames, bounding boxes, the class) comes at the last frame or at the end of the run.
+                // HOTD_FLICKER_MIN: pixels a pair needs in a frame (12), HOTD_FLICKER_REPEAT: toggles per pixel in 8 frames (3). HOTD_FLICKER_SHOTS=dir: a PNG of each pair's first frame
+                if (static const bool flk = std::getenv("HOTD_FLICKER") != nullptr; flk) {
+                    static const uint64_t from = std::getenv("HOTD_FLICKER_FROM") ? std::strtoull(std::getenv("HOTD_FLICKER_FROM"), nullptr, 10) : 0;
+                    static const uint64_t to = std::getenv("HOTD_FLICKER_TO") ? std::strtoull(std::getenv("HOTD_FLICKER_TO"), nullptr, 10) : ~0ull;
+                    struct Flk {
+                        hotd::FlickerDetector det{std::getenv("HOTD_FLICKER_MIN") ? std::max(1, std::atoi(std::getenv("HOTD_FLICKER_MIN"))) : 12,
+                                           std::getenv("HOTD_FLICKER_REPEAT") ? std::max(1, std::atoi(std::getenv("HOTD_FLICKER_REPEAT"))) : 3};
+                        bool done = false;
+                        int w = 0, h = 0;
+                        void report()
+                        {
+                            if (done || det.framesFed() == 0) return;
+                            done = true;
+                            const auto regs = det.regions();
+                            std::printf("flicker: %zu frames fed, %zu frames flickering (tie %zu, visibility %zu, lod %zu, edge %zu) + %zu blink (the game's own), %zu regions\n",
+                                        size_t(det.framesFed()), det.flickerFrames(), det.flickerFrames(hotd::FlickerDetector::Kind::Tie),
+                                        det.flickerFrames(hotd::FlickerDetector::Kind::Visibility),
+                                        det.flickerFrames(hotd::FlickerDetector::Kind::Lod), det.flickerFrames(hotd::FlickerDetector::Kind::Edge),
+                                        det.flickerFrames(hotd::FlickerDetector::Kind::Blink), regs.size());
+                            int shown = 0;
+                            const int top = std::getenv("HOTD_FLICKER_TOP") ? std::atoi(std::getenv("HOTD_FLICKER_TOP")) : 40;
+                            for (const auto& r : regs) {
+                                if (shown++ >= top) break;
+                                std::string fr;
+                                for (size_t i = 0; i < r.frames.size() && i < 6; ++i) fr += (i ? "," : "") + std::to_string(r.frames[i]);
+                                std::printf("flicker: %s %llu px in %zu frames (first %s) box %d,%d-%d,%d: [%s] <-> [%s]\n",
+                                            hotd::FlickerDetector::kindName(r.kind), (unsigned long long)r.pixels, r.frames.size(), fr.c_str(),
+                                            r.x0, r.y0, r.x1, r.y1, det.name(r.a).c_str(), det.name(r.b).c_str());
+                            }
+                            std::fflush(stdout);
+                        }
+                        ~Flk() { report(); }
+                    };
+                    static Flk fl;
+                    if (rt.frameCount >= from && rt.frameCount <= to) {
+                        rr.view->renderer.debugIds = true;
+                        rr.view->renderer.debugIdBias = 1;
+                        rr.view->renderer.debugNames.clear();
+                        rr.view->opt.clearColor = !rr.hud.drawUnder(rt, w, h, rr.view->opt.clear);
+                        rr.view->draw(rt, w, h);
+                        rr.view->renderer.debugIds = false;
+                        rr.view->renderer.debugIdBias = 0;
+                        const std::vector<uint8_t> a = rr.view->renderer.readBack(w, h);
+                        const auto& rn = rr.view->renderer;
+                        std::vector<uint32_t> map(rn.debugStable.size() + 1, 0);
+                        for (size_t k = 0; k < rn.debugStable.size(); ++k)
+                            map[k + 1] = fl.det.intern(rn.debugStable[k], rn.debugGroup[k]);
+                        std::vector<uint32_t> ids(size_t(w) * size_t(h));
+                        for (size_t p = 0; p < ids.size(); ++p) {
+                            const size_t v = size_t(a[p * 3]) | (size_t(a[p * 3 + 1]) << 8);
+                            ids[p] = v < map.size() ? map[v] : 0;
+                        }
+                        fl.det.feed(rt.frameCount, w, h, ids);
+                        if (!fl.det.lastMask().empty()) {   // a flagged frame: is it a depth tie? (every depth a hair one way, then the other)
+                            auto drawTie = [&](int tie) {
+                                rr.view->renderer.debugTie = tie;
+                                rr.view->renderer.debugIds = true;
+                                rr.view->renderer.debugNames.clear();
+                                rr.view->opt.clearColor = !rr.hud.drawUnder(rt, w, h, rr.view->opt.clear);
+                                rr.view->draw(rt, w, h);
+                                rr.view->renderer.debugTie = 0;
+                                rr.view->renderer.debugIds = false;
+                                return rr.view->renderer.readBack(w, h);
+                            };
+                            const std::vector<uint8_t> pa = drawTie(1), pb = drawTie(-1);
+                            std::vector<uint8_t> sens(size_t(w) * size_t(h), 0);
+                            // (flicker2: by the items' stable ids, as the frames are compared: two copies of one model at
+                            // one place, e.g. Chapter 2's window glass 0x1380 drawn twice, swap with the probe but
+                            // are the same thing on screen; by raw index such a pixel counted as a depth tie)
+                            auto stable = [&](const std::vector<uint8_t>& px, size_t p) {
+                                const size_t v = size_t(px[p * 3]) | (size_t(px[p * 3 + 1]) << 8);
+                                return v < map.size() ? map[v] : 0u;
+                            };
+                            for (size_t p = 0; p < sens.size(); ++p)
+                                sens[p] = stable(pa, p) != stable(pb, p);
+                            fl.det.probeDepth(sens);
+                        }
+                        if (const char* sd = std::getenv("HOTD_FLICKER_SHOTS"); sd && *sd) {   // the frames in HOTD_FLICKER_SHOT_AT (comma list)
+                            const char* at = std::getenv("HOTD_FLICKER_SHOT_AT");
+                            bool want = false;
+                            for (const char* q = at ? at : ""; *q;) {
+                                if (std::strtoull(q, nullptr, 10) == rt.frameCount) want = true;
+                                q = std::strchr(q, ',');
+                                if (!q) break;
+                                ++q;
+                            }
+                            if (want) {
+                                std::vector<uint8_t> o(size_t(w) * size_t(h) * 3);
+                                const auto& mk = fl.det.lastMask();
+                                for (size_t p = 0; p < ids.size(); ++p) {
+                                    const uint32_t hsh = ids[p] * 2654435761u;
+                                    const bool bad = p < mk.size() && mk[p];
+                                    o[p * 3] = bad ? 255 : uint8_t(40 + ((hsh >> 8) & 127));
+                                    o[p * 3 + 1] = bad ? 0 : uint8_t(40 + ((hsh >> 16) & 127));
+                                    o[p * 3 + 2] = bad ? 0 : uint8_t(40 + ((hsh >> 24) & 127));
+                                }
+                                std::filesystem::create_directories(sd);
+                                writePng(std::string(sd) + "/flicker_f" + std::to_string(rt.frameCount) + ".png", w, h, o);
+                            }
+                        }
+                    }
+                    if (rt.frameCount == to) fl.report();
+                }
                 const uint32_t calls = uint32_t(rr.view->renderer.drawCalls - c0);
                 rr.calls.push_back(calls);
                 rr.drawn.push_back(uint32_t(rt.drawList.size()));
@@ -7579,7 +8910,7 @@ int main(int argc, char* argv[])
             // perf: the chapter clear prepares the next chapter's view on a worker (ViewPrefetch), as the window does
             gViewTick = [&](game::Runtime& rt) {
                 if (const int c = rt.mem.at<int8_t>(game::A::G::chapter); rr.view && rt.clear.active && c >= 0 && c < 3)
-                    gViewPrefetch.start(regions, dumps, texsets, c + 1, viewPcDirOf(cfg), viewBlood(), viewMixOf(cfg));
+                    gViewPrefetch.start(regions, dumps, texsets, c + 1, viewPcDirOf(cfg), viewBlood(), viewMixOf(cfg), rr.view.get());
             };
         }
         gChapterChanged = [&](int c) {
@@ -7592,6 +8923,7 @@ int main(int argc, char* argv[])
                 std::unique_ptr<game::GameView::Prepared> ready = gViewPrefetch.take(c, pcDir, viewBlood(), viewMixOf(cfg));
                 if (ready)
                     std::printf("render: chapter %d's view was prepared ahead\n", c + 1);
+                if (gSurvivalArena >= 0) rr.view->extraAhead = 3;
                 if (!(ready ? rr.view->finish(std::move(ready), err) : rr.view->init(regions, dumps, texsets, c, err, pcDir, viewBlood(), viewMixOf(cfg)))) {
                     std::printf("render: chapter %d: %s (drawing stops)\n", c + 1, err.c_str());
                     gRenderFrame = nullptr;
@@ -7626,7 +8958,7 @@ int main(int argc, char* argv[])
                     gScene.afterFrame(r);
                     if (gRenderFrame)
                         gRenderFrame(r);
-                    if (std::getenv("HOTD_SCENE_DIFF")) {   // testing: the first frame that differs from the first watch's
+                    if (HOTD_ENV("HOTD_SCENE_DIFF")) {   // testing: the first frame that differs from the first watch's
                         static std::map<uint64_t, uint64_t> per;
                         static bool told = false;
                         const uint64_t h = hashRam(r);
@@ -7638,7 +8970,7 @@ int main(int argc, char* argv[])
                     }
                 }
                 const uint64_t h = hashRam(r);
-                if (std::getenv("HOTD_SCENE_DIFF")) {   // testing: the bytes that differ from the first watch's end
+                if (HOTD_ENV("HOTD_SCENE_DIFF")) {   // testing: the bytes that differ from the first watch's end
                     static std::map<uint32_t, std::vector<uint8_t>> first;
                     int shown = 0;
                     for (const port::Mem::Region& g : r.mem.regions())
@@ -7670,12 +9002,12 @@ int main(int argc, char* argv[])
                         "(seek %llu frames, %.1f s)\n", gScene.scene().chapter + 1, gScene.scene().scene, gScene.scene().name,
                         gScene.players, gScene.models ? "PC" : "arcade", (unsigned long long)gScene.foundAt,
                         (unsigned long long)gScene.watchFrom, (unsigned long long)gScene.seekFrames, double(SDL_GetTicksNS() - t0) / 1e9);
-            if (const char* clip = std::getenv("HOTD_SCENE_CLIP"); clip && gRenderFrame) {
+            if (const char* clip = HOTD_ENV("HOTD_SCENE_CLIP"); clip && gRenderFrame) {
                 // the scene once to an MP4 (H.264, 30 fps) through the local ffmpeg, then done (no replay checks)
                 char cmd[1024];
                 std::snprintf(cmd, sizeof cmd, "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s %dx%d -r 30 -i - "
                               "-c:v libx264 -preset slow -crf %s -pix_fmt yuv420p -movflags +faststart \"%s\"", w, h,
-                              std::getenv("HOTD_SCENE_CLIP_CRF") ? std::getenv("HOTD_SCENE_CLIP_CRF") : "26", clip);
+                              HOTD_ENV("HOTD_SCENE_CLIP_CRF") ? HOTD_ENV("HOTD_SCENE_CLIP_CRF") : "26", clip);
                 gClipPipe = _popen(cmd, "wb");
                 if (!gClipPipe) {
                     std::printf("scene view: ffmpeg did not start\n");
@@ -7907,6 +9239,7 @@ int main(int argc, char* argv[])
                         perfSummary("hud", gPerf.hud).c_str(), perfSummary("gpu_wait", gPerf.gpu).c_str(),
                         perfSummary("gl_state_calls", st).c_str());
             if (!gPerf.gpu3d.empty()) std::printf("PERF: %s\n", perfSummary("gpu_3d", gPerf.gpu3d).c_str());
+            if (!gPerf.gpuHud.empty()) std::printf("PERF: %s\n", perfSummary("gpu_hud", gPerf.gpuHud).c_str());
             if (!gPerf.fs3d.empty()) std::printf("PERF: %s\n", perfSummary("fs_screens_3d", gPerf.fs3d).c_str());
             for (const auto& [c, ms] : gPerf.chapterLoads)
                 std::printf("PERF: chapter %d load %.0f ms\n", c + 1, ms);
@@ -7960,7 +9293,8 @@ int main(int argc, char* argv[])
     // automated runs (checkpoints, screenshots at frames, auto start, input test) never appear on the main monitor and
     // never take focus (the user works on the PC meanwhile): created hidden, then shown on the second display without
     // activation if there is one (HOTD_WINDOW_DISPLAY=<index> picks another), else they stay hidden (offscreen drawing)
-    const bool automated = !inputTestFile.empty() || !shotAt.empty() || autoStart || !checkpoints.empty() || gTotdPlay ||
+    // (user 2026-12-23 "all of your runs should be headless": the tests' own variable alone hides the window, whatever the options)
+    const bool automated = std::getenv("HOTD_WINDOW_DISPLAY") != nullptr || !inputTestFile.empty() || !shotAt.empty() || autoStart || !checkpoints.empty() || gTotdPlay ||
                            std::getenv("HOTD_ONLINE_TEST") != nullptr ||   // (the online menu's test: hidden too)
                            std::getenv("HOTD_NET_KEYAIM_TEST") != nullptr ||   // (the online keyboard aim test: hidden too)
                            std::getenv("HOTD_NET_EDGE_TEST") != nullptr ||     // (bugs4: the second seat's Edge Reload test: hidden too)
@@ -7968,17 +9302,21 @@ int main(int argc, char* argv[])
                            std::getenv("HOTD_MENU_SHOT") != nullptr ||     // (remakemenu: the menu's pictures: hidden too)
                            std::getenv("HOTD_PREVIEW_TEST") != nullptr ||   // (menus3: the settings pictures' test: hidden)
                            std::getenv("HOTD_GALLERY_SHOT") != nullptr ||   // (the Gallery's pictures: hidden too)
+                           std::getenv("HOTD_MAKER_SHOT") != nullptr ||     // (charmaker: the Character Maker's pictures: hidden too)
+                           std::getenv("HOTD_CHARSEL_SHOT") != nullptr ||   // (charmaker: Character Select's picture: hidden too)
                            std::getenv("HOTD_JUKEBOX_SHOT") != nullptr ||   // (the Jukebox's pictures: hidden too)
                            std::getenv("HOTD_SCENE_TEST") != nullptr ||    // (the cut-scene viewer's test: hidden too)
-                           std::getenv("HOTD_CURSOR_TEST") != nullptr ||   // (padglyphs: the pad cursor's test: hidden)
+                           std::getenv("HOTD_CURSOR_TEST") != nullptr || std::getenv("HOTD_CHARSEL_PADS_TEST") != nullptr ||   // (padglyphs: the pad cursor's test: hidden)
                            std::getenv("HOTD_STARTUP_TIME") != nullptr ||  // (perf: the start-up time, hidden)
                            std::getenv("HOTD_VR_BUTTONS") != nullptr ||    // (vrflow: the VR controllers' scripted flow, hidden)
                            gMenuTourN > 0 ||                               // (menuperf: the menu's perf tour, hidden)
                            std::getenv("HOTD_RES_LOG") != nullptr ||       // (the resolution test: hidden)
                            std::getenv("HOTD_MENU_SEQ") != nullptr ||      // (menuperf: the menu's picture sequence: hidden too)
                            std::getenv("HOTD_MENU_PERF") != nullptr ||     // (the menu's frame times: hidden too)
+                           std::getenv("HOTD_MENU_STALLS") != nullptr ||   // (menulag: the menu's frame gaps: never the main monitor)
                            std::getenv("HOTD_SETUP_SHOTS") != nullptr ||   // (setup2: the setup pages' pictures, hidden)
                            std::getenv("HOTD_ZONE_TEST") != nullptr ||     // (the setup boxes' drop test: hidden)
+                           std::getenv("HOTD_ADDON_TEST") != nullptr ||    // (the add-on page's script: hidden)
                            std::getenv("HOTD_UPDATE_AUTO") != nullptr ||   // (setup2: the updater's test, hidden)
                            std::getenv("HOTD_KEYS") != nullptr ||          // (fxux: scripted keys, hidden)
                            std::getenv("HOTD_REC") != nullptr ||           // (qa1: a recorded window run, second monitor)
@@ -8081,7 +9419,15 @@ int main(int argc, char* argv[])
     SDL_Log("renderer: %s (%s)", gl::backendInUse().c_str(), reinterpret_cast<const char*>(gl::GetString(gl::VERSION)));
     gl::debugInit();             // compat: HOTD_GL_DEBUG=1's messages into hotd.log
     gl::logDriver("graphics");   // compat: vendor, renderer, OpenGL / GLSL versions (a warning below 3.3)
+    // mobile (docs/mobile.md): the touch controls: the phone / tablet APK (HOTD_PHONE), or HOTD_TOUCH_UI=1 (testing)
+#if defined(HOTD_PHONE)
+    touchInstall(cfg);
+#else
+    if (const char* tu = std::getenv("HOTD_TOUCH_UI"); tu && *tu == '1')
+        touchInstall(cfg);
+#endif
     util::crashHandlerCheck();   // rescrash: the driver's modules are loaded now (one may set its own handler)
+    if (launcher && inputTestFile.empty()) shaderwarm::start(cacheDir() + "graphics_ready.txt");   // (a PC's first start: the 3D's shaders)
     depthPrepassAuto();
     // rendering (rate: launcher "Frame rate" + "Vsync"): a cap of N fps = the frame limiter at the loop's end at N;
     // the display's refresh = with vsync on, vsync paces it (the limiter a little over the refresh only as the fallback
@@ -8217,6 +9563,7 @@ int main(int argc, char* argv[])
     menu.cfg = cfg;
     menu.cacheDir = cache;
     menu.wordmarkFile = game::Frontend::wordmarkFile;   // setup: our wordmark in its picture strip
+    menu.modsDir = modsFolderForPlayers(root, cache);   // the setup's HOTD2 Add-on page builds into it
     menu.packageRoot = packageFolder();                 // setup2: the setup's install / the updater (game/installer.h)
     // (testing) HOTD_ZONE_TEST=<a text file, one path a line; "A:" before a path: the arcade box>: each path dropped
     // on the setup's PC game box in turn, its verdict printed ("ZONE: <path> => <state> | <line> | ..."), then the end
@@ -8242,6 +9589,8 @@ int main(int argc, char* argv[])
         menu.notes.push_back("Developer: work RAM from " + std::filesystem::path(snapshot).filename().string() +
                              (std::filesystem::exists(snapshot) ? "" : " (NOT FOUND)"));
     if (!menu.init(err)) return util::fatalError("The launcher could not be drawn: " + err, playerRun);
+    // (testing) HOTD_ADDON_TEST=<script>: the HOTD2 Add-on page driven by its own events (game/addon_test.h), then the end
+    if (const char* at = std::getenv("HOTD_ADDON_TEST"); at && *at) return game::runAddonPageScript(menu, at);
     // (setup, user 2026-10-31: no welcome paragraph or health warning on the setup page any more; its own lines say
     // what each file is, and an empty result line asks for both files)
     game::Hud hud;
@@ -8273,13 +9622,29 @@ int main(int argc, char* argv[])
     // the Gallery (game/gallery.h): the main menu's Gallery page draws its model (loaded when the page opens, freed
     // when it closes)
     game::Gallery gallery;
+    gallery.ownHotd1 = std::getenv("HOTD_GALLERY_PACK") == nullptr;   // (testing: set: its HOTD1 side as the pack draws it)   // (h2front: the HOTD2 pack does not change its HOTD1 side)
     // pmfix2: the PC Mode extras' portraits (game/pm_portraits.h): 0 look in the settings folder, 1 open pmGallery, 2
     // make character pmPortraitCh, -1 done
     game::Gallery pmGallery;
+    pmGallery.mods = false;   // (menulag: the extras' portraits: the game's own models)
+    // charmaker: the Character Maker's pages and its turntable (game/charmaker_page.h; open while its pages are shown)
+    game::CharMakerPage charMaker;
+    game::Gallery makerGallery;
+    game::CharMakerThumbs makerThumbs;   // maker2: the picker grids' pictures (game/charmaker_thumbs.h)
+    game::Gallery::Paths makerPaths;     // (the turntable's files: the pictures' gallery opens with them too)
+    bool makerOn = false;
+    std::function<void(int, int)> drawMakerCharacter;   // creator: (set with the front end)
+    std::function<void(int, int)> drawPackPreview;      // the pack page's live preview (its own Gallery)
+    static game::EffectDemo effectDemo;                 // the Effects page's (the game itself)
+    game::Gallery packGallery;
+    game::PackDrawn packDrawn;   // (testing: game/pack_sweep.h)
+    long long menuFrame = 0;
+    uint64_t makerTick = 0;
     int pmPortraitState = std::getenv("HOTD_NO_PM_PORTRAITS") ? -1 : 0, pmPortraitCh = 0;
     int pmPortraitSet = -1, pmPortraitFailed = 0;   // pmpick: the model set loaded / being made (0 arcade, 1 PC); bits: failed
     uint64_t pmPortraitT0 = 0;
     bool galleryDrag = false;          // the left button held on the model's window: turning it
+    bool makerDrag = false;            // the same on the Character Creator's character
     float galleryDragX = 0, galleryDragY = 0;
     Uint64 galleryTick = 0;
     int galleryFrames = 0;             // HOTD_GALLERY_SHOT: frames the page has been drawn
@@ -8336,7 +9701,7 @@ int main(int argc, char* argv[])
     // (launcher.h kArcadeSongCue): the arcade sound board plays its code (started for it when the setting is the PC
     // sound, stopped again when the song ends: another song, the Jukebox, a game). The code goes in once the board's
     // program runs (Jukebox kBoardBoot, 0.25 s)
-    struct { uint32_t code = 0; Uint64 at = 0; bool on = false, ours = false; } menuBoard;
+    struct { uint32_t code = 0; Uint64 at = 0; bool on = false, ours = false; int picked = 0; } menuBoard;   // (songpick: a picked game song's cue)
     auto menuBoardStop = [&]() {
         if (!menuBoard.on)
             return;
@@ -8347,6 +9712,7 @@ int main(int argc, char* argv[])
             audio.stopBoard();
         menuBoard.on = menuBoard.ours = false;
         menuBoard.code = 0;
+        menuBoard.picked = 0;
     };
     auto menuBoardPlay = [&](uint32_t code) {
         menuBoardStop();
@@ -8376,10 +9742,14 @@ int main(int argc, char* argv[])
         if (audio.wavOpen())
             audio.renderFrame();   // (--audio-wav: the song in the file, as the Jukebox does)
         if (menuBoard.code && SDL_GetTicksNS() >= menuBoard.at) {
-            audio.cue(menuBoard.code);
+            if (menuBoard.picked)   // (songpick: as the game plays it: no mod replaces a picked song)
+                audio.playPick(game::SongTarget{menuBoard.picked, {}, false});   // (the board's: Music Source is not PC)
+            else
+                audio.boardCue(menuBoard.code);
             menuBoard.code = 0;
         }
     };
+    bool songHeard = false;   // songpick: the Audio page's pick plays; the menu's song comes back on leaving the page
     LengthsJob jukeboxMeasure;         // the arcade lengths' measuring processes (started on the first visit)
     Uint64 jukeboxLengthsRead = 0;
     // online co-op in the menu (src/net/online_menu.h): More Options > Online Co-op
@@ -8432,6 +9802,18 @@ int main(int argc, char* argv[])
         if (regions.empty()) arcadeRegions(re);
         a.romData = romDigest(regions);
         a.pcData = pmData(menu.cfg.pc).digest;
+        // charmaker: the Online pages' Your Character may be a Character Maker character (else this PC's Character
+        // Select picks): its preset goes along (validated on the other PCs), the wire carries its base character
+        int picks[2] = {a.pcChar[0], a.pcChar[1]};
+        for (int k = 0; k < 2; ++k)
+            if (!port::Game<port::A>::pm_custom(picks[k])) picks[k] = gCharPick[k];
+        charmakerNetArgs(a, picks);
+        for (int k = 0; k < 2; ++k)
+            if (port::Game<port::A>::pm_custom(a.pcChar[k])) {
+                const auto& l = game::charmaker::library().list;
+                const size_t i = size_t(a.pcChar[k] - port::Game<port::A>::kPmCustomFirst);
+                a.pcChar[k] = i >= l.size() ? 0 : l[i].rigged() ? game::charmaker::entryBase(l[i], k) : l[i].preset.female() ? 5 : 1;   // (no such character now: Auto)
+            }
     };
     int& netInfo = online.netInfo;   // F3 in an online game: Small (the ping in a corner) -> Detailed -> Off
     bool feLoaded = false, feFailed = false, autoArcade = false;
@@ -8441,16 +9823,20 @@ int main(int argc, char* argv[])
     // the main menu (0x420A60, frontend_state 6) -> the attract again. Off with --no-title / the launcher's "Title /
     // attract" off / the automated runs (--input-test, --auto-start)
     bool feAttract = false;   // the game screen runs that attract (it ends in the menu, not in Chapter 1)
-    const bool attractFirst = titleOpt != 0 && inputTestFile.empty() && !autoStart && sceneViewOpt < 0 &&   // (--scene-view: the viewer at once)
+    const bool attractFirst = titleOpt != 0 && inputTestFile.empty() && !autoStart && !autoPlayOpt && !cfg.autoPlay && sceneViewOpt < 0 &&   // (--scene-view: the viewer at once)
                              // (galact: the Gallery / Jukebox picture harnesses open their page at the menu; the boot attract
                              // took the window first and its end went back to the menu, closing the page: "left the page")
-                             !std::getenv("HOTD_GALLERY_SHOT") && !std::getenv("HOTD_JUKEBOX_SHOT");
+                             !std::getenv("HOTD_GALLERY_SHOT") && !std::getenv("HOTD_JUKEBOX_SHOT") && !std::getenv("HOTD_MAKER_SHOT") && !std::getenv("HOTD_CHARSEL_SHOT");
     static const int attractExitAt = std::getenv("HOTD_ATTRACT_EXIT") ? std::atoi(std::getenv("HOTD_ATTRACT_EXIT")) : -1;
     int attractFrames = 0;   // HOTD_ATTRACT_EXIT=N (developer, menuboot): Enter at the attract's N-th frame
     // liveattract: which attract the game screen runs: 0 the Classic boot's / the idle one (until a key), 1 the Remake
     // style's boot (SEGA logo, the story, the attract once: after the ranking the menu by itself), 2 the Gallery's
     // Attract Demo (until a key; then its page again)
     int attractKind = 0;
+    // GitHub #114 (user 2026-12-17): "Start Straight Into Arcade" is a cabinet: it boots into the attract (kind 3), loops it
+    // for ever, any button starts an Arcade game at once (default characters, no Character Select, no title) and the game
+    // over goes back to the attract; Esc in the attract is the way out to the main menu (cabinetLive off for the session)
+    bool cabinetBoot = false, cabinetLive = false, cabinetStart = false;
     bool attractRanked = false;   // (kind 1: the ranking came)
     bool bootTest = false;        // the input test: the Remake style's boot (splash, attract) though it skips the boot
     int feAction = -1;
@@ -8571,7 +9957,7 @@ int main(int argc, char* argv[])
     // but its native HID backend owns discovery and device I/O. Support stays opt-in through wiimotes.ini;
     // the environment switch is a development/test shortcut, not a new default.
     game::Wiimotes wiimotes;
-    pads.virtualOnly = !inputTestFile.empty() || std::getenv("HOTD_GALLERY_SHOT") || std::getenv("HOTD_JUKEBOX_SHOT") || std::getenv("HOTD_CURSOR_TEST");   // the input test: its own virtual pads only (a real pad plugged in changes nothing)
+    pads.virtualOnly = !inputTestFile.empty() || std::getenv("HOTD_GALLERY_SHOT") || std::getenv("HOTD_JUKEBOX_SHOT") || std::getenv("HOTD_CURSOR_TEST") || std::getenv("HOTD_CHARSEL_PADS_TEST");   // the input test: its own virtual pads only (a real pad plugged in changes nothing)
     // review 2026-11-12: the tests and picture runs leave the Wii Remotes out entirely (no backend, no scans, no
     // input): a remote switched on near the test PC changes nothing
     wiimotes.disabled = pads.virtualOnly || !shotAt.empty() || std::getenv("HOTD_MENU_SHOT") || std::getenv("HOTD_MENU_TYPE") ||
@@ -8587,8 +9973,9 @@ int main(int argc, char* argv[])
         SDL_Log("wiimotes: support on: reconnecting paired remotes (the Bluetooth search only from Scan for Remotes)");
     game::LightGuns lightGuns;
     gLightGuns = &lightGuns;
+    game::GunFeedback gunFeedback;   // GitHub #115: a light gun's recoil, LEDs and rumble (Controls > Light Gun Feedback)
     game::GunFlash gunFlash;   // padpass: the shot flash's cycle (Controls > Shot Flash)
-    if (!inputTestFile.empty() || std::getenv("HOTD_SCENE_TEST") || std::getenv("HOTD_CURSOR_TEST"))   // the hidden test window never has the focus: SDL would drop the pads' events
+    if (!inputTestFile.empty() || std::getenv("HOTD_SCENE_TEST") || std::getenv("HOTD_CURSOR_TEST") || std::getenv("HOTD_CHARSEL_PADS_TEST"))   // the hidden test window never has the focus: SDL would drop the pads' events
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     pads.configure(cfg);
     lightGuns.configure(cfg);
@@ -8651,6 +10038,38 @@ int main(int argc, char* argv[])
             fe.pcModeSeat(seat, act);
         return used;
     };
+    // Character Select with 3-4 players (the same screen 16, but the grid of 1-2 players): a seat's own pad takes the turn
+    // (its first press: the hand on that seat's pick), then works the whole page as any pad does, Start and the tabs
+    // included. The seats' keyboard keys step their picks as in PC Mode, but the keys that work every menu (arrows, Enter,
+    // Space, Q / E) work this one too. true: the event was used
+    auto charSelSeatEvent = [&](const SDL_Event& e, game::FrontendInput& in) -> bool {
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            const int seat = pads.playerOf(e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION ? e.gaxis.which : e.gbutton.which);
+            if (seat < 0 || seat >= fe.charSelPlayers || seat == fe.charSelectSeat())
+                return false;
+            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
+                fe.charSelectTurn(seat);
+                return false;   // (and the tab turns)
+            }
+            SDL_Event k;
+            if (!pads.menuKey(e, k))
+                return false;
+            if (k.type != SDL_EVENT_KEY_DOWN || k.key.scancode == SDL_SCANCODE_ESCAPE)
+                return e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION;   // (a stick's way back: read already; B / Back: the page's Exit)
+            fe.charSelectTurn(seat);
+            in.pad = true, in.keyboard = false;
+            return true;
+        }
+        if (e.type != SDL_EVENT_KEY_DOWN && e.type != SDL_EVENT_KEY_UP)
+            return false;
+        switch (e.key.scancode) {
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_UP: case SDL_SCANCODE_DOWN: case SDL_SCANCODE_RETURN:
+        case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: case SDL_SCANCODE_Q: case SDL_SCANCODE_E: case SDL_SCANCODE_PAGEUP:
+        case SDL_SCANCODE_PAGEDOWN: return false;
+        default: return pcSeatEvent(e);
+        }
+    };
     // perf (2026-10-21): the gamepad subsystem (~150 ms of Windows' device enumeration) starts after the first frame is
     // on the screen (the launcher / menu come up that much sooner); the input test's virtual pads at once, as before
     bool padsPending = inputTestFile.empty() && !pads.virtualOnly;
@@ -8700,6 +10119,7 @@ int main(int argc, char* argv[])
     std::future<LivePrep> liveJob;
     std::string liveKey, liveJobKey;   // the models / blood running, the ones loading
     std::string liveFailedKey;         // could not load with these (the hall until they change)
+    Uint64 liveBegan = 0;              // when it last started
     // remakefix (user 2026-10-22: "when loading, the background does not load quickly enough so it is stuck there"):
     // three textures (the one shown, the one drawn into, the one a cross-fade comes from), never a picture before its
     // first real frame (the story's first frames drew the wrong world: a pink, blocky Chapter 1 frame held for seconds),
@@ -8869,6 +10289,17 @@ int main(int argc, char* argv[])
             fe.liveHold = false;
         }
     };
+    // recap (docs/modding/scenes.md): a scene mod's options here (its stand-ins from the player's files, the Models setting)
+    auto sceneOptions = [&](const game::SceneChoice& c) {
+        game::ScenePlayer::Options o;
+        o.standIns = c.standIns;
+        std::string e;
+        if (!regions.empty() || arcadeRegions(e)) o.paths.regions = regions, o.paths.dumps = dumps, o.paths.texsets = texsets;
+        o.paths.pc = menu.pcOk ? menu.cfg.pc : std::string();
+        o.paths.blood = bloodOf(menu.cfg), o.paths.preferPc = menu.cfg.models == 1;
+        return o;
+    };
+    static game::SceneBackdrop sceneBackdrop;   // recap: Menu Background = a scene mod
     // the menu's frame: load / tick / draw the live attract (want: a Remake screen with its backdrop shows)
     auto liveFrame = [&](bool want, int ww, int wh) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -8877,8 +10308,24 @@ int main(int argc, char* argv[])
         if (off || menu.cfg.menuStyle != 1 || !feLoaded) {
             if (liveHost || liveJob.valid() || liveFbo)
                 liveStop(false);
+            sceneBackdrop.stop();
             fe.liveHold = false;
             return;
+        }
+        if (const game::SceneChoice* sc = game::sceneChoice(menu.cfg.menuScene); sc && want) {   // recap: the scene, looping
+            game::SceneBackdrop::Picture pic;
+            if (sceneBackdrop.frame(*sc, sceneOptions(*sc), ww, wh, pic)) {
+                if (liveHost || liveJob.valid() || liveFbo)
+                    liveStop(false);
+                fe.liveTex = pic.tex, fe.liveW = ww, fe.liveH = wh;
+                fe.liveHold = false, fe.liveMix = pic.mix, fe.liveOldTex = pic.oldTex, fe.liveOldW = ww, fe.liveOldH = wh;
+                liveCpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return;
+            }
+        } else if (sc) {
+            sceneBackdrop.hold();   // (another screen: held where it is, as the attract)
+        } else {
+            sceneBackdrop.stop();
         }
         const std::string pcDir = viewPcDirOf(menu.cfg, menu.pcOk);   // (mixmodels: PC or Mixed)
         game::ModelMix liveMix = viewMixOf(menu.cfg);
@@ -9071,19 +10518,20 @@ int main(int argc, char* argv[])
             }
             liveJobKey = key;
             const std::string rg = regions, dm = dumps, ts = texsets;
-            liveJob = std::async(std::launch::async, [rg, dm, ts, pcDir, blood, liveMix] {
+            liveJob = std::async(std::launch::async, [rg, dm, ts, pcDir, blood, liveMix, mods = game::GameView::modsAheadOfFirst()] {
                 LivePrep p;
                 p.host = std::make_unique<game::Host>();
                 if (!p.host->load(rg, std::string(), std::string(), p.err)) {
                     p.host.reset();
                     return p;
                 }
-                p.view = game::GameView::prepare(rg, dm, ts, 0, pcDir, blood, true, liveMix);
+                p.view = game::GameView::prepare(rg, dm, ts, 0, pcDir, blood, true, liveMix, mods);
                 return p;
             });
             SDL_Log("live attract: loading (%s models)", pcDir.empty() ? "arcade" : "PC");
         }
-        if (liveJob.valid() && liveJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        // (a PC's first start: the 3D's shaders may still be compiling, seconds: the still stays and the menu runs meanwhile)
+        if (liveJob.valid() && liveJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready && shaderwarm::ready()) {
             LivePrep p = liveJob.get();
             const std::string k = liveJobKey;
             liveJobKey.clear();
@@ -9103,7 +10551,7 @@ int main(int argc, char* argv[])
                 r.log = nullptr;
                 r.settings.difficulty = menu.cfg.difficulty;
                 r.settings.lives = menu.cfg.lives;
-                r.settings.bloodColor = menu.cfg.blood == 5 ? 0 : menu.cfg.blood == 4 ? (menu.cfg.models == 1 ? 1 : 0) : menu.cfg.blood;
+                r.settings.bloodColor = menu.cfg.blood == 5 || game::packblood::creature().on || game::bloodwounds::asCustom(menu.cfg) ? 0 : menu.cfg.blood == 4 ? (menu.cfg.models == 1 ? 1 : 0) : menu.cfg.blood;
                 runtimeModels(r, menu.cfg, !pcDir.empty());   // (mixmodels: pcModels and Mixed's rows)
                 r.fbiScreen = false;   // (a 2D-only screen)
                 r.jaText = menu.cfg.gameText == 1;   // (Game Text: the tutorial's texts)
@@ -9117,6 +10565,7 @@ int main(int argc, char* argv[])
                     r.chapterChanged = -1;
                 }
                 liveNext = SDL_GetTicksNS();
+                liveBegan = SDL_GetTicksNS();
                 SDL_Log("live attract: running (%s models)", pcDir.empty() ? "arcade" : "PC");
             } else {
                 SDL_Log("live attract: cannot start (%s): the hall picture", e2.c_str());
@@ -9156,8 +10605,9 @@ int main(int argc, char* argv[])
         }
         game::Runtime& r = liveHost->runtime();
         // fxux: the menu's draw-only Video settings on the live background too (Transparency stayed at its default)
-        r.transparency = menu.cfg.transparency, r.pcD3d = menu.cfg.pcRenderer == 1;
+        r.transparency = menu.cfg.transparency, r.blinkSmooth = menu.cfg.blinkSmooth, r.pcD3d = menu.cfg.pcRenderer == 1;
         r.hideSparks = !menu.cfg.hitSparks, r.hideBlood = !menu.cfg.bloodParticles;
+        game::GameView::setPcDirectTextures(menu.cfg.pcRenderer == 1);   // (#103: the next PC load's texture colours)
         // a frame the backdrop may show: the 3D's modes (game mode 1, the warning screen, is 2D only), not a part's first
         // frames (a part may start on another part's world), the story (mode 9) from its desk / telephone shot (its
         // first frames: black, and one frame of Chapter 1's world)
@@ -9412,13 +10862,14 @@ int main(int argc, char* argv[])
                (kind >= 0 && kind != game::kPreviewModels || has(game::kPreviewModels, 0)) &&
                (kind >= 0 && kind != game::kPreviewMarks || (has(game::kPreviewMarks, 0) && has(game::kPreviewMarks, 1))) &&
                (kind >= 0 && kind != game::kPreviewTransp || m == 1 ||
-                (has(game::kPreviewTransp, 0) && has(game::kPreviewTransp, 1) && has(game::kPreviewTransp, 2)));
+                (has(game::kPreviewTransp, 0) && has(game::kPreviewTransp, 1) && has(game::kPreviewTransp, 2))) &&
+               (kind >= 0 && kind != game::kPreviewSubs || m == 1 || (has(game::kPreviewSubs, 0) && has(game::kPreviewSubs, 1)));
     };
     // fxux: the next run wanted after phase `from` for models m (-1: none): 1 Chapter 1 (no input past the bridge's
     // fire: Models' bridge, Hit Marks' frame), 2 Chapter 1 again with the --autofire player all the way (the checks'
     // run: Transparency's pools on the bridge to the mansion; the arcade models)
     auto prvNextPhase = [&](int m, int from) {
-        if (from < 1 && (!prvHave(m, game::kPreviewModels) || !prvHave(m, game::kPreviewMarks))) return 1;
+        if (from < 1 && (!prvHave(m, game::kPreviewModels) || !prvHave(m, game::kPreviewMarks) || !prvHave(m, game::kPreviewSubs))) return 1;
         if (from < 2 && !prvHave(m, game::kPreviewTransp)) return 2;
         return -1;
     };
@@ -9443,7 +10894,7 @@ int main(int argc, char* argv[])
     // a runtime for prvModels' run loaded on a worker (withView: its view prepared too; else the one kept)
     auto prvLoad = [&](bool withView) {
         const std::string rg = regions, dm = dumps, ts = texsets, pcDir = prvModels == 1 ? menu.cfg.pc : std::string();
-        prvJob = std::async(std::launch::async, [rg, dm, ts, pcDir, withView] {
+        prvJob = std::async(std::launch::async, [rg, dm, ts, pcDir, withView, mods = withView ? game::GameView::modsAheadOfFirst() : nullptr] {
             PrvPrep p;
             p.host = std::make_unique<game::Host>();
             if (!p.host->load(rg, std::string(), std::string(), p.err)) {
@@ -9451,7 +10902,7 @@ int main(int argc, char* argv[])
                 return p;
             }
             if (withView)
-                p.view = game::GameView::prepare(rg, dm, ts, 0, pcDir, 0, true);
+                p.view = game::GameView::prepare(rg, dm, ts, 0, pcDir, 0, true, {}, mods);
             return p;
         });
     };
@@ -9477,7 +10928,7 @@ int main(int argc, char* argv[])
             }
             if (was != now) {
                 for (int m = 0; m < 2; ++m)
-                    for (int kind : {game::kPreviewBlood, game::kPreviewModels, game::kPreviewMarks, game::kPreviewTransp})
+                    for (int kind : {game::kPreviewBlood, game::kPreviewModels, game::kPreviewMarks, game::kPreviewTransp, game::kPreviewSubs})
                         for (int v = 0; v < 3; ++v)   // (fxux: the marks' / pools' choices too)
                             std::filesystem::remove(game::previewBaseFile(prvDir, m, kind, v), ec);
                 if (std::FILE* f = std::fopen(stamp.c_str(), "wb")) {
@@ -9508,7 +10959,10 @@ int main(int argc, char* argv[])
             return true;
         }
         if (prvJob.valid()) {
-            if (prvJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            // (its view's upload is ~0.1-0.4 s of one menu frame: not while the shaders still compile, a first start's seconds,
+            // and not in the frames the live attract starts in)
+            if (prvJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready || !shaderwarm::ready() || liveJob.valid() ||
+                SDL_GetTicksNS() - liveBegan < 700'000'000)
                 return true;
             PrvPrep p = prvJob.get();
             std::string e2 = p.err;
@@ -9559,11 +11013,13 @@ int main(int argc, char* argv[])
         const uint64_t transpAt = uint64_t(transpOpt ? std::max(1, std::atoi(transpOpt)) : game::kPreviewTranspFrame);
         const bool wantMarks = prvPhase == 1 && !prvHave(prvModels, game::kPreviewMarks);
         const bool wantBridge = prvPhase == 1 && !prvHave(prvModels, game::kPreviewModels);
+        const bool wantSubs = prvPhase == 1 && !prvHave(prvModels, game::kPreviewSubs);
         const bool wantTransp = prvPhase == 2 && !prvHave(prvModels, game::kPreviewTransp);
         std::vector<uint64_t> stops;
         if (prvPhase == 0)
             stops.push_back(uint64_t(game::kPreviewFrame));
         else {
+            if (wantSubs) stops.push_back(uint64_t(game::kPreviewSubsFrame));
             if (wantMarks) stops.push_back(marksAt);   // (phase 2: Transparency's alone)
             if (wantBridge) stops.push_back(bridge);
             if (wantTransp) stops.push_back(transpAt);
@@ -9639,6 +11095,17 @@ int main(int argc, char* argv[])
                     hud.translucentMarks = was;
                     std::fill(std::begin(hud.drawCross), std::end(hud.drawCross), cross);
                 }
+                if (prvPhase == 1 && stop == uint64_t(game::kPreviewSubsFrame) && wantSubs) {   // (the 3D alone, then with the game's own line)
+                    prvView->draw(r, fw, fh);
+                    saveFx(game::kPreviewSubs, 1, prvView->renderer.readBack(fw, fh));
+                    const int mode = subs::mode(), size = subs::sizePercent();
+                    const std::string font = subs::modFontFile();
+                    subs::configure(subs::kOriginal, 100), subs::setModFont("");   // (as the game shows it, whatever is set)
+                    const float aim[4][2] = {};
+                    hud.draw(r, fw, fh, aim, false, {});
+                    saveFx(game::kPreviewSubs, 0, prvView->renderer.readBack(fw, fh));
+                    subs::configure(mode, size), subs::setModFont(font);
+                }
                 if (stop == transpAt && wantTransp) {
                     const int was = r.transparency;
                     for (int v = 0; v < 3; ++v) {
@@ -9710,6 +11177,7 @@ int main(int argc, char* argv[])
             return false;
         }
         const uint64_t s3 = SDL_GetTicksNS();
+        game::gameBoundary(nullptr, hud);   // v150fix (B1): the last game's weapon icons never carried into this one
         if (vrMenuView) {   // (questfb2: the menus' hands' view: the new game loads its own)
             vrMenuView->shutdown();
             vrMenuView.reset();
@@ -9723,6 +11191,7 @@ int main(int argc, char* argv[])
         std::unique_ptr<game::GameView::Prepared> ready = gViewPrefetch.take(viewChapter, viewPc, viewBlood(), viewMixOf(cfg));
         if (ready)
             SDL_Log("start: the view was prepared ahead");
+        if (gSurvivalArena >= 0) view->extraAhead = 3;
         if (!(ready ? view->finish(std::move(ready), err) : view->init(regions, dumps, texsets, viewChapter, err, viewPc, viewBlood(), viewMixOf(cfg)))) {
             SDL_Log("%s", err.c_str());
             menu.status.push_back("Cannot start: " + err);
@@ -9803,6 +11272,7 @@ int main(int argc, char* argv[])
                         pads.padOf(p) ? pads.padName(p).c_str() : "none connected yet", game::kPadStyleNames[pads.styleOf(p)]);
         if (cross) SDL_SetCursor(cross);
         pause.reset();
+        gFreeze = false;   // (#112)
         paused = false;
         // rate: the game speed (an online game: the host's), the presentation, no frame to blend from yet
         tick = gameTickPeriod(cfg.gameSpeed);
@@ -9821,6 +11291,9 @@ int main(int argc, char* argv[])
     auto leaveGame = [&]() {
         gPhoto.leave();    // (photomode: never carried into the menus or the next game)
         audio.silence();   // Esc to the main menu: the game's music and sounds end there (user, 2026-10-16)
+        // v150fix (B1, "switching modes the gun icon still stays"): Survival's / Horde's weapons end with their game
+        // (Weapons::end had no caller), the HUD's weapon icons with it
+        game::gameBoundary(host.loaded() ? &host.runtime() : nullptr, hud);
         if (gVr && view) {   // questfb2: kept for the menus' hands in VR (freed when the next game starts)
             if (vrMenuView) vrMenuView->shutdown();
             vrMenuView = std::move(view);
@@ -9880,6 +11353,7 @@ int main(int argc, char* argv[])
     auto startOnline = [&]() -> bool {
         net::Settings ns;
         gNet = online.take(ns);
+        if (gNet) charmakerNetHook(*gNet);
         if (gNet) gNet->askOnDrop = true;   // (a player leaving: the game waits for the host's choice)
         gNetTimeout = netArgs.timeout;
         netGameSettings = ns;
@@ -9923,6 +11397,7 @@ int main(int argc, char* argv[])
     // counts). Phase 0: before the events are polled, 1: after the frame, 2: back in the launcher (the end).
     std::function<void(int, game::Runtime&, int, int)> inputTest;
     if (!inputTestFile.empty()) {
+        util::menuClock().beginTest();   // (a stalled PC cannot use up a menu timer between two of its frames)
         struct T {
             int it = -1, checks = 0, fails = 0, stage = 0, wait = 0;   // stage: 0 first game, 1 Start again, 2 second game, 3 end screen left
             uint32_t frames0 = 0, shots0[2] = {}, reloads0[2] = {}, starts0[2] = {};
@@ -9990,8 +11465,10 @@ int main(int argc, char* argv[])
                 static const double limitS = std::getenv("HOTD_INPUT_TEST_LIMIT") ? std::atof(std::getenv("HOTD_INPUT_TEST_LIMIT")) : 1800.0;
                 const double el = double(now - s.startNs) / 1e9;
                 auto where = [&]() {
+                    // (before the first game the launcher's calls have no runtime: `rt` then refers to nothing, and reading it
+                    // crashed a loaded run whose 30 s progress line fell there)
                     return "stage " + std::to_string(s.stage) + ", step wait " + std::to_string(s.wait) + ", attract frames " +
-                           std::to_string(s.attractFrames) + ", game frame " + std::to_string(rt.frameCount) + ", " +
+                           std::to_string(s.attractFrames) + ", game frame " + std::to_string(host.loaded() ? rt.frameCount : 0) + ", " +
                            std::to_string(s.checks) + " checks so far";
                 };
                 if (now - s.beatNs >= 30000000000ull) {
@@ -10248,10 +11725,10 @@ int main(int argc, char* argv[])
                         {140, 70, 100, "Audio", "Video > the Audio tab: the Audio page"},
                         // keybind: Controls > Keys & Buttons, Key: Fire clicked, G pressed, Reset Keys, Escape
                         {249, 70, 100, "Controls", "Audio > the Controls tab: the Controls page"},
-                        {500, 204, 100, "Keys & Buttons", "Controls > Keys & Buttons: its page"},   // (uxpolish: the 5th row)
-                        {500, 256, 100, "Keys & Buttons", "Key: Fire clicked: waiting for a key", SDL_SCANCODE_UNKNOWN, 1},
+                        {150, 260, 100, "Keys & Buttons", "Controls > Keys & Buttons: its page"},   // (uxpolish: the 5th row)
+                        {150, 286, 100, "Keys & Buttons", "Key: Fire clicked: waiting for a key", SDL_SCANCODE_UNKNOWN, 1},
                         {-1, -1, 100, "Keys & Buttons", "G pressed", SDL_SCANCODE_G, 2},
-                        {500, 360, 100, "Keys & Buttons", "Reset Keys clicked", SDL_SCANCODE_UNKNOWN, 3},
+                        {150, 390, 100, "Keys & Buttons", "Reset Keys clicked", SDL_SCANCODE_UNKNOWN, 3},
                         {-1, -1, 100, "Controls", "Escape on Keys & Buttons: the Controls page"},
                         {-1, -1, 2, nullptr, "Escape on a category page: Options"},
                         {-1, -1, 1, nullptr, "Escape on Options: the main menu"},
@@ -10268,11 +11745,11 @@ int main(int argc, char* argv[])
                         {-1, -1, 19, nullptr, "C on the Gallery: its Cut-scenes page", SDL_SCANCODE_C},
                         {-1, -1, 19, nullptr, "Cut-scenes > Attract Demo, a click: back on the Cut-scenes page", SDL_SCANCODE_UNKNOWN, 6},
                         {-1, -1, 1, nullptr, "Escape on the Cut-scenes page: Extras"},
-                        {320, 284, 20, nullptr, "Extras > Jukebox: its page", SDL_SCANCODE_UNKNOWN, 4},
+                        {320, 316, 20, nullptr, "Extras > Jukebox: its page", SDL_SCANCODE_UNKNOWN, 4},
                         {-1, -1, 1, nullptr, "Escape on the Jukebox: Extras", SDL_SCANCODE_UNKNOWN, 5},
-                        {320, 316, 8, nullptr, "Extras > High Scores: the tables"},
+                        {320, 348, 8, nullptr, "Extras > High Scores: the tables"},
                         {-1, -1, 1, nullptr, "Escape on High Scores: Extras"},
-                        {320, 348, 1, nullptr, "Extras > Back: the main menu"},
+                        {320, 380, 1, nullptr, "Extras > Back: the main menu"},
                         // uxpolish: Quit / Escape on the main menu ask first (Are you sure?); Escape there is No
                         {-1, -1, 21, nullptr, "Escape on the main menu: Quit's question"},
                         {-1, -1, 1, nullptr, "Escape on Quit's question (No): the main menu"},
@@ -10482,6 +11959,18 @@ int main(int argc, char* argv[])
                         }
                         if (at == 0 && st.act == 2)
                             menu.cfg.menuStyle = 0;
+                        // (user 2026-12-23 "Yes, fix the test") on a busy PC the Remake main menu can fade away (5 s idle) before a
+                        // step's key: the key only woke it and every later step was one behind. A key the menu does not use
+                        // wakes it first, and the step waits until it is back (at most 300 frames); every check stays
+                        static int wakeHold = 0;
+                        if (at == 3 && fe.screen() == 1 && fe.menuFade() > 0.0f && wakeHold < 300) {
+                            if (wakeHold++ == 0)
+                                press(SDLK_F15, SDL_SCANCODE_F15);
+                            --s.wait;
+                            return;
+                        }
+                        if (at == 4)
+                            wakeHold = 0;
                         // galfix3 (user 2026-10-28: "the mouse is stuck in place" in the Gallery): two moves on the page
                         // (inside the portraits layout's left part too); the menu's pointer must follow each
                         if (st.act == 39 && (at == 6 || at == 16))
@@ -10610,7 +12099,7 @@ int main(int argc, char* argv[])
                             if (at == 0) {
                                 s.attractFrames = 0, s.attractModes.clear(), s.splashArt = false;
                                 bootTest = true;
-                                fe.splashStart(uint32_t(SDL_GetTicks()), false, menu.cfg.menuStyle == 1);
+                                fe.splashStart(uint32_t(util::menuTicks()), false, menu.cfg.menuStyle == 1);
                             }
                             if (at == 5) {
                                 expect(fe.splashActive() && fe.splashStage() == 0, "Remake boot: the SEGA logo first");
@@ -10924,7 +12413,7 @@ int main(int argc, char* argv[])
                             fe.pcChars[2] = 6;
                             fe.pcModeSeat(2, game::Frontend::kPcNext);
                             const int x1 = fe.pcChars[2];
-                            fe.pcChars[2] = 19;
+                            fe.pcChars[2] = port::Game<port::A>::kPmCharCount - 1;
                             fe.pcModeSeat(2, game::Frontend::kPcNext);
                             const int x2 = fe.pcChars[2];
                             fe.pcChars[0] = 1;
@@ -10932,7 +12421,7 @@ int main(int argc, char* argv[])
                             const int x3 = fe.pcChars[0];
                             fe.pcChars[2] = 17;
                             pcModeTakePicks(fe);
-                            expect(x1 == 7 && x2 == 0 && x3 == 19 && gPcChars[2] == 17 && game::Frontend::pcExtraNotes(17).size() == 2 &&
+                            expect(x1 == 7 && x2 == 0 && x3 == port::Game<port::A>::kPmCharCount - 1 && gPcChars[2] == 17 && game::Frontend::pcExtraNotes(17).size() == 2 &&
                                        game::Frontend::pcExtraNotes(19).size() == 3 && game::Frontend::pcExtraNotes(6).empty() &&
                                        port::Game<port::A>::pm_rules_char(17) == 6 && port::Game<port::A>::pm_rules_char(19) == 5,
                                    "PC Mode, Extra Characters: Researcher > Researcher (1), Sophie (zombie) > No Player, Rogan < Sophie (zombie); Dr. Curien reaches the game" + state());
@@ -11362,6 +12851,8 @@ int main(int argc, char* argv[])
                 }
                 expect(s.skipStep == 10 && s.bossSkip == 7, "the cut-scenes: pause, hold-to-skip all done (opening step " + std::to_string(s.skipStep) + ", Hermit step " + std::to_string(s.bossSkip) + ")");
                 expect(s.stage == 3, "Esc on the end screen: back in the main menu (stage " + std::to_string(s.stage) + ")");
+                if (util::menuClock().stalls())
+                    log("stalled %d times, %.1f s (HOTD_TEST_STALL)", util::menuClock().stalls(), double(util::menuClock().stalledMs()) / 1000);
                 log("%d checks, %d failed", s.checks, s.fails);
                 std::fclose(s.out);
                 s.out = nullptr;
@@ -12060,6 +13551,16 @@ int main(int argc, char* argv[])
     }
     // menuart: the front end after a passed files check (the PC art from the player's PC files); false: the text
     // launcher's flow as before (no PC files / the art cannot be read)
+    // the menu's song now (Options > Audio > Menu Music): a song of the game by its cue, else the picked file (kPickedMenuCue)
+    constexpr int kPickedMenuCue = 2000;
+    auto menuSongNow = [&]() {   // (an older menumusic= not yet taken over is a pick too: no mod's song over it)
+        const std::string& pick = menu.cfg.songPick[game::kMenuSongSlot];
+        return game::menuSongTarget(pick, pick.empty() && menu.cfg.menuMusic != 12 ? std::string() : modMenuSong(), songSources());
+    };
+    auto menuCueNow = [&]() {
+        const game::SongTarget t = menuSongNow();
+        return !t.file.empty() ? kPickedMenuCue : t.cue ? t.cue : menu.cfg.menuSongCue();
+    };
     auto enterMenu = [&]() -> bool {
         if (!launcher || feFailed)
             return false;
@@ -12097,6 +13598,13 @@ int main(int argc, char* argv[])
                         writePngRgba(std::string(dd) + "/spr_" + std::to_string(id) + ".png", sw, sh, fe.sprites().image(id));
                 }
             fe.onCue = [&](int c) {
+                if (c == fe.menuCue) c = fe.menuCue = menuCueNow();   // (a mod switched On or Off since: its menu song)
+                if (c == kPickedMenuCue) {   // Menu Music: a HOTD2 song, the player's file or a mod's; one that will not play: the menu's own song
+                    menuBoardStop();
+                    audio.stopPcSound();
+                    if (!audioOn || audio.playPick(menuSongNow())) return;
+                    c = game::songSlotDefaultCue(game::kMenuSongSlot);
+                }
                 if (audio.traceCues)
                     SDL_Log("[sound] front end: PC cue %d %s", c, audio.describe(c).c_str());
                 if (c >= game::kArcadeSongCue) {   // prerel: an arcade-only menu song (launcher.h)
@@ -12106,13 +13614,7 @@ int main(int argc, char* argv[])
                 // deckmusic (GitHub #94, Steam Deck: no menu music, no log to tell why): a menu song cue (launcher.h
                 // menuSongs) always says what became of it in hotd.log, and every way it cannot play from a CD file ends
                 // on the arcade's own song
-                bool menuSong = false;
-                {
-                    int n = 0;
-                    const game::MenuSong* k = game::menuSongs(n);
-                    for (int i = 0; i < n; ++i)
-                        menuSong |= k[i].cue == c;
-                }
+                const bool menuSong = c >= 8 && c <= 22;
                 if (menuSong && !audioOn) {
                     static bool said = false;
                     if (!said) SDL_Log("menu music: no sound at all (the \"no sound:\" line above says why)");
@@ -12124,6 +13626,14 @@ int main(int argc, char* argv[])
                 if (menuSong && audio.cueType(c) != 3) {
                     SDL_Log("menu music: THOTD.EXE's cue %d is not a song (type %d, another version of THOTD.EXE?): the arcade's song %#x",
                             c, audio.cueType(c), 0xA01000u + unsigned(c - 8));
+                    menuBoardPlay(0xA01000u + uint32_t(c - 8));
+                    return;
+                }
+                // GitHub #105: Music Source: Arcade = the arcade's own song even when the CD files are there (Auto and PC: the CD
+                // file when there is one, as before)
+                // (an On mod's own file for it, e.g. the HOTD2 pack's, plays with every source, as in the chapters)
+                if (menuSong && menu.cfg.musicSource == 1 && audio.cueType(c) == 3 && modMusicFile(audio.cueValue(c)).empty()) {
+                    SDL_Log("menu music: Music Source is Arcade: the arcade's song %#x", 0xA01000u + unsigned(c - 8));
                     menuBoardPlay(0xA01000u + uint32_t(c - 8));
                     return;
                 }
@@ -12150,7 +13660,7 @@ int main(int argc, char* argv[])
             // (p2bot.. p4bot) get a random pick, ready
             fe.startPcMode = [&]() {
                 const bool cpu[4] = {false, menu.cfg.seatBot[1] > 0, menu.cfg.seatBot[2] > 0, menu.cfg.seatBot[3] > 0};
-                fe.pcModeOpen(gNet ? 2 : menu.cfg.players, cpu, uint32_t(SDL_GetTicks()));
+                fe.pcModeOpen(gNet ? 2 : menu.cfg.players, cpu, uint32_t(util::menuTicks()));
             };
             fe.onPcModeStart = [&]() { feAction = 16; };
             if (kTotdMode)   // (rel130: in the release builds too, HOTD_TOTD_MODE)
@@ -12196,6 +13706,247 @@ int main(int argc, char* argv[])
             fe.startBossMode = [&]() { fe.screenBossMode(); };   // the menu's Boss Mode entry (0x422B90)
             // the Gallery (game/gallery.h): the models of the player's own files; needs the arcade files (the
             // skeletons and motions pose both sources)
+            // charmaker (the user's own idea, 2026-12-17; game/charmaker_page.h): Extras > Character Maker: the settings
+            // page's rows on the left, the character on a turntable at the right (its own Gallery: Chapter 4's stage)
+            charMaker.prefDir = cacheDir();
+            charMaker.saveAtOnce = false;   // creator: Save / the question when leaving
+            charMaker.gameBlood = [&]() {   // creator2: Default's square: the draft's body's game's (a pack's bodies: its Creature Blood)
+                if (const game::charmaker::Preset* p = charMaker.preview(); p && p->packed())
+                    if (const auto& pick = game::packblood::creature(); pick.on) return pick.rainbow ? game::charmaker::kBloodRainbow : int(pick.rgb);
+                if (game::rainbowBloodSettings().blood() && game::rainbowBloodSettings().creature != 2) return game::charmaker::kBloodRainbow;
+                return menu.cfg.blood == 5 ? int(menu.cfg.bloodRgb & 0xFFFFFF) : game::charmaker::bloodPreset(menu.cfg.blood);
+            };
+            charMaker.pcModels = [&]() { return makerGallery.isOpen() && makerGallery.source() == Source::PC; };   // creator
+            charMaker.copy = [](const std::string& s) { SDL_SetClipboardText(s.c_str()); };
+            charMaker.paste = []() {
+                char* t = SDL_GetClipboardText();
+                std::string s = t ? t : "";
+                SDL_free(t);
+                return s.substr(0, 4096);
+            };
+            charMaker.creatureUnlocked = []() { return true; };   // (user 2026-12-28: "do not lock the hotd1 characters no more")
+            charMaker.changed = []() { game::charmaker::syncCharacterTable(true); };
+            charMaker.thumb = [&](int slot, int type, int& w, int& h) {   // maker2: the picker grids' pictures
+                w = game::CharMakerThumbs::kW, h = game::CharMakerThumbs::kH;
+                if (const game::charmaker::Preset* p = charMaker.preview()) {   // (their wounds in the draft's blood color)
+                    const int b = p->blood() >= 0 ? p->blood() : charMaker.gameBlood();
+                    makerThumbs.wound = b == game::charmaker::kBloodRainbow ? -1 : b;
+                }
+                return makerThumbs.get(makerGallery.isOpen() ? makerGallery.source() : Source::Arcade, slot, type);
+            };
+            static game::PackPageState packState;
+            fe.hotd1Picture = [&](const std::string& what, int& w, int& h, std::vector<uint8_t>& rgba) {
+                if (what.rfind("scene:", 0) == 0) {   // (game/pack_scene.h: the pack page's example pictures)
+                    game::packscene::Hotd1Art art;
+                    art.arcade = [&](uint32_t s, game::packscene::Picture& p) {
+                        std::string e;
+                        return arcadeRegions(e) && game::hudmods::arcadeSpritePicture(regions, s, p.w, p.h, p.rgba, e);
+                    };
+                    art.pc = [&](int s, game::packscene::Picture& p) {
+                        p.w = fe.sprites().width(s), p.h = fe.sprites().height(s), p.rgba = fe.sprites().image(s);
+                        return p.w > 0 && p.h > 0 && !p.rgba.empty();
+                    };
+                    art.sight = [&](game::packscene::Picture& p) { return fe.hotd1Picture("sight", p.w, p.h, p.rgba); };
+                    art.subtitled = [&](bool line, game::packscene::Picture& p) {
+                        std::string e;
+                        return readPngRgba(game::previewBaseFile(prvDir, 0, game::kPreviewSubs, line ? 0 : 1), p.w, p.h, p.rgba, e);
+                    };
+                    game::packscene::Picture p;
+                    if (!game::packscene::compose(what, art, p)) return false;
+                    w = p.w, h = p.h, rgba = std::move(p.rgba);
+                    return true;
+                }
+                if (what == "sight") {
+                    game::SightArt art;
+                    if (!game::sightSpriteArt(menu.pcOk ? &fe.sprites() : nullptr, 0, 0, 960, art) && !game::sightSpriteArt(nullptr, 0, 0, 960, art)) return false;
+                    w = art.w, h = art.h, rgba = std::move(art.rgba);
+                    return w > 0;
+                }
+                std::string e;
+                if (!arcadeRegions(e)) return false;
+                return game::hudmods::arcadeSpritePicture(regions, what == "card" ? 0x32u /* Tragedy */ : what == "027" ? 0x26u /* (the logo is two layers: its red letters) */ : uint32_t(std::strtoul(what.c_str(), nullptr, 16)), w, h, rgba, e);
+            };
+            drawPackPreview = [&](int w, int h) {   // the pack page's model, with the mods its options would switch on
+                const game::PackView& v = fe.packView();
+                const int* r = fe.creatorStage;
+                packGallery.pollSubjects();   // (the looks being read ahead)
+                if (v.demo >= 0 && r[2] > 0 && r[3] > 0) {   // the Effects page: the game itself (game/effect_demo.h)
+                    std::string gerr;
+                    if (!arcadeRegions(gerr)) return;
+                    static uint64_t last = 0;
+                    const uint64_t t = SDL_GetTicksNS();
+                    const double sec = last ? std::min(0.1, double(t - last) / 1e9) : 0.0;
+                    last = t;
+                    float s, x0, y0;
+                    game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(w), float(h), s, x0, y0);
+                    const int bx = int(x0 + float(r[0] + 1) * s), by = int(y0 + float(r[1] + 1) * s), bw = int(float(r[2] - 2) * s), bh = int(float(r[3] - 2) * s);
+                    game::EffectDemo::Files f;
+                    f.regions = regions, f.dumps = dumps, f.texsets = texsets;
+                    if (menu.pcOk && menu.cfg.models == 1) f.pc = menu.cfg.pc;
+                    f.base = v.demoBase, f.hotd2Fx = v.demoHotd2Fx;
+                    f.blood = f.base ? 0 : bloodOf(menu.cfg);   // (HOTD1's own red)
+                    effectDemo.play = [](game::Runtime& run, int frame) {
+                        const bool quiet = gAutofireQuiet;
+                        gAutofireQuiet = true;
+                        autofire(run, frame);
+                        gAutofireQuiet = quiet;
+                    };
+                    if (effectDemo.frame(game::EffectDemo::Scene(v.demo), f, bw, bh, sec)) effectDemo.show(bx, h - by - bh);
+                    gl::Viewport(0, 0, w, h);
+                    return;
+                }
+                if (v.preview.empty() || r[2] <= 0 || r[3] <= 0) return;
+                static bool failed = false;
+                static std::string made, sig;
+                static bool packed = false, spins = false;   // (packed: the pack draws it, not HOTD1)
+                static uint64_t spinFrom = 0;
+                static game::packblood::Pick pick;
+                // (testing, the sweep's check: COLD each new picture from a Gallery just opened, the reference; STALE the
+                // picture never worked out again: the mutant that must fail it)
+                static const bool cold = std::getenv("HOTD_PACK_PICTURE_COLD") != nullptr, stale = std::getenv("HOTD_PACK_PICTURE_STALE") != nullptr;
+                if (!packGallery.isOpen()) {
+                    if (failed) return;
+                    std::string gerr;
+                    game::Gallery::Paths gp;
+                    if (arcadeRegions(gerr)) gp.regions = regions, gp.dumps = dumps, gp.texsets = texsets;
+                    gp.pc = menu.pcOk ? cfg.pc : std::string();
+                    gp.blood = viewBlood();
+                    if (!packGallery.open(gp, gerr)) {
+                        SDL_Log("pack page preview: %s", gerr.c_str());
+                        failed = true;
+                        return;
+                    }
+                    if (menu.cfg.models == 1 && packGallery.hasSource(Source::PC)) packGallery.setSource(Source::PC);
+                    packGallery.autoTurn = false;
+                    packGallery.light = 0;
+                }
+                // what it stands for: worked out again when the name or the mod choices change
+                std::string state = v.preview + "\n#" + std::to_string(v.part);   // (the part too: what is read ahead follows it)
+                for (const auto& [k, val] : menu.cfg.modSettings) state += "\n" + k + "=" + val;
+                for (const std::string& m : menu.cfg.modsOn) state += "\n+" + m;
+                for (const std::string& m : menu.cfg.modsOff) state += "\n-" + m;
+                if (state != made && !(stale && !made.empty())) {
+                    made = state;
+                    if (cold) packGallery.close();
+                    if (cold) {
+                        std::string gerr;
+                        game::Gallery::Paths gp;
+                        if (arcadeRegions(gerr)) gp.regions = regions, gp.dumps = dumps, gp.texsets = texsets;
+                        gp.blood = viewBlood();
+                        packGallery.open(gp, gerr);
+                        packGallery.autoTurn = false, packGallery.light = 0;
+                    }
+                    const auto onOf = [&](const game::LaunchConfig& cf) {
+                        std::vector<ModPack> on;
+                        for (const auto& [p, isOn] : packOrder(cf))
+                            if (isOn) on.push_back(*p);
+                        return on;
+                    };
+                    const game::Gallery::SubjectAsk ask = game::packSubject(packGallery, v.preview, onOf(menu.cfg), allPacks,
+                                                                            game::packHotd1Looks(menu.cfg), v.showBlood);
+                    pick = game::packblood::pickAmong(menu.cfg, onOf(menu.cfg), game::packblood::kCreature);
+                    packed = !ask.rig.empty() || std::any_of(ask.view.begin(), ask.view.end(), [](const ModPack& m) { return !m.modelRepls.empty() && !m.parent.empty(); });
+                    if (ask.spin && !spins) spinFrom = SDL_GetTicksNS();
+                    spins = ask.spin;
+                    sig = !ask.sig.empty() && packGallery.showSubject(ask) ? ask.sig : std::string();
+                    packGallery.prefetch(game::packAhead(packGallery, menu.cfg, allPacks, packState, onOf));
+                }
+                if (sig.empty()) return;
+                packGallery.faceYaw(packGallery.frontYaw() + 20.0f + (spins && !std::getenv("HOTD_PACK_SWEEP") ? float(double(SDL_GetTicksNS() - spinFrom) / 1e9 * 30.0) : 0.0f));   // (30 degrees a second)
+                packGallery.look(v.showBlood ? 0.9f : 1.0f, 0.0f);
+                packGallery.settle();   // (a pick shows its picture as it ends up: no turn into place)
+                {   // the creature's blood as picked (the Gallery has a blood setting of its own)
+                    game::GalleryBlood gb = packGallery.blood();
+                    // (HOTD1's bodies: Options > Blood Color; the pack's: its Creature Blood as picked here, applied or not)
+                    const bool own = packed && pick.on;
+                    game::galleryBloodColor(gb, own ? int(PcConfig::kBloodCustom | pick.rgb) : ownBloodOf(menu.cfg));
+                    gb.rainbow = v.rainbowBlood;
+                    if (gb.rainbow.blood()) gb.rainbow.together = gb.rainbow.together == 1;   // (as the Gallery's: the blood alone)
+                    else gb.rainbow = {}, gb.rainbow.on = own && pick.rainbow;
+                    packGallery.setBlood(gb);
+                }
+                // the Blood part: an arm off and a torn chest, so the preview shows the blood's color
+                if (v.showBlood && packGallery.hasDamage() && !packGallery.damage(1)) packGallery.stepDamage(1, -1), packGallery.stepDamage(3, 1);
+                static uint64_t tick = 0;
+                const uint64_t now = SDL_GetTicksNS();
+                static const bool still = std::getenv("HOTD_PACK_SWEEP") != nullptr;   // (testing: pictures compared by number: no time passes)
+                packGallery.update(still ? 0.0f : std::min(0.1f, float(now - tick) / 1e9f));
+                fe.packRainbowPhase = packGallery.rainbowPhase();
+                tick = now;
+                float ps, x0, y0;
+                game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(w), float(h), ps, x0, y0);
+                const int frame[4] = {int(x0 + float(r[0]) * ps), int(y0 + float(r[1]) * ps), int(float(r[2]) * ps), int(float(r[3]) * ps)};
+                packGallery.reStage = true;
+                packGallery.rePanels[0] = packGallery.rePanels[1] = packGallery.rePanels[2] = 0;
+                packGallery.draw(w, h, frame[0], frame[1], frame[2], frame[3], 0, frame);
+                packDrawn = {packGallery.drawnSubject(), sig, menuFrame + 1};
+            };
+            drawMakerCharacter = [&](int w, int h) {   // creator: the open character standing on the page (Gallery::overlay)
+                if (!makerGallery.isOpen() || !charMaker.preview()) return;
+                float ps, x0, y0;
+                game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(w), float(h), ps, x0, y0);
+                const int* r = fe.creatorStage;
+                if (r[2] <= 0 || r[3] <= 0) return;
+                makerGallery.overlay = true, makerGallery.reStage = false;
+                makerGallery.setCustom(charMaker.preview());
+                makerGallery.gameWound = charMaker.gameBlood();   // (creator2: Default as in play)
+                const int over = int(42 * ps);   // (room over his head: the tallest)
+                const int frame[4] = {int(x0 + float(r[0]) * ps), int(y0 + float(r[1]) * ps), int(float(r[2]) * ps), int(float(r[3]) * ps)};
+                makerGallery.overlayGround = (float(r[1] + r[3] + fe.creatorUnder) - fe.creatorFloor) / float(r[3] + 42 + fe.creatorUnder);
+                makerGallery.draw(w, h, frame[0], frame[1] - over, frame[2], frame[3] + over + int(float(fe.creatorUnder) * ps), 0, frame);
+            };
+            charMaker.moving = [&]() { return makerGallery.playing; };
+            charMaker.toggleMoving = [&]() { makerGallery.playing = makerGallery.sway = !makerGallery.playing; };   // (its idle and the sway)
+            charMaker.playHurt = [&](const game::charmaker::Preset& p) {   // creator: the page's play arrow: the cry as in play
+                const std::vector<uint8_t>& rom = makerGallery.motionData().maincpu();
+                auto code = [&](size_t at) { return at + 4 <= rom.size() ? uint32_t(rom[at]) | uint32_t(rom[at + 1]) << 8 | uint32_t(rom[at + 2]) << 16 | uint32_t(rom[at + 3]) << 24 : 0u; };
+                static int cry = 0;
+                const uint32_t c = game::hurtsound::preview(p, cry++, code(0xC6880 + 0x10), code(0xC6880 + 0x14));   // (enemy_voice_sounds)
+                if (std::getenv("HOTD_MAKER_SHOT")) std::printf("MAKER HURT: %d of body %d: code %X, PC cue %d\n", p.hurt, p.body, c, audio.pcCueOf(c));
+                if (audioOn && c) {   // (HOTD1's sound is HOTD1's with a pack on too: user 2026-12-28)
+                    audio.playOriginals(true);
+                    audio.cue(c);
+                    audio.playOriginals(false);
+                }
+            };
+            fe.creatorWorld = [&](int& w, int& h) { return makerThumbs.world(w, h); };   // creator: the blurred game world behind the cards
+            charMaker.show = [&]() {
+                fe.creator = [&]() { return charMaker.view(); };   // creator: the Character Creator's page (frontend_creator.cpp)
+                fe.extras.clear();
+                fe.extrasTitle = "Character Creator";
+                fe.extrasTab = -1;
+                fe.extrasExit = [&]() { charMaker.back1(); };   // (Escape: a character's page to the list, the list to Extras)
+                fe.screenExtras();
+            };
+            fe.customChars = []() { return int(std::min<size_t>(game::charmaker::library().list.size(), size_t(game::charmaker::kMaxCharacters))); };
+            fe.customUsable = [](int i) { return size_t(i) < game::charmaker::library().list.size(); };   // (nothing is locked: user 2026-12-28)
+            fe.openCharMaker = [&]() {
+                std::string gerr;
+                if (!makerGallery.isOpen()) {
+                    game::Gallery::Paths gp;
+                    if (arcadeRegions(gerr)) {
+                        gp.regions = regions;
+                        gp.dumps = dumps;
+                        gp.texsets = texsets;
+                    }
+                    gp.pc = menu.pcOk ? cfg.pc : std::string();
+                    gp.blood = viewBlood();
+                    makerGallery.ownHotd1 = true;   // (its HOTD1 tab is HOTD1's with a HOTD2 pack on: user 2026-12-28, the Magician)
+                    if (!makerGallery.open(gp, gerr)) {
+                        SDL_Log("character maker: %s", gerr.c_str());
+                        return;
+                    }
+                    makerPaths = gp;
+                    if (menu.cfg.models == 1 && makerGallery.hasSource(Source::PC)) makerGallery.setSource(Source::PC);
+                    makerGallery.autoTurn = false;   // (makerpolish: it sways through its front instead: never its back)
+                    makerGallery.light = 0;
+                }
+                makerOn = true;
+                makerTick = SDL_GetTicksNS();
+                makerGallery.playing = makerGallery.sway = false;   // (user 12-27: paused at the start; the Play button)
+                makerGallery.swayTime = 0;
+                charMaker.open();
+            };
             fe.openGallery = [&]() {
                 std::string gerr;
                 if (!gallery.isOpen()) {
@@ -12210,13 +13961,14 @@ int main(int argc, char* argv[])
                     // gallery blood: the Gallery's own blood settings, from Options and Mods as they are now (changed
                     // there only for the Gallery: never saved, the game keeps its own)
                     game::GalleryBlood gb;
-                    gb.color = std::clamp(menu.cfg.blood, 0, 5);
                     gb.rgb = menu.cfg.bloodRgb & 0xFFFFFF;
+                    game::galleryBloodColor(gb, ownBloodOf(menu.cfg));   // (HOTD2's bodies take a pack's Creature Blood: Gallery::blood)
                     gb.rainbow = game::rainbowBloodSettings();
+                    gb.rainbow.on = gb.rainbow.blood(), gb.rainbow.together = gb.rainbow.together == 1;   // (the Gallery: the blood alone; a pack's Rainbow: Gallery::blood)
                     gb.particles = menu.cfg.bloodParticles;
                     if (const char* rgb = std::getenv("HOTD_GALLERY_BLOOD_RGB"))   // (testing: the custom colour, RRGGBB)
                         gb.rgb = int(std::strtoul(rgb, nullptr, 16) & 0xFFFFFF);
-                    gallery.setBlood(gb);
+                    gallery.startBlood(gb);
                     galleryPanel = 0;
                     if (!gallery.open(gp, gerr)) {
                         SDL_Log("gallery: %s", gerr.c_str());
@@ -12228,6 +13980,7 @@ int main(int argc, char* argv[])
                     gallery.selectKey("t2");
                     gallery.background = std::clamp(menu.cfg.galleryBg, 0, game::galleryBackgroundCount() - 1);
                 }
+                gallery.playing = false;   // (user 12-27: paused each time it is opened; Space / X plays)
                 galleryTick = SDL_GetTicksNS();
                 galleryFrames = 0;
                 galleryFull = galleryDrag = galleryPanDrag = false;   // (the page; the info panel as it was this run)
@@ -12247,7 +14000,7 @@ int main(int argc, char* argv[])
                 t.category = gallery.category();
                 t.index = gallery.indexInCategory();
                 t.count = gallery.countInCategory(gallery.category());
-                for (int c = 0; c < game::kGalCategories; ++c) t.categories.push_back(game::galleryCategoryName(c));
+                game::galleryColumnInfo(gallery.category(), t.categories, t.categoryIds, t.section, t.sections);   // (gallery3: the section's categories)
                 t.otherSource = gallery.hasSource(Source::PC) && gallery.hasSource(Source::Arcade);
                 t.playing = gallery.playing;
                 t.pad = galleryPad;
@@ -12255,6 +14008,8 @@ int main(int argc, char* argv[])
                 t.info = galleryInfo;
                 t.autoTurn = gallery.autoTurn;
                 t.light = gallery.lightLabel();
+                t.animationsRow = gallery.hasOwnClips();   // galanim
+                t.animations = game::galleryAnimationsName(gallery.animations);
                 t.layout = menu.cfg.galleryLayout;
                 t.page = galleryPage;
                 for (int i = 0; i < gallery.count(); ++i)
@@ -12264,7 +14019,7 @@ int main(int argc, char* argv[])
                     }
                 t.key = gallery.key();
                 // gallery blood / gallery dismemberment: the settings and the parts' states
-                const game::GalleryBlood& gb = gallery.blood();
+                const game::GalleryBlood gb = gallery.blood();
                 t.bloodColor = gb.color;
                 t.bloodRgb = gb.rgb;
                 t.rainbow = gb.rainbow.on;
@@ -12289,15 +14044,22 @@ int main(int argc, char* argv[])
                 return gallery.isOpen() ? gallery.card(w, h) : nullptr;
             };
             fe.onGallery = [&](int a) {
-                if (a <= 1 || a == 8 || a == 9 || a >= 100) galleryPage = 0;   // (another entry: its first page)
+                if (a <= 1 || a == 8 || a == 9 || a == 18 || a >= 100) galleryPage = 0;   // (another entry: its first page)
                 if (a >= 40 && a < 56) galleryPanel = 1;        // (gallery blood: its keys show the Blood panel)
                 else if (a >= 56 && a < 80) galleryPanel = 2;   // (and the Damage panel)
                 switch (a) {
                 case 0: gallery.step(-1); break;
                 case 1: gallery.step(1); break;
                 case 8: case 9:   // the Remake layout's Q / E: the category before / after (the Cut-scenes page: key C)
-                    gallery.selectCategory((gallery.category() + (a == 9 ? 1 : game::kGalCategories - 1)) % game::kGalCategories);
+                    {   // (gallery3: both sections in turn, HOTD1's first, wrapping)
+                        const std::vector<int> order = game::galleryCategoryOrder();
+                        size_t at = 0;
+                        for (size_t k = 0; k < order.size(); ++k)
+                            if (order[k] == gallery.category()) at = k;
+                        gallery.selectCategory(order[(at + (a == 9 ? 1 : order.size() - 1)) % order.size()]);
+                    }
                     break;
+                case 18: gallery.selectSection(1 - gallery.section()); break;   // gallery3: the section switch (Y)
                 case 15:   // the layout (K): Classic / Remake, kept in launcher.ini (gallerylayout=); regallery: the Remake
                            // style: its own page, the portraits, the Classic page
                     menu.cfg.galleryLayout = cfg.galleryLayout =
@@ -12317,6 +14079,7 @@ int main(int argc, char* argv[])
                 case 12: galleryInfo = !galleryInfo; break;
                 case 13: gallery.autoTurn = !gallery.autoTurn; break;
                 case 14: gallery.nextLight(); break;
+                case 19: gallery.cycleAnimations(); break;   // galanim: Animations (V)
                 // galfix2: the Remake page's Viewer rows stepped back (their "<": Left, or a click on it)
                 case 30: gallery.nextMotion(-1); break;
                 case 31: gallery.light = (gallery.light + 8) % 9; break;
@@ -12374,8 +14137,39 @@ int main(int argc, char* argv[])
             // the Gallery's Cut-scenes page (game/scene_view.h): Play = feAction 40 (sceneStart)
             if (sceneViewOpt < 0 && !gScene.active())
                 gScene.models = menu.cfg.models == 1 && menu.pcOk ? 1 : 0;
+            gH2Scenes = [&]() {
+                std::vector<game::SceneChoice> v;
+                if (gallery.section() != 1)
+                    return v;
+                // (a scene mod is not among the texture packs' On mods: its pack's other members say whether it is HOTD2's)
+                const std::vector<ModPack>& on = texturePacks().active();
+                for (const game::SceneChoice& c : game::sceneChoices()) {
+                    ModPack q;
+                    q.id = c.id;
+                    if (const size_t sl = c.id.find('/'); sl != std::string::npos)
+                        q.parent = c.id.substr(0, sl);
+                    for (const ModPack& p : on)
+                        if (p.id == c.id) q = p;
+                    if (modIsHotd2(q, on))
+                        v.push_back(c);
+                }
+                return v;
+            };
             fe.scenesText = [&]() {
                 game::Frontend::ScenesText t;
+                if (const std::vector<game::SceneChoice> h2 = gH2Scenes(); !h2.empty()) {   // fe2: the HOTD2 section's scenes
+                    gSceneMod = std::clamp(gSceneMod, 0, int(h2.size()) - 1);
+                    for (size_t i = 0; i < h2.size(); ++i) {
+                        char b[96];
+                        std::snprintf(b, sizeof b, "0-%02d %s", int(i) + 1, h2[i].name.c_str());
+                        t.rows.push_back(b);
+                    }
+                    t.selected = gSceneMod;
+                    t.line = "HOTD2's own scene, from the mods: it plays full screen";
+                    t.status = gScene.error;
+                    t.mods = true;
+                    return t;
+                }
                 t.rows = game::sceneRowLabels();
                 t.selected = gScene.entry;
                 t.line = game::sceneLine(gScene.entry);
@@ -12395,6 +14189,13 @@ int main(int argc, char* argv[])
                 return t;
             };
             fe.onScenes = [&](int a) {
+                if (const int h2 = int(gH2Scenes().size()); h2 > 0 && a != 3) {   // fe2: the HOTD2 scenes: choose, Play
+                    if (a >= 100)
+                        gSceneMod = std::clamp(a - 100, 0, h2 - 1), gScene.error.clear();
+                    else if (a == 2)
+                        gSceneModPlay = true;
+                    return;
+                }
                 if (a >= 100) {
                     gScene.entry = std::clamp(a - 100, 0, int(game::sceneEntries().size()) - 1);
                     gScene.error.clear();
@@ -12454,8 +14255,11 @@ int main(int argc, char* argv[])
                     fe.rankingTables.push_back(p ? std::string("Typing of the Dead 0: ") + game::sonicName(p) : std::string("Typing of the Dead 0"));
             }
             if (kSurvivalMode) {   // (polish: in the release builds too, HOTD_SURVIVAL_MODE)
-                fe.rankingTables.push_back("Survival");   // Survival Mode's table (game/survival.h: survival_scores.txt)
-                gSurvivalRankTable = int(fe.rankingTables.size()) - 1;
+                // Survival Mode's tables (game/survival_scores.h): All Arenas, then each arena
+                const std::vector<std::string> names = game::survivalScoreTableNames();
+                gSurvivalRankTable = int(fe.rankingTables.size());
+                gSurvivalRankTables = int(names.size());
+                fe.rankingTables.insert(fe.rankingTables.end(), names.begin(), names.end());
             }
 #if HOTD_HORDE
             if (kHordeMode) {
@@ -12465,11 +14269,12 @@ int main(int argc, char* argv[])
 #endif
             fe.rankingTableRows = [&](int table) {
                 std::vector<game::Frontend::RankRow> rows;
-                if (table == gSurvivalRankTable) {   // (points, "Round n", name)
+                const int survivalPage = gSurvivalRankTable >= 0 ? table - gSurvivalRankTable : -1;
+                if (survivalPage >= 0 && survivalPage < gSurvivalRankTables) {   // (points, "Round n", name)
                     game::SurvivalScores t;
                     if (!gSurvivalScoresFile.empty())
                         t.load(gSurvivalScoresFile);
-                    for (const game::SurvivalScores::Row& r : t.rows)
+                    for (const game::SurvivalScores::Row& r : game::survivalScoreTable(t, survivalPage))
                         rows.push_back({r.name, "Round " + std::to_string(r.wave), r.score});
                     return rows;
                 }
@@ -12579,7 +14384,7 @@ int main(int argc, char* argv[])
                 fe.options = {menu.cfg.difficulty, menu.cfg.lives, std::min(menu.cfg.blood, 4), menu.cfg.sfxVolume,
                               menu.cfg.musicVolume, menu.cfg.autoReload, menu.cfg.continues};
                 fe.freePlay = menu.cfg.freePlay;   // (feat29: Gameplay > Free Play and the Cheat screen's Free-Play: one setting)
-                fe.bloodRgb = (bloodOf(menu.cfg) & PcConfig::kBloodCustom) ? (bloodOf(menu.cfg) & 0xFFFFFF) : -1;   // (the menu's blood: blood2)
+                fe.menuColor = menu.cfg.menuColor, fe.bloodRgb = menu.cfg.menuColor == 5 ? menu.cfg.menuColorRgb & 0xFFFFFF : -1;   // (Menu Color: the menus' own, not the blood's)
             };
             static std::string shortcutMsg, steamMsg;
             // the Steam page (user 2026-10-18: pick and choose, mix and match, or add their own): per picture, the one
@@ -12707,7 +14512,7 @@ int main(int argc, char* argv[])
             };
             aimTestRefresh = [&]() {
                 static Uint64 at = 0;
-                const Uint64 t = SDL_GetTicks();
+                const Uint64 t = util::menuTicks();
                 if (fe.screen() == 100 && fe.extrasTitle.rfind("Aim Test", 0) == 0 && t - at >= 150) {
                     at = t;
                     fe.screenExtras();
@@ -12741,7 +14546,7 @@ int main(int argc, char* argv[])
                 if (!gBind.active())
                     return false;
                 const int p = gBind.player();
-                const bool ate = gBind.event(e, menu.cfg.keys, menu.cfg.padBinds[p], pads.defaultBinds(p), pads.promptStyle(p), SDL_GetTicks());
+                const bool ate = gBind.event(e, menu.cfg.keys, menu.cfg.padBinds[p], pads.defaultBinds(p), pads.promptStyle(p), util::menuTicks());
                 if (gBind.changes != bindSaved) {
                     bindSaved = gBind.changes;
                     saveCfg();
@@ -12756,7 +14561,7 @@ int main(int argc, char* argv[])
                 static Uint64 at = 0;
                 if (!gBind.active())
                     return;
-                const Uint64 t = SDL_GetTicks();
+                const Uint64 t = util::menuTicks();
                 if (fe.screen() != 100 || fe.extrasTitle != "Keys & Buttons") {
                     gBind.cancel("");
                     return;
@@ -12952,28 +14757,76 @@ int main(int argc, char* argv[])
                 fe.screenExtras();
             };
             // mods (docs/modding.md; game/menu_pages.h menuModRows): one row per mod (its name: On / Off; on ones first, by
-            // priority: the first texture pack's pictures win), its Settings page, "Move Up" rows for the order; saved in
+            // priority: the first texture pack's pictures win; modsui: a list and the selected mod's panel); saved in
             // launcher.ini (per PC), used at once (the Ragdoll mod) or from the next chapter start (texture packs)
             static std::function<std::vector<game::Frontend::Extra>()> modsRows;
-            static std::function<void(const std::string&)> modSettingsPage;
+            // modsfolder: Options > Mods > Open Mods Folder: the game folder's mods\ (made with its category folders)
+            static std::function<void()> openModsFolder;
+            static std::function<void()> openModsLog;   // modsfolder: Options > Mods > Open Mods Log (mods.log in the settings folder)
+#if !defined(__ANDROID__)
+            openModsLog = [&]() {
+                std::error_code mec;
+                const std::string log = std::filesystem::absolute(cache + "mods.log", mec).generic_string();
+                if (std::filesystem::exists(log, mec)) SDL_OpenURL(("file:///" + log).c_str());
+            };
+#endif
+#if !defined(__ANDROID__)
+            openModsFolder = [&]() {
+                const std::string dir = modsFolderForPlayers(root, cache);   // (modsfolder: the game folder's mods\, with its category folders)
+                SDL_OpenURL(("file:///" + dir).c_str());
+            };
+#endif
             auto modsChanged = [&, saveCfg]() {
                 saveCfg();
                 applyMods(menu.cfg);
+                if (gSurvivalRankTable >= 0) {   // (arena mods on / off: the Survival tables again)
+                    const std::vector<std::string> names = game::survivalScoreTableNames();
+                    const auto at = fe.rankingTables.begin() + gSurvivalRankTable;
+                    fe.rankingTables.insert(fe.rankingTables.erase(at, at + gSurvivalRankTables), names.begin(), names.end());
+#if HOTD_HORDE
+                    if (gHordeRankTable > gSurvivalRankTable)
+                        gHordeRankTable += int(names.size()) - gSurvivalRankTables;
+#endif
+                    gSurvivalRankTables = int(names.size());
+                }
             };
-            modSettingsPage = [&, modsChanged](const std::string& id) {
-                for (const ModPack& p : allPacks)
-                    if (p.id == id) {
-                        fe.extras = game::menuModSettingRows(menu.cfg, p, modsChanged);
-                        fe.extrasTitle = p.name;
-                        fe.extrasTab = -1;
-                        fe.extrasExit = [&]() { openCategory(game::kCatMods); };
-                        fe.screenExtras();
-                        return;
-                    }
+            // the pack's options page (game/pack_page.h): opened from a pack's panel on the Mods page, back to it
+            static std::function<void(const std::string&)> openPackPage;
+            static bool packDirty = false;
+            const std::function<void()> packChanged = [&, saveCfg]() {
+                saveCfg();
+                packDirty = true;
             };
+            openPackPage = [&, modsChanged, packChanged](const std::string& id) {
+                packState = {};
+                packState.pack = id;
+                const auto exitWas = fe.extrasExit;
+                const std::function<void()> leave = [&, exitWas, modsChanged]() {
+                    const auto done = exitWas;   // (a copy: the page's function object goes now)
+                    if (packDirty) modsChanged(), packDirty = false;
+                    auto& front = fe;
+                    auto rows = modsRows();
+                    front.packPage = nullptr;
+                    front.extrasExit = done;
+                    front.extras = std::move(rows);
+                    front.screenExtras();
+                };
+                fe.packPage = [&, leave, packChanged]() {
+                    game::PackView v = game::packPageView(menu.cfg, allPacks, packState, packChanged);
+                    v.back = leave;
+                    return v;
+                };
+                fe.extrasExit = leave;
+                fe.screenExtras();
+            };
+            fe.openPackPage = openPackPage;
             modsRows = [&, modsChanged]() {
                 allPacks = findMods(modDirs);   // (mods added while the game runs)
-                return game::menuModRows(menu.cfg, allPacks, modsChanged, [](const std::string& id) { modSettingsPage(id); });
+                static std::vector<ModPack> listed;   // (kept: the rows hold it) the Effects page's four are not here
+                listed.clear();
+                for (const ModPack& p : allPacks)
+                    if (!game::isEffectMod(p)) listed.push_back(p);
+                return game::menuModRows(menu.cfg, listed, modsChanged, openPackPage, openModsFolder, openModsLog, &fe.modsSel);   // (modsui: the list and the selected mod's panel)
             };
             // the menu's overhaul (user 2026-10-20; game/menu_pages.h): More Options' rows grouped into the categories
             // Video, Audio, Controls, Gameplay, Mods and System (tabs on their pages and on Options), the Co-op page,
@@ -13052,7 +14905,7 @@ int main(int argc, char* argv[])
             static std::function<void()> wiimotePage;
             auto saveWiimotes = [&]() {
                 if (!wiimotes.Save(cache + "wiimotes.ini"))
-                    SDL_Log("wiimotes: could not save wiimotes.ini");
+                    hotd::util::noteSaveFailed(cache + "wiimotes.ini", "cannot write");
             };
             auto wiimoteStatus = [&wiimotes](int p) {
                 const auto& remote = wiimotes.Status().player[p];
@@ -13263,7 +15116,7 @@ int main(int argc, char* argv[])
                 };
                 using X2 = game::Frontend::Extra;
                 std::vector<X2> rows;
-                rows.push_back({"Reset", nullptr, [&, saveCfg, page, back]() {
+                const auto doReset = [&, saveCfg, page, back]() {
                                     game::menuReset(menu.cfg, page);
                                     if (page == game::kCatVideo) {
                                         fe.setStyle(menu.cfg.menuStyle);
@@ -13275,8 +15128,18 @@ int main(int argc, char* argv[])
                                         hooks.menuMusicChanged();
                                     saveCfg();
                                     back();
-                                },
-                                "Put every setting on this page back to its default"});
+                };
+                if (menu.cfg.menuStyle == 1) {   // user 2026-12-17: the Remake style's question: a small centred panel (not the rows page)
+                    game::Frontend::Confirm c;
+                    c.title = "Reset to Defaults?", c.yes = "Reset", c.no = "Cancel";
+                    c.screen = 100;
+                    c.yesHelp = "Put every setting on this page back to its default", c.noHelp = "Keep the settings as they are";
+                    c.onYes = doReset, c.onNo = [back]() { back(); };
+                    fe.extrasTitle = c.title;   // (the page title the input test follows)
+                    fe.remakeConfirm(c);
+                    return;
+                }
+                rows.push_back({"Reset", nullptr, doReset, "Put every setting on this page back to its default"});
                 rows.push_back({"Cancel", nullptr, [back]() { back(); }, "Keep the settings as they are"});
                 fe.extras = rows;
                 fe.extrasTitle = "Reset to Defaults?";
@@ -13314,6 +15177,25 @@ int main(int argc, char* argv[])
                 fe.extrasExit = [&]() { openCategory(game::kCatVideo); };
                 fe.screenExtras();
             };
+            static game::PackPageState effectsState;
+            hooks.effectsPage = [&, saveCfg]() {   // Video > Effects (game/effects_page.h; Esc / Back: Video)
+                effectsState = {};
+                const std::function<void()> leave = [&]() {
+                    fe.packPage = nullptr;
+                    effectDemo.stop();
+                    openCategory(game::kCatVideo);
+                };
+                fe.packPage = [&, leave, saveCfg]() {
+                    game::PackView v = game::effectsPageView(menu.cfg, allPacks, effectsState, [&, saveCfg]() {
+                        saveCfg();
+                        applyMods(menu.cfg);   // (at once: the example is the game with them)
+                    });
+                    v.back = leave;
+                    return v;
+                };
+                fe.extrasExit = leave;
+                fe.screenExtras();
+            };
             hooks.advancedPage = [&]() {   // advopt: Gameplay's Advanced page (Esc / Back: Gameplay)
                 fe.extras = game::menuAdvancedRows(menu.cfg, hooks);
                 fe.extrasTitle = "Advanced";
@@ -13323,6 +15205,14 @@ int main(int argc, char* argv[])
             };
             // totdex (user 2026-11-09, after Tenome's Typing of the Dead EX): Gameplay > Typing of the Dead 0: the live
             // WPM / accuracy line (off by default) and the Statistics page (this session's typing and all games')
+            // charmaker: Extras > Character Maker (Back / Escape on its list: Extras)
+            charMaker.back = [&]() {
+                makerOn = false;
+                fe.creator = nullptr;
+                makerGallery.close();
+                makerThumbs.close();
+                fe.screenMainMenu();   // (Extras, where it was opened)
+            };
             if (kTotdMode) hooks.totdPage = [&]() {
                 fe.extras = totdMenuRows(menu.cfg, hooks.save);
                 fe.extrasTitle = "Typing of the Dead 0";
@@ -13390,10 +15280,48 @@ int main(int argc, char* argv[])
             for (const int pcFirst : {menu.cfg.models == 1 ? 1 : 0, menu.cfg.models == 1 ? 0 : 1})
                 for (int b = 0; b < 5; ++b)
                     fe.previewStills.push_back(cache + "menu_backdrop_" + (pcFirst ? "pc" : "arcade") + "_" + std::to_string(b) + ".png");
+            const auto song = std::make_shared<game::SongHooks>();   // (songpick)
+            song->songSources = songSources;
+            song->songFailed = [&](const std::string& f) { return audio.songFailed(f); };
+            song->songPreview = [&](int slot) {   // the pick heard at once (in a game: the game's music holds)
+                if (slot == game::kMenuSongSlot) fe.menuCue = menuCueNow();
+                if (gOverGame || !menu.cfg.music || !audioOn || !fe.onCue) return;
+                songHeard = true;
+                const game::SongTarget t = slot == game::kMenuSongSlot ? menuSongNow() : game::songTarget(menu.cfg.songPick[slot], songSources());
+                if (!t.file.empty()) {
+                    menuBoardStop();
+                    audio.stopPcSound();
+                    if (audio.playPick(t)) return;
+                } else if (t.cue && menu.cfg.musicSource != 2) {
+                    menuBoardPlay(0xA01000u + uint32_t(t.cue - 8));
+                    menuBoard.picked = t.cue;
+                    return;
+                } else if (t.cue) {
+                    menuBoardStop();
+                    audio.stopPcSound();
+                    if (audio.playPick(t)) return;
+                }
+                fe.onCue(game::songSlotDefaultCue(slot));
+            };
+#if !defined(__ANDROID__)
+            const auto madeSongFolder = [&]() {
+                std::string dir = songFolder();
+                if (!game::ensureSongFolder(dir))
+                    game::ensureSongFolder(dir = cache + game::kSongFolder);
+                return dir;
+            };
+            madeSongFolder();
+            song->openSongFolder = [&, madeSongFolder]() {
+                std::error_code ec;
+                SDL_OpenURL(("file:///" + std::filesystem::absolute(madeSongFolder(), ec).generic_string()).c_str());
+            };
+#endif
+            hooks.song = song;
             hooks.spanishVoices = [&]() { return !game::spanishVoiceDir(menu.cfg.pc, menu.cfg.spanishPc, root).empty(); };   // (spanish)
             hooks.menuMusicChanged = [&]() {   // (menufb, user 2026-10-26 "the menu music does not update right": played at once)
                 if (gOverGame) return;   // (fxux: the game's music holds; the menus play it next time)
-                fe.menuCue = game::menuSongOf(menu.cfg.menuMusic).cue;
+                audio.setSources(menu.cfg.musicSource == 2, menu.cfg.sfxSource == 2);   // (a pick heard from here on)
+                fe.menuCue = menuCueNow();
                 if (menu.cfg.music && fe.onCue)
                     fe.onCue(fe.menuCue);
             };
@@ -13478,7 +15406,7 @@ int main(int argc, char* argv[])
             };
             gResKeepPage = [&, saveCfg]() {
                 using X2 = game::Frontend::Extra;
-                const int left = int((gResKeep.until - std::min(gResKeep.until, SDL_GetTicks()) + 999) / 1000);
+                const int left = int((gResKeep.until - std::min(gResKeep.until, util::menuTicks()) + 999) / 1000);
                 gResKeep.shown = left;
                 std::vector<X2> rows;
                 rows.push_back({"Keep", nullptr, [&, saveCfg]() {
@@ -13510,7 +15438,7 @@ int main(int argc, char* argv[])
                 static bool resAll = false;
                 const size_t allCount = sizes.size();
                 if (fs && !resAll)
-                    sizes = util::sizesOfShape(sizes, window, menu.cfg.aspect == 1 ? 4.0f / 3.0f : menu.cfg.aspect == 2 ? 1.6f : 0.0f, cur);
+                    sizes = util::sizesOfShape(sizes, window, menu.cfg.aspect == 1 ? 4.0f / 3.0f : menu.cfg.aspect == 2 ? 1.6f : menu.cfg.aspect == 3 ? 16.0f / 9.0f : 0.0f, cur);
                 const bool more = fs && (resAll || sizes.size() < allCount);
                 using X2 = game::Frontend::Extra;
                 std::vector<X2> rows;
@@ -13525,7 +15453,7 @@ int main(int argc, char* argv[])
                                         util::applyResolution(window);
                                         util::crashHandlerCheck();
                                         if (fs && !(s == before.fullscreen)) {   // a display mode change: kept only when confirmed
-                                            gResKeep = {true, before.fullscreen, SDL_GetTicks() + 10000, -1};
+                                            gResKeep = {true, before.fullscreen, util::menuTicks() + 10000, -1};
                                             gResKeepPage();
                                             return;
                                         }
@@ -13585,6 +15513,7 @@ int main(int argc, char* argv[])
             fe.resolutionValue = hooks.resolutionValue;
             fe.onResolution = [&]() { resolutionPage(); };
             hooks.online =[&]() {
+                charmakerNetArgs(online.base, gCharPick);   // (charmaker: this PC's Character Select picks' presets go along)
                 if (gVrBackend.empty())   // (fix140a: VR is single player only: the Online page never opens in VR)
                     online.open(fe, [&]() { coopPage(); });
             };
@@ -13698,7 +15627,7 @@ int main(int argc, char* argv[])
         }
         fe.options = {menu.cfg.difficulty, menu.cfg.lives, std::min(menu.cfg.blood, 4), menu.cfg.sfxVolume,
                       menu.cfg.musicVolume, menu.cfg.autoReload, menu.cfg.continues};
-        fe.bloodRgb = (bloodOf(menu.cfg) & PcConfig::kBloodCustom) ? (bloodOf(menu.cfg) & 0xFFFFFF) : -1;   // (the menu's blood: blood2)
+        fe.menuColor = menu.cfg.menuColor, fe.bloodRgb = menu.cfg.menuColor == 5 ? menu.cfg.menuColorRgb & 0xFFFFFF : -1;   // (Menu Color: the menus' own, not the blood's)
         // blood2: the Remake menu's splatter pattern: each player's own (a random one at the first start, kept in
         // launcher.ini menublood=), a new one on a click on the backdrop / R3 / B
         if (menu.cfg.menuBlood == 0) {
@@ -13734,6 +15663,16 @@ int main(int argc, char* argv[])
                 std::string e;
                 const bool arcadeThere = audio.boardOn() || (!cfg.arcade.empty() && !regions.empty()) || arcadeRegions(e);
                 jukebox.build(audio, arcadeThere);
+                {   // fe2 (user 2026-12-22: "the jukebox doesnt account for hotd2"): the On HOTD2 mods' songs, its HOTD2 list
+                    std::vector<std::pair<std::string, std::string>> h2;
+                    const std::vector<ModPack>& on = texturePacks().active();
+                    for (const ModPack& p : on)
+                        if (!p.castOnly && modIsHotd2(p, on)) h2.push_back({p.dir, p.name});
+                    const auto t0 = std::chrono::steady_clock::now();
+                    jukebox.setHotd2Music(h2);
+                    SDL_Log("jukebox: HOTD2 list: %d songs in %.2f ms", int(jukebox.list(game::Jukebox::kPc, game::Jukebox::kHotd2).size()),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
                 if (arcadeThere && !jukeboxMeasure.started)   // once a session: the arcade lengths measured (or found complete)
                     jukeboxMeasure.start(cache, regions, cfg.arcade);
                 jukebox.setArcadeLengths(game::Jukebox::readArcadeLengthsAll(cache, nullptr), jukeboxMeasure.running());
@@ -13741,7 +15680,7 @@ int main(int argc, char* argv[])
                 jukebox.sfxVolume = menu.cfg.sfxVolume;
                 if (static bool first = true; first) {   // the first time: the source the game's sound setting uses
                     first = false;
-                    jukebox.setSource(audio.boardOn() ? game::Jukebox::kArcade : game::Jukebox::kPc);
+                    jukebox.setSource(audio.boardOn() && cfg.musicSource != 2 ? game::Jukebox::kArcade : game::Jukebox::kPc);
                 }
                 jukebox.select(jukebox.selected);
                 jukeboxTick = SDL_GetTicksNS();
@@ -13749,12 +15688,14 @@ int main(int argc, char* argv[])
             };
             fe.jukeboxText = [&]() {
                 game::Frontend::JukeboxText t;
-                for (int c = 0; c < game::Jukebox::kCategories; ++c) t.tabs.push_back(c == game::Jukebox::kEffects ? "Effects" : game::Jukebox::categoryName(c));   // (menu2: short tabs)
+                for (int c = 0; c < game::Jukebox::kCategories; ++c)   // (menu2: short tabs; fe2: HOTD2 only with its songs: always the last)
+                    if (jukebox.hasCategory(c)) t.tabs.push_back(c == game::Jukebox::kEffects ? "Effects" : game::Jukebox::categoryName(c));
                 t.tab = jukebox.category;
                 for (const game::JukeboxItem& it : jukebox.current()) t.rows.push_back({it.title, it.number});
                 t.selected = jukebox.selected;
                 t.playing = jukebox.playingRow();
-                t.source = game::Jukebox::sourceName(jukebox.source);
+                if (jukebox.category != game::Jukebox::kHotd2)   // (h2front: the HOTD2 list: its own songs, no HOTD1 sound source)
+                    t.source = game::Jukebox::sourceName(jukebox.source);
                 t.otherSource = jukebox.hasSource(game::Jukebox::kArcade);
                 t.now = jukebox.nowText();
                 t.time = jukebox.timeText();
@@ -13797,7 +15738,7 @@ int main(int argc, char* argv[])
                 case F::kJbExit:
                     jukebox.stop();
                     audio.silence();
-                    if (jukeboxBoard && cfg.sound == 2)
+                    if (jukeboxBoard && cfg.musicSource == 2 && cfg.sfxSource == 2)
                         audio.stopBoard();   // (the setting is the PC sound)
                     jukeboxBoard = false;
                     if (fe.onCue) {   // the menu music again (frontend_run's start: cue 1, the menu's song)
@@ -13809,7 +15750,7 @@ int main(int argc, char* argv[])
                 }
             };
         }
-        fe.menuCue = game::menuSongOf(menu.cfg.menuMusic).cue;
+        fe.menuCue = menuCueNow();
         if (const std::string rg = menuRegionsGuess(regions, cache, root); !rg.empty())
             fe.setArcadeRegions(rg);   // remake2: the Remake screens' blood (the arcade's hit marks)
         fe.start();
@@ -13827,7 +15768,7 @@ int main(int argc, char* argv[])
     auto backToMenu = [&]() -> Screen {
         if (!feLoaded)
             return Screen::Launcher;
-        fe.menuCue = game::menuSongOf(menu.cfg.menuMusic).cue;
+        fe.menuCue = menuCueNow();
         fe.start();   // frontend_run's start again: cue 1, the menu music, the main menu
         feAction = -1;
         menuChapter = -1, menuEvent = -1;
@@ -13888,28 +15829,38 @@ int main(int argc, char* argv[])
     pads.lostPause = wiimotes.lostPause = !gNet;
     if (screen == Screen::Launcher && arrow)
         SDL_SetCursor(arrow);
-    // setup (user 2026-10-31: "a small fixed-size window about the size of the reference", the 1998 CD's Auto Run
-    // window): while the setup page shows, the game's window is a small dialog (not resizable, no minimize / maximize
-    // box, centred, sized to the page x the display's scale); leaving it (Play, the menu, a game) puts back the window
-    // or the fullscreen it had, so the player's saved display mode applies as before. fullscreenLive (launcher.ini
-    // fullscreen=) is kept as it was through both switches
+    // setup: while the setup page shows, the game's window is the setup's (titled, centred, resizable and maximizable;
+    // setupwindow, user 2026-12-23: a size for today's screens that follows the display's scaling, the size remembered:
+    // game/setup_window.h); leaving it (Play, the menu, a game) puts back the window or the fullscreen it had, so the
+    // player's saved display mode applies as before. fullscreenLive (launcher.ini fullscreen=) is kept as it was
+    // through both switches
     bool setupWin = false, setupWasFull = false;
     int setupPrevX = 0, setupPrevY = 0, setupPrevW = 1280, setupPrevH = 720;
-    auto sizeSetup = [&]() {
-        const float sc = std::max(1.0f, SDL_GetWindowDisplayScale(window));
-        const int w = int(std::lround(menu.wantW * sc)), h = int(std::lround(menu.wantH * sc));
-        int cw = 0, ch = 0;
-        SDL_GetWindowSize(window, &cw, &ch);
-        if (cw == w && ch == h)
-            return;
-        SDL_SetWindowSize(window, w, h);
-        const SDL_DisplayID d = SDL_GetDisplayForWindow(window);
-        SDL_SetWindowPosition(window, int(SDL_WINDOWPOS_CENTERED_DISPLAY(d)), int(SDL_WINDOWPOS_CENTERED_DISPLAY(d)));
-        SDL_SyncWindow(window);
+    auto setupArea = [&](int& w, int& h, float& sc) {
+        SDL_Rect r{0, 0, 1280, 720};
+        SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &r);
+        w = r.w, h = r.h;
+        sc = std::max(1.0f, SDL_GetWindowDisplayScale(window));
+    };
+    // (the smallest size follows the monitor the window is on)
+    auto setupMinimum = [&]() {
+        int w = 0, h = 0, mw = 0, mh = 0;
+        float sc = 1;
+        setupArea(w, h, sc);
+        const game::SetupSize least = game::setupWindowMinimum(w, h, sc);
+        SDL_GetWindowMinimumSize(window, &mw, &mh);
+        if (mw != least.w || mh != least.h)
+            SDL_SetWindowMinimumSize(window, least.w, least.h);
+    };
+    auto setupRemember = [&]() {
+        menu.cfg.setupMax = (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0;
+        if (!menu.cfg.setupMax && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED))
+            SDL_GetWindowSize(window, &menu.cfg.setupW, &menu.cfg.setupH);
+        cfg.setupW = menu.cfg.setupW, cfg.setupH = menu.cfg.setupH, cfg.setupMax = menu.cfg.setupMax;
+        menu.cfg.save(cache + "launcher.ini");
     };
     auto setupWindow = [&](bool on) {
         const int live = util::fullscreenLive();
-        void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
         if (on) {
             setupWasFull = util::windowFullscreen(window);
             if (setupWasFull)
@@ -13919,14 +15870,26 @@ int main(int argc, char* argv[])
             SDL_SyncWindow(window);
             SDL_GetWindowPosition(window, &setupPrevX, &setupPrevY);
             SDL_GetWindowSize(window, &setupPrevW, &setupPrevH);
-            SDL_SetWindowMinimumSize(window, 1, 1);
-            SDL_SetWindowResizable(window, false);
-            winshell::dialogFrame(hwnd, true);
+            SDL_SetWindowResizable(window, true);
             SDL_SetWindowTitle(window, lang::tr("The House of the Dead: ReWrithe Setup").c_str());
             menu.windowed = true;
-            sizeSetup();
+            int ww = 0, wh = 0;
+            float sc = 1;
+            setupArea(ww, wh, sc);
+            setupMinimum();
+            const game::SetupSize size = game::setupWindowSize(ww, wh, sc, menu.cfg.setupW, menu.cfg.setupH);
+            SDL_SetWindowSize(window, size.w, size.h);
+            const SDL_DisplayID d = SDL_GetDisplayForWindow(window);
+            SDL_SetWindowPosition(window, int(SDL_WINDOWPOS_CENTERED_DISPLAY(d)), int(SDL_WINDOWPOS_CENTERED_DISPLAY(d)));
+            if (menu.cfg.setupMax && !(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN))
+                SDL_MaximizeWindow(window);
+            SDL_SyncWindow(window);
         } else {
-            winshell::dialogFrame(hwnd, false);
+            setupRemember();
+            if (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) {
+                SDL_RestoreWindow(window);
+                SDL_SyncWindow(window);
+            }
             SDL_SetWindowResizable(window, true);
             SDL_SetWindowMinimumSize(window, 320, 240);
             SDL_SetWindowTitle(window, "The House of the Dead: ReWrithe");
@@ -13953,6 +15916,25 @@ int main(int argc, char* argv[])
                 running = false;   // (the menu came: the test is over)
         }
     };
+    // setupwindow: Windows holds the main loop while a window's edge is dragged: the page drawn again from the event
+    // watch, so it stays sharp at every size on the way
+    std::function<void()> setupRedraw = [&]() {
+        if (!setupWin || gVr)
+            return;
+        int ww = 0, wh = 0;
+        SDL_GetWindowSizeInPixels(window, &ww, &wh);
+        gl::Viewport(0, 0, ww, wh);
+        gl::ClearColor(0.08f, 0.02f, 0.02f, 1.0f);
+        gl::Clear(gl::COLOR_BUFFER_BIT);
+        menu.redraw(ww, wh);
+        SDL_GL_SwapWindow(window);
+    };
+    const SDL_EventFilter setupWatch = [](void* redraw, SDL_Event* e) -> bool {
+        if (e->type == SDL_EVENT_WINDOW_EXPOSED && SDL_IsMainThread())
+            (*static_cast<std::function<void()>*>(redraw))();
+        return true;
+    };
+    SDL_AddEventWatch(setupWatch, &setupRedraw);
     for (int loops = 0; running; ++loops) {
         // HOTD_KEYS="<loop>:<key> <key> ...;<loop>:..." (developer, fxux): at that loop of the window's main loop (any
         // screen) the keys pressed through the event queue (SDL key names, as HOTD_GALLERY_KEYS); "shot=<name>": a
@@ -13972,11 +15954,18 @@ int main(int argc, char* argv[])
                 } else
                     ++u;
             for (std::string s = ks; !s.empty();) {
-                const size_t q = s.find(';');
+                const size_t q = s.find_first_of(";|");   // ('|': CTest lists take no ';')
                 const std::string part = s.substr(0, q);
                 s = q == std::string::npos ? std::string() : s.substr(q + 1);
                 const size_t c = part.find(':');
-                if (c == std::string::npos || std::atoi(part.c_str()) != loops)
+                // (mobile, testing: "m<N>:" counts the loops from the menu's last entry (the attract's exit): the menu's own
+                // timeline whatever the splash / attract took)
+                static int menuSince = -1, prevScr = 0;
+                const int menuLive = screen == Screen::Menu && !fe.splashActive() && !feAttract;
+                if (menuLive && !prevScr) menuSince = loops;   // (each way into the menu page)
+                prevScr = menuLive;
+                const bool mRel = !part.empty() && part[0] == 'm';
+                if (c == std::string::npos || (mRel ? (menuSince < 0 || std::atoi(part.c_str() + 1) != loops - menuSince) : std::atoi(part.c_str()) != loops))
                     continue;
                 std::istringstream kss(part.substr(c + 1));
                 for (std::string k; kss >> k;) {
@@ -13987,6 +15976,35 @@ int main(int argc, char* argv[])
                     }
                     if (k == "quit") {
                         running = false;
+                        continue;
+                    }
+                    if (k.rfind("move=", 0) == 0) {   // (testing: the mouse moved to X,Y in window pixels, a hover)
+                        SDL_Event ev{};
+                        ev.type = SDL_EVENT_MOUSE_MOTION;
+                        std::sscanf(k.c_str() + 5, "%f,%f", &ev.motion.x, &ev.motion.y);
+                        ev.motion.windowID = SDL_GetWindowID(window);
+                        SDL_PushEvent(&ev);
+                        continue;
+                    }
+                    if (k.rfind("tap=", 0) == 0 || k.rfind("drag=", 0) == 0) {   // (mobile, testing: a finger's touch-mouse events,
+                        // tap=X,Y or drag=X1,Y1,X2,Y2 in window pixels; the menu's zoom: docs/mobile.md)
+                        float p[4] = {0, 0, 0, 0};
+                        const bool drag = k[0] == 'd';
+                        std::sscanf(k.c_str() + (drag ? 5 : 4), "%f,%f,%f,%f", &p[0], &p[1], &p[2], &p[3]);
+                        const int steps = drag ? 8 : 0;
+                        auto mouse = [&](Uint32 type, float x, float y) {
+                            SDL_Event ev{};
+                            ev.type = type;
+                            if (type == SDL_EVENT_MOUSE_MOTION) ev.motion.which = SDL_TOUCH_MOUSEID, ev.motion.x = x, ev.motion.y = y;
+                            else ev.button.which = SDL_TOUCH_MOUSEID, ev.button.button = SDL_BUTTON_LEFT, ev.button.down = type == SDL_EVENT_MOUSE_BUTTON_DOWN,
+                                 ev.button.x = x, ev.button.y = y;
+                            SDL_PushEvent(&ev);
+                        };
+                        mouse(SDL_EVENT_MOUSE_MOTION, p[0], p[1]);
+                        mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, p[0], p[1]);
+                        for (int i = 1; i <= steps; ++i)
+                            mouse(SDL_EVENT_MOUSE_MOTION, p[0] + (p[2] - p[0]) * float(i) / float(steps), p[1] + (p[3] - p[1]) * float(i) / float(steps));
+                        mouse(SDL_EVENT_MOUSE_BUTTON_UP, drag ? p[2] : p[0], drag ? p[3] : p[1]);
                         continue;
                     }
                     SDL_Event ev{};
@@ -14016,12 +16034,17 @@ int main(int argc, char* argv[])
         if (const bool want = screen == Screen::Launcher && !menu.quiet; want != setupWin)
             setupWindow(want);
         else if (setupWin)
-            sizeSetup();   // (the page's height changed: the check's report, the online rows)
+            setupMinimum();
         if (padsPending && loops > 0) {   // (perf: the first frame is shown)
             pads.start();
             padsPending = false;
         }
         pads.refresh();   // pads: hot-plug on every screen
+        // GitHub #115: the guns' feedback on / off as the menus have it (never in an automated run); off the game, nothing
+        if (!wiimotes.disabled)
+            gunFeedback.configure(launcher ? menu.cfg : cfg);
+        if (screen != Screen::Game)
+            gunFeedback.idle();
         // Snapshot asynchronous HID input before menu/game routing. Calibration and remap capture run on every
         // screen; their completion flags are persisted here, outside the backend worker thread.
         wiimotes.Refresh();   // Wiimotes: four independent native HID connections on the platform backend
@@ -14030,14 +16053,14 @@ int main(int argc, char* argv[])
         if (wiimotes.bindingChanged) {
             wiimotes.bindingChanged = false;
             if (!wiimotes.Save(cache + "wiimotes.ini"))
-                SDL_Log("wiimotes: could not save Wii Remote button bindings");
+                hotd::util::noteSaveFailed(cache + "wiimotes.ini", "cannot write");
             else
                 SDL_Log("wiimotes: button bindings saved");
         }
         if (wiimotes.calibrated) {
             wiimotes.calibrated = false;
             if (!wiimotes.Save(cache + "wiimotes.ini"))
-                SDL_Log("wiimotes: could not save calibration to wiimotes.ini");
+                hotd::util::noteSaveFailed(cache + "wiimotes.ini", "cannot write");
             else
                 SDL_Log("wiimotes: calibration saved");
         }
@@ -14145,7 +16168,7 @@ int main(int argc, char* argv[])
         // so a remote controls the same game player as the corresponding input slot.
         for (int p = 0; p < game::kInputPlayers; ++p) wiimotes.gamePlayer[p] = pads.gamePlayer[p];
         if (menuAudioHeld && screen != Screen::Menu) {   // left the menu while inactive (the idle -> attract)
-            audio.pause(false);
+            audio.focusHold(false);
             menuAudioHeld = false;
         }
         int lw, lh, ww, wh;
@@ -14184,7 +16207,7 @@ int main(int argc, char* argv[])
                     menu.handle(e, window);   // linux (Steam Deck): A / B / Start / Back / d-pad as Enter / Esc / arrows
                 if (e.type == SDL_EVENT_QUIT) running = false;
                 else if (pads.event(e)) {}   // (the text launcher is the mouse's)
-                else if (isFullscreenKey(e)) { if (!setupWin) toggleFullscreen(window); }   // F11 (not in the setup's small window)
+                else if (isFullscreenKey(e)) { if (!setupWin) toggleFullscreen(window); }   // F11 (not on the setup page)
                 else menu.handle(e, window);
             }
 #if defined(__ANDROID__)
@@ -14194,6 +16217,45 @@ int main(int argc, char* argv[])
                 continue;
             }
 #endif
+            // testing (with HOTD_SETUP_TEST: hidden): HOTD_SETUP_RESIZE=<w>x<h>[,<w>x<h>...]: the setup window set to each
+            // size, what it got and whether the buttons answer where they are drawn printed; then the run ends
+            if (static const char* rs = std::getenv("HOTD_SETUP_RESIZE"); rs && *rs && setupWin) {
+                static std::string todo = rs;
+                static int w = 0, h = 0, frames = 0;
+                if (frames == 0) {
+                    if (std::sscanf(todo.c_str(), "%dx%d", &w, &h) != 2)
+                        running = false;
+                    else
+                        SDL_SetWindowSize(window, w, h), SDL_SyncWindow(window);
+                }
+                if (running && ++frames == 4) {
+                    int gw = 0, gh = 0, pw = 0, ph = 0, mw = 0, mh = 0, drawn = 0, answered = 0;
+                    SDL_GetWindowSize(window, &gw, &gh);
+                    SDL_GetWindowSizeInPixels(window, &pw, &ph);
+                    SDL_GetWindowMinimumSize(window, &mw, &mh);
+                    const float scale = std::max(1.0f, SDL_GetWindowDisplayScale(window));
+                    for (const game::Launcher::LayoutBox& b : menu.layout(pw, ph))
+                        if (b.kind == game::Launcher::LayoutBox::Button && b.action) {
+                            SDL_Event ev{};
+                            ev.type = SDL_EVENT_MOUSE_MOTION;
+                            ev.motion.x = float(b.x0 + b.x1) / 2.0f * float(gw) / float(pw);
+                            ev.motion.y = float(b.y0 + b.y1) / 2.0f * float(gh) / float(ph);
+                            menu.handle(ev, window);
+                            ++drawn;
+                            answered += menu.hovered() == b.action;
+                        }
+                    std::printf("SETUP RESIZE: asked %dx%d, window %dx%d, pixels %dx%d, smallest %dx%d, display scale %.2f, "
+                                "resizable %d, hidden %d, buttons answering %d of %d\n", w, h, gw, gh, pw, ph, mw, mh, double(scale),
+                                (SDL_GetWindowFlags(window) & SDL_WINDOW_RESIZABLE) ? 1 : 0,
+                                (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) ? 1 : 0, answered, drawn);
+                    std::fflush(stdout);
+                    const size_t comma = todo.find(',');
+                    todo = comma == std::string::npos ? std::string() : todo.substr(comma + 1);
+                    frames = 0;
+                    if (todo.empty())
+                        running = false;
+                }
+            }
             online.frameText();   // online co-op: the network, the LAN list
             // testing: HOTD_ONLINE_TEST=launcher-alone: the launcher's rows Host a Game > Start Hosting > Play Alone
             if (static const char* ot = std::getenv("HOTD_ONLINE_TEST"); ot && std::string(ot) == "launcher-alone" && online.textMode()) {
@@ -14244,7 +16306,7 @@ int main(int argc, char* argv[])
                         audio.silence();                           // (the menu's cue 22 waits for the menu)
                         menuBoardStop();                           // (and the arcade menu song: no CD files, user 2026-10-31)
                         // (liveattract: the Remake style's boot: the SEGA logo only, then the attract from the story)
-                        fe.splashStart(uint32_t(SDL_GetTicks()), false, remakeBoot && !pcScreens);
+                        fe.splashStart(uint32_t(util::menuTicks()), false, remakeBoot && !pcScreens);
                     }
                     SDL_HideCursor();
                     booted = true;
@@ -14328,8 +16390,9 @@ int main(int argc, char* argv[])
                 if (!shotAt.empty() && shotAt.front() == 0)
                     shotAt.erase(shotAt.begin());
             }
-            if (autoStart || autoMenu) {   // --auto-start (testing): Start as if Enter was pressed, once
-                autoArcade = autoStart;    // and Arcade in the menu
+            if ((autoStart || autoMenu) && !std::getenv("HOTD_SETUP_RESIZE")) {   // --auto-start (testing): Start as if Enter was pressed, once
+                autoArcade = autoStart;    // and Arcade in the menu (#114: --autoplay is the cabinet's attract instead, below)
+                cabinetBoot = !autoStart && (autoPlayOpt || cfg.autoPlay);
                 autoStart = autoMenu = false;
                 SDL_Event ev{};
                 ev.type = SDL_EVENT_KEY_DOWN;
@@ -14383,6 +16446,7 @@ int main(int argc, char* argv[])
             }
             // menuperf: the frame's CPU time from here, its GPU time (HOTD_MENU_PERF_TOUR: the page it belongs to)
             const auto menuLoopT0 = std::chrono::steady_clock::now();
+            util::menuClock().frame();
             static int tourPage = -1, tourFrame = 0;
             gMenuGpu.begin(tourPage >= 0 && tourFrame >= 10 ? tourPage : -1);
             // the PC port's front end: the window's input -> FrontendInput (the 640 x 480 picture fitted to the
@@ -14429,6 +16493,7 @@ int main(int argc, char* argv[])
                     }
                 } else if (pmPortraitState == 2) {
                     std::vector<uint8_t> big, small;
+                    while (!PmChars::pm_extra(pmPortraitCh)) ++pmPortraitCh;   // (from the roster to the little ones)
                     const int ch = pmPortraitCh++;
                     if (game::pmPortraitMake(pmGallery, fe.sprites(), ch, pmPortraitSet == 1, big, small)) {
                         game::pmPortraitSave(dir, ch, big, small);
@@ -14436,7 +16501,7 @@ int main(int argc, char* argv[])
                         fe.setPcPortrait(ch, true, game::kPmSmallW, game::kPmSmallH, std::move(small));
                     } else
                         SDL_Log("PC Mode portraits: character %d not made (%s)", ch, pmGallery.status().c_str());
-                    if (pmPortraitCh >= PmChars::kPmCharCount) {
+                    if (pmPortraitCh >= PmChars::kPmCharEnd) {
                         pmGallery.close();
                         pmPortraitState = -1;
                         fe.pcPortraitsChanged();
@@ -14447,11 +16512,152 @@ int main(int argc, char* argv[])
                     }
                 }
             }
+            // charmaker: the Character Maker characters' card pictures (Character Select / PC Mode's select): each one's
+            // body from the front (its own Gallery, one picture a frame, made again when the list changes; kept in memory)
+            if (fe.screen() == 16 && fe.customChars && fe.customChars() > 0) {
+                static std::string cardSig;
+                static size_t cardNext = 0;
+                static game::Gallery cardGallery;
+                // testing: HOTD_CARD_DUMP=<folder>: each card's picture as <number>_<name>.png
+                const auto dumpCard = [&](size_t n, const std::vector<uint8_t>& picture) {
+                    static const char* to = std::getenv("HOTD_CARD_DUMP");
+                    if (!to || !*to) return;
+                    std::string name = game::charmaker::library().list[n].preset.name;
+                    for (char& c : name)
+                        if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
+                    writePngRgba(std::string(to) + "/" + std::to_string(100 + n) + "_" + name + ".png", game::kPmPortraitW, game::kPmPortraitH, picture);
+                };
+                const auto& lib = game::charmaker::library().list;
+                std::string sig = menu.cfg.models == 1 ? "pc|" : "arcade|";
+                for (const auto& e : lib) sig += game::charmaker::write(e.preset) + "|";
+                if (sig != cardSig) cardSig = sig, cardNext = 0;
+                if (cardNext < lib.size() && cardNext < size_t(game::charmaker::kMaxCharacters)) {
+                    std::string gerr;
+                    if (!cardGallery.isOpen()) {
+                        game::Gallery::Paths gp;
+                        if (arcadeRegions(gerr)) gp.regions = regions, gp.dumps = dumps, gp.texsets = texsets;
+                        gp.pc = menu.pcOk ? cfg.pc : std::string();
+                        gp.blood = viewBlood();
+                        if (!cardGallery.open(gp, gerr)) cardNext = lib.size();   // (no pictures: the base's stay)
+                    }
+                    if (cardGallery.isOpen() && lib[cardNext].rigged()) {   // rigchars: the rig itself, posed on its base's body (Rogan's / a zombie's)
+                        cardGallery.setSource(menu.cfg.models == 1 && cardGallery.hasSource(Source::PC) ? Source::PC : Source::Arcade);
+                        if (lib[cardNext].rigChar >= 0) cardGallery.setCustom(nullptr), cardGallery.setRigChar(lib[cardNext].rigChar);
+                        else cardGallery.setCustom(&lib[cardNext].preset);   // (creator: a pack's parts)
+                        const bool creature = lib[cardNext].preset.group() == game::charmaker::kCreature;
+                        // (HOTD2's Magicians in HOTD1's Magician's pose: user 2026-12-28, "look at how HOTD1 Magician does it")
+                        const int own = lib[cardNext].rigChar;
+                        const bool magician = own >= 0 && size_t(own) < game::modchars::list().size() && game::modchars::isMagician(game::modchars::list()[size_t(own)].c.rig);
+                        int magicianCh = port::zp::kFirst;   // (HOTD1's Magician)
+                        while (magicianCh < port::zp::kLastChar && port::zp::entryOf(magicianCh)->type != 76) ++magicianCh;
+                        const int body = creature ? 11 : 2;
+                        int entry = 0;
+                        for (size_t k = 0; k < game::galleryEntries().size(); ++k)
+                            if (game::galleryEntries()[k].type == body) { entry = int(k); break; }
+                        std::vector<uint8_t> rgba;
+                        auto& ph = cardGallery.portraitHead;
+                        ph.on = true, ph.fovDeg = 30, ph.headYaw = 25, ph.headPitch = 0, ph.headRoll = 0, ph.frame = 1;
+                        ph.lightDeg = 300, ph.lightUp = 0.8f, ph.armDrop = -18, ph.armDropX = 0, ph.rigTop = 0.06f, ph.rigHeight = 0.60f;
+                        // (h2front: every rig card's head at one size and place)
+                        const bool made = magician ? game::pmPortraitAs(cardGallery, magicianCh, own, rgba) : cardGallery.makePortrait(body, entry, creature ? "MO_z_kamae" : "MO_p_l_tomari", game::kPmPortraitW,
+                                                                   game::kPmPortraitH, 0, 0, 2.73f, -0.065f, -0.114f, rgba);
+                        ph = {};
+                        if (lib[cardNext].rigChar >= 0) cardGallery.setRigChar(-1);
+                        if (made)   // (portraitfix: on the PC portraits' dark ground, as the HOTD1 cards)
+                            fe.setPcPortrait(port::Game<port::A>::kPmCustomFirst + int(cardNext), false, game::kPmPortraitW, game::kPmPortraitH,
+                                             game::pmPortraitOnGround(fe.sprites(), rgba)), dumpCard(cardNext, game::pmPortraitOnGround(fe.sprites(), rgba));
+                        if (++cardNext >= lib.size()) {
+                            cardGallery.setCustom(nullptr);
+                            cardGallery.close();
+                            fe.pcPortraitsChanged();
+                        }
+                    } else if (cardGallery.isOpen()) {
+                        const game::charmaker::Preset& p = lib[cardNext].preset;
+                        cardGallery.setSource(menu.cfg.models == 1 && cardGallery.hasSource(Source::PC) ? Source::PC : Source::Arcade);
+                        cardGallery.setCustom(&p);
+                        int entry = 0;
+                        for (size_t k = 0; k < game::galleryEntries().size(); ++k)
+                            if (game::galleryEntries()[k].type == p.bodyType()) { entry = int(k); break; }
+                        std::vector<uint8_t> rgba;
+                        // (head and shoulders, as the roster's and the extras' pictures: pm_portraits.cpp camFor's camera)
+                        auto& ph = cardGallery.portraitHead;
+                        ph.on = true, ph.fovDeg = 30, ph.headYaw = 25, ph.headPitch = 0, ph.headRoll = 0, ph.frame = 1;
+                        ph.lightDeg = 300, ph.lightUp = 0.8f, ph.armDrop = -18, ph.armDropX = 0;
+                        const bool made = cardGallery.makePortrait(p.bodyType(), entry, p.special == game::charmaker::kMagician ? "MO_boss4" : p.group() == game::charmaker::kCreature ? "MO_z_kamae" : "MO_p_l_tomari",
+                                                                   game::kPmPortraitW, game::kPmPortraitH, 0, 0, 2.73f, -0.065f, -0.114f, rgba);
+                        ph = {};
+                        if (made)
+                            fe.setPcPortrait(port::Game<port::A>::kPmCustomFirst + int(cardNext), false, game::kPmPortraitW, game::kPmPortraitH, game::pmPortraitOnGround(fe.sprites(), rgba));   // (user 2026-12-28: the ground every other card has)
+                        if (++cardNext >= lib.size()) {
+                            cardGallery.setCustom(nullptr);
+                            cardGallery.close();
+                            fe.pcPortraitsChanged();
+                        }
+                    }
+                }
+            }
             // remakemenu: the menu's style (Options > Video > Menu Style) and, for the Remake style, the window's shape
+            fe.wordmarkShown = menu.cfg.menuWordmark;
             if (fe.style != menu.cfg.menuStyle)
                 fe.setStyle(menu.cfg.menuStyle);
+            // mobile (docs/mobile.md "Menu zoom"): on a phone the menu picture is shown larger and panned by a finger's
+            // drag (game/menu_zoom.h); Hud::pictureRect / drawPicture / drawRemake and the pointer's hit test below all go
+            // through Hud::menuView, so a tap lands on the row drawn under the finger. Not for the pages with their own
+            // geometry (the splash, the Gallery's model, the shooting range): plain there
+            static std::string mzPage;          // the page the view was set for
+            static int mzPtrX = -1, mzPtrY = -1;   // the focus last frame (the keyboard / pad moved it: scroll to it)
+            static bool mzDown = false, mzMoved = false;
+            static int mzPress = 0;   // frames until a tap's press (the pointer is put on the row first)
+            static float mzX0 = 0, mzY0 = 0, mzX = 0, mzY = 0, mzWheel = 0;
+            static const bool mzAllowed = !std::getenv("HOTD_MENU_ZOOM") || std::string(std::getenv("HOTD_MENU_ZOOM")) != "0";   // (HOTD_MENU_ZOOM=0: off, for comparing)
+            // (Character Select: its cells are 130 px of 1080 as they are; larger, its tabs were off the screen and BACK lay on the first cell)
+            const bool mzOn = mzAllowed && gTouchUi && !gVr && !fe.splashActive() && fe.screen() != 17 && fe.screen() != 19 && !gallery.isOpen() &&
+                              !fe.charSelectShown() && !fe.rangeShown() && lw > 0 && lh > 0;
+            // the zoom comes from the page's rows (their median pitch in menu units, known once the page is built)
+            static int mzRows = 0, mzExt = 0, mzExtMid = 0;   // (a paper-row page's whole content: its height and middle)
+            float mzZ = 1.0f;
+            if (mzOn) {
+                int ty0, ty1, tmed, ttop;
+                static std::string mzRowsPage;   // (the rows are measured once a page: an open dropdown's items must not change the zoom)
+                if (const std::string pg = fe.pageSig(); pg != mzRowsPage && fe.tapSpan(ty0, ty1, tmed, ttop)) {
+                    mzRows = tmed, mzRowsPage = pg, mzExt = 0;
+                    if (int fy0, fy1; fe.fitSpan(fy0, fy1)) mzExt = fy1 - fy0, mzExtMid = (fy0 + fy1) / 2;
+                }
+                mzZ = game::MenuView::zoomForRows(true, lh, mzRows, mzExt);
+            }
+            // (the page is laid out as wide as the zoomed window shows: a 2400 x 1080 phone at 1.63: 650 units, so the
+            // wide settings pages keep their labels and values on the screen and only scroll up and down)
             if (lw > 0 && lh > 0)
-                fe.setViewAspect(float(lw) / float(lh));
+                fe.setViewAspect(float(lw) / float(lh) / mzZ);
+            {
+                const float z = mzZ;
+                static float mzZoom = 1.0f;   // (the zoom the pan was made for)
+                if (z != mzZoom) {
+                    game::Hud::menuView = game::MenuView{};
+                    mzPage.clear(), mzDown = false, mzZoom = z;
+                }
+                game::Hud::menuView.zoom = z;
+                if (z != 1.0f) {
+                    game::MenuView& mv = game::Hud::menuView;
+                    const int cw = fe.canvasWidth(), ch = game::Frontend::kHeight;
+                    static int mzWait = 0;   // a new page: frames until its rows are known (the view starts on them)
+                    if (const std::string pg = fe.pageSig(); pg != mzPage)
+                        mzPage = pg, mzWait = 1, mv = game::MenuView{}, mv.zoom = z;
+                    if (mzWait > 0) {
+                        int y0 = 0, y1 = 0, med = 0, top = 0;
+                        const bool have = fe.tapSpan(y0, y1, med, top);
+                        if (have || ++mzWait > 20) {   // (a page without rows: the pointer's place)
+                            const bool fits = have && float(y1 - y0) <= float(ch) / z;   // (a longer list: its top first, under the BACK button)
+                            const bool wholePage = mzExt > 0 && mzRows >= game::MenuView::kPaperPitch && float(mzExt) <= float(ch) / z + 1.0f;   // (logo and all)
+                            mv.centreOn(cw, ch, float(lw), float(lh), float(cw) / 2.0f, wholePage ? float(mzExtMid) : fits ? float(y0 + y1) / 2.0f : have ? float(top) + float(ch) / z / 2.0f - 55.0f : float(fe.pointerY()));   // (55 units above the top: clear of the BACK button)
+                            mzPtrX = fe.pointerX(), mzPtrY = fe.pointerY(), mzWait = 0;
+                        }
+                    } else if (!mzDown && (fe.pointerX() != mzPtrX || fe.pointerY() != mzPtrY)) {   // the focus moved: kept in view
+                        mzPtrX = fe.pointerX(), mzPtrY = fe.pointerY();
+                        mv.reveal(cw, ch, float(lw), float(lh), float(mzPtrX), float(mzPtrY));
+                    }
+                }
+            }
             float sc, fx0, fy0;   // (the picture fitted inside the window: Hud::drawPicture)
             game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(lw), float(lh), sc, fx0, fy0);
             // totdpacks (testing): HOTD_TOTD_DRILL_AUTO=packs|misses: Practice starts by itself once the main menu is up,
@@ -14494,6 +16700,23 @@ int main(int argc, char* argv[])
                     continue;
                 if (gunAssignEvent && gunAssignEvent(e))   // ipolish: a seat waits for a light gun's trigger pull
                     continue;
+                // GitHub #104 follow-up (user 2026-12-17: "I was unable to use F9 in the main menu"): F9 here arms the next
+                // game's calibration (Controls > Calibrate Light Guns: At Next Start) when a player's input is a light gun, else
+                // says there is none; a note over the page for 4 s either way
+                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F9 && !fe.splashActive()) {
+                    const game::LaunchConfig& mc = menu.cfg;
+                    const bool gun = mc.p1Input == 3 || mc.p2Input == 3 || (mc.players >= 3 && (mc.p3Input == 3 || mc.p4Input == 3));
+                    if (gun)
+                        cfg.calibrateNext = menu.cfg.calibrateNext = true;
+                    {   // (the overlay's 8 x 8 font: Latin only, lines of 34 columns; another script: the English text)
+                        const std::string en = gun ? "The light guns' calibration starts with the next game." :
+                                                     "No light gun is set up (Controls > Inputs). F9 calibrates a light gun.";
+                        const std::string t = lang::tr(en);
+                        gMenuNote = lang::wrapColumns(lang::plain(t) ? t : en, 34);
+                    }
+                    gMenuNoteUntil = util::menuTicks() + 4000;
+                    continue;
+                }
                 // During IR calibration the chosen remote's B is data, not Escape / a menu command. Keyboard
                 // Escape or a regular gamepad's Back cancels without leaving the setup page.
                 if (wiimotes.Calibrating()) {
@@ -14540,6 +16763,22 @@ int main(int argc, char* argv[])
                         continue;
                     }
                 }
+                if (makerOn && charMaker.editing() && e.type != SDL_EVENT_QUIT) {   // charmaker: typing a character's name
+                    if (SDL_Event k; pads.menuKey(e, k)) e = k;
+                    else if (pads.event(e)) continue;
+                    if (e.type == SDL_EVENT_TEXT_INPUT) { charMaker.typed(e.text.text); continue; }
+                    if (e.type == SDL_EVENT_KEY_DOWN) {
+                        if (e.key.key == SDLK_UP || e.key.key == SDLK_DOWN) charMaker.pick(e.key.key == SDLK_UP ? 1 : -1);
+                        else if (e.key.key == SDLK_RIGHT) charMaker.pickNext();
+                        else if (e.key.key == SDLK_LEFT || e.key.key == SDLK_BACKSPACE) charMaker.backspace();
+                        else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) charMaker.endEdit(true);
+                        else if (e.key.key == SDLK_ESCAPE) charMaker.endEdit(false);
+                        else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL) && charMaker.paste) charMaker.typed(charMaker.paste().substr(0, 64));
+                        continue;
+                    }
+                    if (e.type == SDL_EVENT_KEY_UP) continue;
+                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) charMaker.endEdit(true);   // (and the click goes on)
+                }
                 if (online.editing() && e.type != SDL_EVENT_QUIT) {   // Online Co-op: typing a name / password / address
                     // a controller: its d-pad / stick / South / East as the keys; the arrows pick letters (Up / Down
                     // the last letter, Right a new one, Left deletes), Enter keeps, Esc cancels
@@ -14567,14 +16806,18 @@ int main(int argc, char* argv[])
                     // gallery2: the page is the Gallery's last category: Tab / the triggers go on to its first (Shift+Tab,
                     // the left trigger: its last)
                     int cat = -1;
+                    // (fe2: in the HOTD2 section its own first / last category)
+                    const std::vector<int> secCats = game::galleryCategoriesOf(gallery.section());
+                    const int firstCat = secCats.empty() ? int(game::kGalPlayers) : secCats.front();
+                    const int lastCat = gallery.section() == 1 && !secCats.empty() ? secCats.back() : game::galleryCategoryOrder().back();
                     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_TAB)
-                        cat = (e.key.mod & SDL_KMOD_SHIFT) ? game::kGalCut : game::kGalPlayers;
+                        cat = (e.key.mod & SDL_KMOD_SHIFT) ? lastCat : firstCat;
                     else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
                              (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
                         const int side = e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? 1 : -1;
                         if (e.gaxis.value > 20000 && galleryTrigger != side) {
                             galleryTrigger = side;
-                            cat = side > 0 ? game::kGalPlayers : game::kGalCut;
+                            cat = side > 0 ? firstCat : lastCat;
                         } else if (e.gaxis.value < 8000 && galleryTrigger == side) {
                             galleryTrigger = 0;
                         }
@@ -14589,11 +16832,12 @@ int main(int argc, char* argv[])
                         continue;
                     }
                     int act = -1;
-                    const int n = int(game::sceneEntries().size());
+                    const int h2n = int(gH2Scenes().size());   // fe2: the HOTD2 section's scenes (their own list)
+                    const int n = h2n > 0 ? h2n : int(game::sceneEntries().size()), cur = h2n > 0 ? gSceneMod : gScene.entry;
                     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                         switch (e.gbutton.button) {
-                        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: act = 100 + (gScene.entry + n - 1) % n; break;
-                        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: act = 100 + (gScene.entry + 1) % n; break;
+                        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: act = 100 + (cur + n - 1) % n; break;
+                        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: act = 100 + (cur + 1) % n; break;
                         case SDL_GAMEPAD_BUTTON_WEST: act = 0; break;
                         case SDL_GAMEPAD_BUTTON_NORTH: act = 1; break;
                         case SDL_GAMEPAD_BUTTON_START: act = 2; break;
@@ -14601,8 +16845,8 @@ int main(int argc, char* argv[])
                         }
                     } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                         switch (e.key.key) {
-                        case SDLK_PAGEUP: case SDLK_Q: act = 100 + (gScene.entry + n - 1) % n; break;
-                        case SDLK_PAGEDOWN: case SDLK_E: act = 100 + (gScene.entry + 1) % n; break;
+                        case SDLK_PAGEUP: case SDLK_Q: act = 100 + (cur + n - 1) % n; break;
+                        case SDLK_PAGEDOWN: case SDLK_E: act = 100 + (cur + 1) % n; break;
                         case SDLK_P: act = 0; break;
                         case SDLK_M: act = 1; break;
                         case SDLK_F5: act = 2; break;
@@ -14621,6 +16865,38 @@ int main(int argc, char* argv[])
                             fe.screenScenes();
                         continue;
                     }
+                }
+                // the Character Creator: its character turned as the Gallery's model (a drag on him: a finger's too; a pad's
+                // right stick, R3 back; Shift + arrows below, R / Home back)
+                if (makerOn && fe.screen() == 100 && fe.creatorShown() && makerGallery.isOpen()) {
+                    auto back = [&] { makerGallery.resetView(), makerGallery.sway = true, makerGallery.swayTime = 0; };
+                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
+                        float mx = e.button.x, my = e.button.y, ps, px0, py0;
+                        gCrt.toSource(mx, my, lw, lh);
+                        game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(ww), float(wh), ps, px0, py0);
+                        const float s = lw > 0 ? float(ww) / float(lw) : 1.0f, cx = (mx * s - px0) / ps, cy = (my * s - py0) / ps;
+                        const int* r = fe.creatorStage;
+                        if (cx >= float(r[0]) && cx < float(r[0] + r[2]) && cy >= float(r[1]) && cy < float(r[1] + r[3])) {
+                            makerDrag = true, galleryDragX = e.button.x, galleryDragY = e.button.y;
+                            continue;
+                        }
+                    } else if (e.type == SDL_EVENT_MOUSE_MOTION && makerDrag) {
+                        makerGallery.turnNow((e.motion.x - galleryDragX) * 0.01f, -(e.motion.y - galleryDragY) * 0.01f);
+                        galleryDragX = e.motion.x, galleryDragY = e.motion.y;
+                        continue;
+                    } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && makerDrag) {
+                        makerDrag = false;
+                        continue;
+                    } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY)) {
+                        galleryStick[e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX ? 0 : 1] = float(e.gaxis.value) / 32767.0f;
+                        continue;
+                    } else if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) ||
+                               (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_R || e.key.key == SDLK_HOME))) {
+                        back();
+                        continue;
+                    }
+                } else {
+                    makerDrag = false;
                 }
                 if (fe.screen() == 17 && gallery.isOpen()) {   // the Gallery's own keys, buttons, drag and wheel
                     // gallery2: Q / E (Page Up / Down, the shoulder buttons) the entry, Tab / Shift+Tab the category,
@@ -14689,6 +16965,7 @@ int main(int argc, char* argv[])
                         case SDLK_I: act = 12; break;
                         case SDLK_O: act = 13; break;
                         case SDLK_L: act = 14; break;
+                        case SDLK_8: act = 19; break;   // galanim: Animations (8: every letter is taken) (a HOTD2 rig's own clips / HOTD1's)
                         case SDLK_R: act = 5; break;
                         case SDLK_P: act = 4; break;
                         case SDLK_PAGEUP: case SDLK_Q: act = 0; break;
@@ -14712,8 +16989,13 @@ int main(int argc, char* argv[])
                         case SDLK_Z: act = (e.key.mod & SDL_KMOD_SHIFT) ? 59 : 56; break;
                         case SDLK_X: act = (e.key.mod & SDL_KMOD_SHIFT) ? 58 : 57; break;
                         case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5: case SDLK_6:
-                            act = 100 + int(e.key.key - SDLK_1);
+                            {   // (gallery3: the shown section's categories: HOTD2's four are 1-4)
+                                const std::vector<int> cs = game::galleryCategoriesOf(gallery.section());
+                                const size_t k = size_t(e.key.key - SDLK_1);
+                                if (k < cs.size()) act = 100 + cs[k];
+                            }
                             break;
+                        case SDLK_Y: act = 18; break;   // gallery3: the section switch (HOTD1 / HOTD2)
                         case SDLK_7: case SDLK_C:   // the Cut-scenes page
                             if (fe.onScenes) {
                                 saveGallery();
@@ -14779,13 +17061,14 @@ int main(int argc, char* argv[])
                         continue;
                     }
                     if (act == 8 || act == 9) {   // the category before / after (past the last: the Cut-scenes page)
-                        const int c = gallery.category() + (act == 9 ? 1 : -1);
-                        if ((c >= game::kGalCategories || c < 0) && fe.onScenes) {
+                        const int c = game::galleryStepCategory(gallery.category(), act == 9 ? 1 : -1);   // (gallery3: both sections in turn)
+                        if (c < 0 && fe.onScenes) {
                             saveGallery();
                             fe.screenScenes();
                             continue;
                         }
-                        act = 100 + (c + game::kGalCategories) % game::kGalCategories;
+                        const std::vector<int> order = game::galleryCategoryOrder();
+                        act = 100 + (c >= 0 ? c : act == 9 ? order.front() : order.back());
                     }
                     if (act >= 0) {
                         if (act != 10 && fe.onGallery) fe.onGallery(act);
@@ -14818,10 +17101,10 @@ int main(int argc, char* argv[])
                         continue;
                     }
                 }
-                if (fe.screen() == 16 && fe.pcSeats == 4 && pcSeatEvent(e))   // PC Mode's four panels: a seat's key / pad
+                if (fe.screen() == 16 && fe.pcSeats == 4 && (fe.charSel ? charSelSeatEvent(e, in) : pcSeatEvent(e)))   // PC Mode's four panels / Character Select: a seat's key / pad
                     continue;
                 // playerpick: the Classic style's players' choice: a pad's shoulder buttons / Q / E one player less / more
-                if (!fe.remakeScreen() && fe.screen() == 22 &&
+                if (!fe.remakeScreen() && (fe.screen() == 22 || (fe.screen() == 16 && fe.charSel)) &&   // (charsel5: Character Select's tabs)
                     ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ||
                                                                  e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) ||
                      (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !(e.key.mod & SDL_KMOD_CTRL) &&
@@ -14909,11 +17192,12 @@ int main(int argc, char* argv[])
                     int act = -1;
                     if (e.type == SDL_EVENT_KEY_DOWN && !isSystemKey(e)) {
                         const bool music = jukebox.category == game::Jukebox::kMusic;
+                        const int jbTabs = jukebox.hasCategory(game::Jukebox::kHotd2) ? 4 : 3;
                         switch (e.key.key) {
                         case SDLK_UP: case SDLK_KP_8: jukebox.select(jukebox.selected - 1); act = 1000; break;
                         case SDLK_DOWN: case SDLK_KP_2: jukebox.select(jukebox.selected + 1); act = 1000; break;
-                        case SDLK_LEFT: case SDLK_KP_4: if (!e.key.repeat) act = F::kJbTab + (jukebox.category + (lang::rtl() ? 1 : 2)) % 3; break;   // (ipolish, rtl: the tabs mirrored, Left the next)
-                        case SDLK_RIGHT: case SDLK_KP_6: if (!e.key.repeat) act = F::kJbTab + (jukebox.category + (lang::rtl() ? 2 : 1)) % 3; break;
+                        case SDLK_LEFT: case SDLK_KP_4: if (!e.key.repeat) act = F::kJbTab + (jukebox.category + (lang::rtl() ? 1 : jbTabs - 1)) % jbTabs; break;   // (ipolish, rtl: the tabs mirrored, Left the next)
+                        case SDLK_RIGHT: case SDLK_KP_6: if (!e.key.repeat) act = F::kJbTab + (jukebox.category + (lang::rtl() ? jbTabs - 1 : 1)) % jbTabs; break;   // (fe2: 4 with the HOTD2 list)
                         case SDLK_PAGEUP: act = F::kJbPageUp; break;
                         case SDLK_PAGEDOWN: act = F::kJbPageDown; break;
                         case SDLK_HOME: jukebox.select(0); act = 1000; break;
@@ -14976,7 +17260,7 @@ int main(int argc, char* argv[])
                 else if ((e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) && !automated)
                     // the PC pauses its CD audio when the window goes inactive on the menu screens too (0x565BE0 /
                     // 0x565B90); ours holds the menu music and sounds where they are and lets them go on in place
-                    audio.pause(menuAudioHeld = e.type == SDL_EVENT_WINDOW_FOCUS_LOST);
+                    audio.focusHold(menuAudioHeld = e.type == SDL_EVENT_WINDOW_FOCUS_LOST);   // (own hold: a game paused under the in-game Settings stays paused)
                 else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
                     const SDL_Scancode k = e.key.scancode;
                     const int dir = k == SDL_SCANCODE_UP || k == SDL_SCANCODE_KP_8 ? 0 : k == SDL_SCANCODE_DOWN || k == SDL_SCANCODE_KP_2 ? 1
@@ -14994,6 +17278,53 @@ int main(int argc, char* argv[])
                         in.digit = 1 + (k - SDL_SCANCODE_1);   // playerpick: the players' choice (the top row's 1-4)
                     if (e.key.key == SDLK_ESCAPE) in.escape = true;
                     else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE) in.press = true;
+                } else if ((game::Hud::menuView.zoom != 1.0f || (gTouchUi && !gVr && fe.charSelectShown())) &&
+                           ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) ? e.button.which
+                            : e.type == SDL_EVENT_MOUSE_MOTION                                              ? e.motion.which
+                                                                                                            : 0) == SDL_TOUCH_MOUSEID) {
+                    // mobile (docs/mobile.md "Menu zoom"): a finger on the zoomed menu: a short touch is a tap (the press
+                    // on the row at the touch's place, when the finger lifts); a longer move scrolls the view, and what the
+                    // view cannot follow (at its edge) goes to the page's own list as the mouse wheel
+                    game::MenuView& mv = game::Hud::menuView;
+                    const int cw = fe.canvasWidth(), ch = game::Frontend::kHeight;
+                    auto setPoint = [&](float px, float py) {
+                        float ux, uy;
+                        mv.toUnits(cw, ch, float(lw), float(lh), px, py, ux, uy);
+                        in.mouseMoved = true, in.mouseX = int(ux), in.mouseY = int(uy);
+                        mzPtrX = in.mouseX, mzPtrY = in.mouseY;
+                        fe.hideHand = false, fe.handAlpha = 1.0f;
+                    };
+                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
+                        mzDown = true, mzMoved = false, mzWheel = 0;
+                        mzX0 = mzX = e.button.x, mzY0 = mzY = e.button.y;
+                        setPoint(mzX0, mzY0);   // (the row under the finger lights up)
+                    } else if (e.type == SDL_EVENT_MOUSE_MOTION && mzDown) {
+                        if (!mzMoved && std::hypot(e.motion.x - mzX0, e.motion.y - mzY0) > game::menuDragThreshold(lh))
+                            mzMoved = true;
+                        if (mzMoved) {
+                            const float left = mv.drag(cw, ch, float(lw), float(lh), e.motion.x - mzX, e.motion.y - mzY);
+                            mzWheel += left;
+                            const float notch = float(lh) * (fe.charSelectShown() ? 0.13f : 0.06f);   // (a list's row; Character Select's cells)
+                            while (std::fabs(mzWheel) >= notch) {
+                                in.wheel += mzWheel > 0 ? 1 : -1;
+                                mzWheel += mzWheel > 0 ? -notch : notch;
+                            }
+                        }
+                        mzX = e.motion.x, mzY = e.motion.y;
+                    } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && mzDown) {
+                        mzDown = false;
+                        if (!mzMoved) {
+                            setPoint(mzX0, mzY0);
+                            mzPress = 3;   // (the press goes a few frames later: the row under the finger is lit by then, as a mouse that moved first)
+                        }
+                    }
+                } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && e.button.which == SDL_TOUCH_MOUSEID) {
+                    // creator (touch): a finger's place and press come in one frame: the hand first, the press a few frames
+                    // later (as on the zoomed menu): before, the press went to where the hand had been
+                    float mx = e.button.x, my = e.button.y;
+                    gCrt.toSource(mx, my, lw, lh);
+                    in.mouseMoved = true, in.mouseX = int((mx - fx0) / sc), in.mouseY = int((my - fy0) / sc);
+                    mzPress = 3, feLeftHeld = true;
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
                     in.press = in.anyKey = in.click = true;
                     feLeftHeld = true;
@@ -15028,6 +17359,8 @@ int main(int argc, char* argv[])
                     }
                 }
             }
+            if (mzPress > 0 && --mzPress == 0)   // mobile: a tap's press, a few frames after its pointer was put on the row
+                in.press = in.anyKey = in.click = true;
             in.up = feHeld[0], in.down = feHeld[1], in.left = feHeld[2], in.right = feHeld[3];
             // padglyphs: the pad cursor's move this frame: as the mouse's (the hand shows; the d-pad hides it again)
             float cdx = 0, cdy = 0;
@@ -15060,7 +17393,9 @@ int main(int argc, char* argv[])
                 // at frame M a click at (X, Y) (640 x 480): for HOTD_MENU_SHOT pictures of the secret screens
                 static const std::string typeSpec = std::getenv("HOTD_MENU_TYPE") ? std::getenv("HOTD_MENU_TYPE") : "";
                 static int typeFrames = 0;
-                if (!typeSpec.empty()) {
+                // (counted from the menu itself, as HOTD_KEYS' m<N>: on a busy PC frame 90 was still in the start-up
+                // splash or the attract, and the word was lost)
+                if (!typeSpec.empty() && (typeFrames > 0 || (screen == Screen::Menu && !fe.splashActive() && !feAttract))) {
                     ++typeFrames;
                     for (size_t p = 0; p < typeSpec.size();) {
                         size_t e = typeSpec.find(';', p);
@@ -15073,6 +17408,8 @@ int main(int argc, char* argv[])
                         if (const size_t k = v.find(','); k != std::string::npos) {
                             fe.setPointer(std::atoi(v.c_str()), std::atoi(v.c_str() + k + 1));
                             in.press = in.click = true;   // (a mouse click: blood2, on the backdrop a new splatter)
+                            // (fe2: the mouse there too: the Classic pages read the mouse's place, not only the hand's)
+                            in.mouseMoved = true, in.mouseX = std::atoi(v.c_str()), in.mouseY = std::atoi(v.c_str() + k + 1);
                         } else {
                             in.ctrl = true;
                             in.typed += v;
@@ -15081,6 +17418,17 @@ int main(int argc, char* argv[])
                 }
             }
             float galleryDt = 0;
+            if (makerOn && fe.screen() == 100 && fe.creatorShown() && makerGallery.isOpen()) {   // the Creator's character: Shift + arrows, the right stick
+                const float dt = std::min(0.1f, float(SDL_GetTicksNS() - makerTick) / 1e9f);
+                if (SDL_GetModState() & SDL_KMOD_SHIFT) {
+                    if (in.left || in.right) makerGallery.turn(in.left ? -1.6f * dt : 1.6f * dt, 0);
+                    if (in.up || in.down) makerGallery.turn(0, in.up ? 1.6f * dt : -1.6f * dt);
+                    in.up = in.down = in.left = in.right = false;
+                }
+                auto dz = [](float v) { return std::fabs(v) < 0.2f ? 0.0f : (v - std::copysign(0.2f, v)) / 0.8f; };
+                if (const float sx = dz(galleryStick[0]); sx != 0) makerGallery.turn(sx * 2.4f * dt, 0);
+                if (const float sy = dz(galleryStick[1]); sy != 0) makerGallery.turn(0, -sy * 1.6f * dt);
+            }
             if (fe.screen() == 17 && gallery.isOpen()) {   // the Gallery: the arrows / stick turn the model (not the hand)
                 const Uint64 now = SDL_GetTicksNS();
                 galleryDt = std::min(0.1f, float(now - galleryTick) / 1e9f);
@@ -15122,7 +17470,7 @@ int main(int argc, char* argv[])
                 SDL_HideCursor();
             }
             if (gResKeep.active) {   // Video > Resolution: "Keep this resolution?" counts down, then goes back
-                const Uint64 nowMs = SDL_GetTicks();
+                const Uint64 nowMs = util::menuTicks();
                 if (nowMs >= gResKeep.until)
                     gResRevert();
                 else if (fe.screen() == 100 && fe.extrasTitle == kResKeepTitle &&
@@ -15198,7 +17546,7 @@ int main(int argc, char* argv[])
             // vrprompts: the menus in the headset (vr.ini menu_panel: the big screen; the pause's Settings on the HUD
             // panel): the controller's buttons; menus flat on the monitor (menu_panel off): the keys' / pads' as before
             fe.vrStyle = gVr && (gVr->settings.menuPanel || gOverGame) ? vrPromptStyle() : 0;
-            fe.update(in, uint32_t(SDL_GetTicks()));
+            fe.update(in, uint32_t(util::menuTicks()));
             if (gOverGame && (fe.screen() == 1 || fe.screen() == 21))
                 continue;   // (fxux: the in-game Settings closed: the pause next loop, no main menu frame between)
             // HOTD_MENU_PERF_TOUR=N (menuperf, docs/performance.md): every Remake page in turn, N frames each, Down then
@@ -15306,6 +17654,13 @@ int main(int argc, char* argv[])
                     fe.screenJukebox();
                 }
             }
+            if (songHeard && !(fe.screen() == 100 && fe.extrasTitle == game::menuCategoryName(game::kCatAudio))) {
+                songHeard = false;   // (songpick: the page left)
+                if (!gOverGame && menu.cfg.music && fe.onCue)
+                    fe.onCue(fe.menuCue);
+            }
+            if (audio.wavOpen() && !menuBoard.on && fe.screen() != 20)   // (songpick, testing: --audio-wav takes the menus' PC
+                audio.renderFrame();   // music and picked files too, a frame a loop, not only the arcade board's song)
             menuBoardTick();   // prerel: an arcade menu song's command once the board runs
             if (fe.screen() == 20) {
                 const Uint64 now = SDL_GetTicksNS();
@@ -15324,6 +17679,36 @@ int main(int argc, char* argv[])
                 fe.refreshJukebox();
             } else if (jukebox.playing()) {
                 jukebox.stop();   // (the page was left some other way)
+            }
+            // charmaker (testing, hidden window): HOTD_CHARSEL_SHOT=<p1 char>,<p2 char>,<frames>,<png>: Character Select
+            // for two players with those characters (60 + a Character Maker character's index), a picture after that
+            // many frames of the screen (the custom cards' pictures are made meanwhile), then the run ends
+            if (static int csN = -1; std::getenv("HOTD_CHARSEL_SHOT") && running) {
+                std::vector<std::string> f;
+                std::stringstream ss(std::getenv("HOTD_CHARSEL_SHOT"));
+                for (std::string t; std::getline(ss, t, ',');) f.push_back(t);
+                if (csN < 0 && fe.screen() == 1 && !fe.splashActive() && f.size() >= 4) {
+                    fe.pcChars[0] = std::atoi(f[0].c_str()), fe.pcChars[1] = std::atoi(f[1].c_str());
+                    fe.charSelectOpen(2);
+                    csN = 0;
+                }
+            }
+            // HOTD_PACK_PAGE=<pack id>[,<part>] (testing, with HOTD_KEYS): that pack's options page at the menu
+            if (static int atMenu = 0; std::getenv("HOTD_PACK_PAGE") && atMenu >= 0 && fe.screen() == 1 && !fe.splashActive() && fe.openPackPage && ++atMenu > 90) {
+                atMenu = -1;
+                const std::string s = std::getenv("HOTD_PACK_PAGE");
+                const size_t c = s.find(',');
+                if (s.substr(0, c) == "effects" && gTourHooks && gTourHooks->effectsPage) gTourHooks->effectsPage();   // (the Effects page)
+                else fe.openPackPage(s.substr(0, c));
+                if (c != std::string::npos) fe.showPackPart(std::atoi(s.c_str() + c + 1));
+            }
+            if (static bool makerShotOpened = false; std::getenv("HOTD_MAKER_SHOT") && !makerShotOpened && fe.screen() == 1 && !fe.splashActive()) {
+                makerShotOpened = true;   // (charmaker: HOTD_MAKER_SHOT opens the Character Maker at the menu)
+                if (fe.openCharMaker) fe.openCharMaker();
+                if (!makerOn) {
+                    std::printf("MAKER SHOT: the Character Creator did not open\n");
+                    running = false;
+                }
             }
             // HOTD_GALLERY_SHOT=<entry>,<arcade|pc>,<motion>,<frames>,<png>[,<yaw degrees>[,<zoom>[,<background>]]] (testing,
             // hidden window): the Gallery at that entry (its index in the list, or its key: t11, coin ...) / source /
@@ -15348,8 +17733,12 @@ int main(int argc, char* argv[])
                         gallery.select(f.empty() ? 0 : std::atoi(f[0].c_str()));
                     else if (!gallery.selectKey(f[0]))
                         std::printf("GALLERY SHOT: no entry %s\n", f[0].c_str());
+                    if (const char* ca = std::getenv("HOTD_GALLERY_CLIPAUDIT"))   // (h2front: every HOTD2 clip's lean, no picture)
+                        std::printf("GALLERY CLIP AUDIT: %d lines\n", gallery.clipAudit(ca)), running = false;
                     if (f.size() > 1) gallery.setSource(f[1] == "pc" ? Source::PC : Source::Arcade);
+                    if (const char* ga = std::getenv("HOTD_GALLERY_ANIM")) gallery.animations = std::clamp(std::atoi(ga), 0, 1);   // (galanim: 0 a HOTD2 rig's own clips, 1 HOTD1's motions)
                     for (int k = f.size() > 2 ? std::atoi(f[2].c_str()) : 0; k > 0; --k) gallery.nextMotion(1);
+                    if (const char* ct = std::getenv("HOTD_GALLERY_CLIPTIME")) gallery.setClipTime(float(std::atof(ct)));   // (galanim: the own clip's time, seconds)
                     gallery.autoTurn = false;
                     if (f.size() > 5) gallery.turn(float(std::atof(f[5].c_str())) * 3.14159265f / 180.0f, 0);
                     if (f.size() > 6 && std::atof(f[6].c_str()) > 0) gallery.zoom(float(std::atof(f[6].c_str())));
@@ -15434,8 +17823,8 @@ int main(int argc, char* argv[])
                     running = false;
                 }
             }
-            if (static bool textOn = false; online.editing() != textOn) {
-                textOn = online.editing();
+            if (static bool textOn = false; (online.editing() || (makerOn && charMaker.editing())) != textOn) {   // (charmaker: a name too)
+                textOn = online.editing() || (makerOn && charMaker.editing());
                 if (textOn) SDL_StartTextInput(window);
                 else SDL_StopTextInput(window);
             }
@@ -15447,6 +17836,16 @@ int main(int argc, char* argv[])
                 continue;
             }
             if (splashing && !fe.splashActive()) {   // the start-up splash ended: the attract (else the menu)
+                // recap (docs/modding/scenes.md): Intro = a scene mod: it plays full screen instead of the attract, then the menu
+                static bool introPlayed = false;
+                if (const game::SceneChoice* ic = game::sceneChoice(menu.cfg.introScene); ic && !introPlayed && !online.busy()) {
+                    introPlayed = true;
+                    if (!game::playSceneIntro(window, *ic, sceneOptions(*ic), &audio))
+                        continue;   // (the window was closed: the quit event is back in the queue)
+                    fe.menuCue = menuCueNow();
+                    fe.start();
+                    continue;
+                }
                 // (menuhost: never while hosting / joining from the menu: the attract's game screen does not poll the
                 // waiting room, so the host would answer no joiner and a joiner would lose the host)
                 if (!online.busy() && enterAttract()) {
@@ -15456,15 +17855,33 @@ int main(int argc, char* argv[])
                     screen = Screen::Game;
                     continue;
                 }
-                fe.menuCue = game::menuSongOf(menu.cfg.menuMusic).cue;
+                fe.menuCue = menuCueNow();
                 fe.start();
             }
             // (perf: HOTD_MENU_WAIT=N ms: --auto-start's Arcade after N ms in the menu, as a player who looks at it first)
             static const double menuWait = std::getenv("HOTD_MENU_WAIT") ? std::atof(std::getenv("HOTD_MENU_WAIT")) : 0.0;
             static const double menuSince = sinceStartMs();
+            if (cabinetBoot) {   // #114: the cabinet: the attract, looping (any button: an Arcade game, see the attract's key)
+                cabinetBoot = false;
+                if (enterAttract(true)) {
+                    attractKind = 3;
+                    attractRanked = false;
+                    cabinetLive = true;
+                    SDL_ShowCursor();
+                    screen = Screen::Game;
+                    continue;
+                }
+                autoArcade = true;   // (no front end: the old straight start)
+            }
             if (autoArcade && sinceStartMs() - menuSince >= menuWait) {   // --auto-start / --input-test: Arcade, once
                 autoArcade = false;
+                if (std::getenv("HOTD_MENU_STALLS")) {   // (menulag: the menu's gaps up to the start)
+                    std::printf("menu stalls: %s; frame rate cap %d, live background %s\n", gMenuStalls.summary().c_str(), menuFpsAuto(),
+                                liveSlow ? "off (ran slow)" : liveHalf ? "half rate" : "on");
+                    std::fflush(stdout);
+                }
                 autoCharSel = true;
+                gAutoPlayGame = cabinetStart || ((autoPlayOpt || cfg.autoPlay) && !autoStart);   // (#114; --auto-start is the testing one)
                 feAction = 0;
 #if HOTD_HORDE
                 if (gHordeSize > 0) {   // fix140b: --auto-start --horde-mode: More Modes' Horde (its start: startHorde)
@@ -15520,7 +17937,7 @@ int main(int argc, char* argv[])
             // blood2: a Remake screen composed on the GPU at the window's resolution (Hud::drawRemake)
             // (perf: HOTD_MENU_CPU=1 the old way, the CPU composing; HOTD_MENU_PERF=1 the frame's CPU and CPU + GPU time)
             static const bool menuCpu = std::getenv("HOTD_MENU_CPU") != nullptr, menuPerf = std::getenv("HOTD_MENU_PERF") != nullptr;
-            fe.setOutputHeight(wh);
+            fe.setOutputHeight(int(float(wh) * game::Hud::menuView.zoom));   // (mobile: the zoomed menu has more pixels a unit)
             // (regallery: the Remake Gallery's pages always: the page over the model needs the layers)
             fe.gpuLayers = (!menuCpu || fe.galleryRE()) && fe.remakeScreen() && !fe.splashActive() && !(fe.galleryRemake() && gallery.isOpen());
             // totdpacks: Practice: its ticks (1/60 s of real time each) with the keys of this frame; over: its results
@@ -15540,6 +17957,7 @@ int main(int argc, char* argv[])
                 if (gTyping->drillOver() && gTotdDrillEnd) gTotdDrillEnd();
             } else
                 drillWas = 0;
+            fe.packFollowFocus();
             fe.render(feCanvas);
             if (fe.classicBackdrop() && !fe.splashActive())   // remakepages: the Gallery's PC page over the Remake backdrop
                 hud.drawRemake(fe.backdropLayers(), ww, wh);
@@ -15589,6 +18007,15 @@ int main(int argc, char* argv[])
                 L.fade = 1.0f - std::max(0.0f, galleryHint);
                 hud.drawRemake(L, ww, wh);
             } else if (fe.gpuLayers) {
+                if (fe.packShown() && drawPackPreview) {
+                    game::Frontend::RemakeLayers L = fe.remakeLayers();
+                    L.middle = [&]() { drawPackPreview(ww, wh); };
+                    hud.drawRemake(L, ww, wh);
+                } else if (makerOn && fe.creatorShown()) {   // creator: the character over the panel, under the focus and the hand
+                    game::Frontend::RemakeLayers L = fe.remakeLayers();
+                    L.middle = [&]() { drawMakerCharacter(ww, wh); };
+                    hud.drawRemake(L, ww, wh);
+                } else
                 hud.drawRemake(fe.remakeLayers(), ww, wh);
                 // HOTD_MENU_MASK_CHECK=1 with the tour (misc18): each page's 60th frame drawn again with the whole
                 // layers (no tiles) and the two pictures compared byte for byte
@@ -15609,8 +18036,157 @@ int main(int argc, char* argv[])
                     }
                 }
             }
-            else
+            else {
                 hud.drawPicture(feCanvas, fe.canvasPixelsW(), fe.canvasPixelsH(), ww, wh);
+                if ((makerOn && fe.creatorShown()) || (fe.packShown() && drawPackPreview)) {   // creator: Classic (or the CPU's picture): the character over the page, the hand over him
+                    if (fe.packShown()) drawPackPreview(ww, wh);
+                    else drawMakerCharacter(ww, wh);
+                    static std::vector<uint8_t> handCanvas;
+                    fe.renderHand(handCanvas);
+                    hud.drawPicture(handCanvas, fe.canvasPixelsW(), fe.canvasPixelsH(), ww, wh);
+                }
+            }
+            // HOTD_PACK_SWEEP=<tsv>[,fast] (testing, with HOTD_PACK_PAGE; game/pack_sweep.h); HOTD_PACK_SWEEP_SHOTS=<dir>:
+            // each pick's preview frame as <n>.png
+            if (static const char* sw = std::getenv("HOTD_PACK_SWEEP"); sw) {
+                static uint64_t was = 0;
+                ++menuFrame;
+                const uint64_t t = SDL_GetTicksNS();
+                auto shotPick = [&](int n) {
+                    const char* dir = std::getenv("HOTD_PACK_SWEEP_SHOTS");
+                    const int* r = fe.creatorStage;
+                    if (!dir || r[2] <= 0 || r[3] <= 0) return;
+                    float ps, x0, y0;
+                    game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(ww), float(wh), ps, x0, y0);
+                    const int x = std::max(0, int(x0 + float(r[0]) * ps)), y = std::max(0, int(y0 + float(r[1]) * ps));
+                    const int cw = std::min(ww - x, int(float(r[2]) * ps)), ch = std::min(wh - y, int(float(r[3]) * ps));
+                    Renderer grab;
+                    const std::vector<uint8_t> all = grab.readBack(ww, wh);
+                    std::vector<uint8_t> cut(size_t(cw) * size_t(ch) * 3);   // (readBack: RGB)
+                    for (int k = 0; k < ch; ++k)
+                        std::memcpy(cut.data() + size_t(k) * size_t(cw) * 3, all.data() + (size_t(y + k) * size_t(ww) + size_t(x)) * 3, size_t(cw) * 3);
+                    std::filesystem::create_directories(dir);
+                    writePng(std::string(dir) + "/" + std::to_string(n) + ".png", cw, ch, cut);
+                };
+                if (fe.packShown() && !game::packSweepStep(fe, sw, packDrawn, menuFrame, was ? double(t - was) / 1e6 : 0.0, shotPick)) running = false;
+                was = t;
+            }
+            if (static int csFrames = 0; std::getenv("HOTD_CHARSEL_SHOT") && running && fe.screen() == 16) {   // (charmaker: the picture)
+                std::vector<std::string> f;
+                std::stringstream ss(std::getenv("HOTD_CHARSEL_SHOT"));
+                for (std::string t; std::getline(ss, t, ',');) f.push_back(t);
+                if (f.size() >= 4 && ++csFrames == std::max(2, std::atoi(f[2].c_str()))) {
+                    Renderer grab;
+                    std::filesystem::create_directories(std::filesystem::path(f[3]).parent_path());
+                    writePng(f[3], ww, wh, grab.readBack(ww, wh));
+                    std::printf("CHARSEL SHOT: %s\n", f[3].c_str());
+                    std::fflush(stdout);
+                    running = false;
+                }
+            }
+            // charmaker: the turntable over the page's right part (the rows stay on the left); off the page: closed
+            if (makerOn && fe.screen() == 100 && makerGallery.isOpen()) {
+                const Uint64 now = SDL_GetTicksNS();
+                const float dt = std::min(0.1f, float(now - makerTick) / 1e9f);
+                makerTick = now;
+                // maker2: the picker grid's pictures it asked for, one a frame (about 31 ms each; its page drawn again with
+                // the new ones). The character's own body's is asked for at once: the first loads the pictures' stage
+                // (358 ms measured), so that wait comes as the Maker opens, not as a grid does
+                if (const game::charmaker::Preset* p = charMaker.preview())
+                    makerThumbs.get(makerGallery.source(), game::charmaker::kSlotBody, p->packed() ? game::CharMakerPage::kPackThumb + std::max(0, game::packparts::find(p->pack[0])) : p->body);
+                if (makerThumbs.make(1, [&](game::Gallery& g) {
+                        g.mods = makerGallery.mods;
+                        std::string terr;
+                        if (!g.open(makerPaths, terr)) {
+                            SDL_Log("character maker pictures: %s", terr.c_str());
+                            return false;
+                        }
+                        g.autoTurn = g.sway = g.playing = false;
+                        return true;
+                    }))
+                    fe.extrasRefresh();
+                makerGallery.setCustom(charMaker.preview());
+                makerGallery.update(dt);
+                float ps, px0, py0;
+                game::Hud::pictureRect(fe.canvasWidth(), game::Frontend::kHeight, float(ww), float(wh), ps, px0, py0);
+                const int* r = fe.creatorStage;
+                // HOTD_MAKER_SHOT=<character index|list|all>,<arcade|pc>,<frames>,<png>[,<yaw degrees>] (testing, hidden
+                // window; makerpolish: "all": every character in turn, the png name's %d its index): the Character
+                // Maker at that character (the settings folder's characters\, sorted) after that many frames of the
+                // page, then the run ends
+                static const char* mshot = std::getenv("HOTD_MAKER_SHOT");
+                if (const char* probe = std::getenv("HOTD_MAKER_PROBE"); probe && mshot && running) {   // creator (testing): many pictures in one run
+                    std::printf("MAKER PROBE: %d pictures\n", game::charMakerProbe(makerGallery, makerThumbs, probe));
+                    std::fflush(stdout);
+                    running = false;
+                    mshot = nullptr;
+                }
+                static int mshotFrames = 0, mshotN = 0, mshotAt = 0;
+                static const bool mshotAll = mshot && std::strncmp(mshot, "all,", 4) == 0;
+                static float mshotYawLo = 1e9f, mshotYawHi = -1e9f;   // (makerpolish: the turntable's turns from the front while shot)
+                if (mshot && mshotN > 1) mshotYawLo = std::min(mshotYawLo, makerGallery.yawFromFrontDeg()), mshotYawHi = std::max(mshotYawHi, makerGallery.yawFromFrontDeg());
+                if (mshot && running && ++mshotN == 1) {
+                    std::vector<std::string> f;
+                    std::stringstream ms(mshot);
+                    for (std::string t; std::getline(ms, t, ',');) f.push_back(t);
+                    mshotFrames = f.size() > 2 ? std::max(2, std::atoi(f[2].c_str())) : 30;
+                    if (f.size() > 1) makerGallery.setSource(f[1] == "pc" ? Source::PC : Source::Arcade);
+                    if (mshotAll) charMaker.openEntry(mshotAt);
+                    else if (!f.empty() && f[0] != "list") charMaker.openEntry(std::atoi(f[0].c_str()));
+                    if (const char* pt = std::getenv("HOTD_MAKER_PART"); pt && charMaker.onEditPage()) charMaker.selectPart(std::atoi(pt));   // creator: 0 Body .. 6 Hurt Sound
+                    if (const char* pc = std::getenv("HOTD_MAKER_COLOR"); pc && charMaker.onEditPage()) charMaker.selectColor(std::atoi(pc));
+                    if (f.size() > 4) {   // (makerpolish: the yaw from the front, absolute: the turntable stops there)
+                        makerGallery.autoTurn = false;
+                        makerGallery.faceYaw(float(std::atof(f[4].c_str())));
+                        makerGallery.settle();
+                    }
+                }
+                if (mshot && running && mshotN == mshotFrames) {
+                    std::vector<std::string> f;
+                    std::stringstream ms(mshot);
+                    for (std::string t; std::getline(ms, t, ',');) f.push_back(t);
+                    std::string png = f.size() > 3 ? f[3] : "maker.png";
+                    if (const size_t pc = png.find("%d"); mshotAll && pc != std::string::npos) png.replace(pc, 2, std::to_string(mshotAt));
+                    Renderer grab;
+                    std::filesystem::create_directories(std::filesystem::path(png).parent_path());
+                    const std::vector<uint8_t> shotPx = grab.readBack(ww, wh);
+                    writePng(png, ww, wh, shotPx);
+                    {   // maker2 (testing, the skin detection's check): the turntable's pixels by the color they took (a
+                        // test character with skin #00FF00, hair #FF0000, clothes #0000FF): skin, hair, clothes, the rest
+                        const int x0 = std::max(0, int(px0 + float(r[0]) * ps)), y0 = std::max(0, int(py0 + float(r[1]) * ps));
+                        const int x1 = std::min(ww, int(px0 + float(r[0] + r[2]) * ps)), y1 = std::min(wh, int(py0 + float(r[1] + r[3]) * ps));
+                        long n[4] = {};
+                        for (int y = y0; y < y1; ++y)
+                            for (int x = x0; x < x1; ++x) {
+                                const uint8_t* p = &shotPx[(size_t(y) * size_t(ww) + size_t(x)) * 3];
+                                const int R = p[0], G = p[1], B = p[2];
+                                n[G > 24 && G > 3 * std::max(R, B) ? 0 : R > 24 && R > 3 * std::max(G, B) ? 1 : B > 24 && B > 3 * std::max(R, G) ? 2 : 3]++;
+                            }
+                        std::printf("MAKER SHOT PIXELS: skin %ld hair %ld clothes %ld other %ld\n", n[0], n[1], n[2], n[3]);
+                    }
+                    std::printf("MAKER SHOT: %s (%s, %s, %s)\n", png.c_str(), charMaker.title().c_str(), makerGallery.sourceLabel().c_str(),
+                                makerGallery.status().empty() ? "drawn" : makerGallery.status().c_str());
+                    if (const game::charmaker::Preset* p = charMaker.preview()) {   // creator (testing, the input checks: HOTD_KEYS): the page as it is now
+                        std::string t = game::charmaker::write(*p);
+                        t = t.substr(t.find("[character]") + 12);
+                        std::replace(t.begin(), t.end(), '\n', ';');
+                        std::printf("MAKER STATE: loop %d, page %s, part %d, changed %d, asking %d, typing %d, %zu characters; %s\n", loops, charMaker.onEditPage() ? "character" : "list",
+                                    charMaker.part(), int(charMaker.dirty()), int(charMaker.asking()), int(charMaker.editing()), game::charmaker::library().list.size(), t.c_str());
+                    }
+                    std::printf("MAKER SHOT PICTURES: %zu made in %.0f ms (the slowest %.0f)\n", makerThumbs.count(), makerThumbs.msTotal(), makerThumbs.msMost());   // (maker2)
+                    std::printf("MAKER SHOT TURNTABLE: %s (row under the focus %d; head off its own motions %.1f degrees; turned %.0f..%.0f degrees from the front)\n", charMaker.preview() ? charMaker.preview()->name.c_str() : "-", fe.hoveredExtra(), makerGallery.headOffDeg(), mshotYawLo, mshotYawHi);   // (makerpolish)
+                    std::fflush(stdout);
+                    if (mshotAll && size_t(++mshotAt) < game::charmaker::library().list.size())
+                        mshotN = 0;   // (the next character: opened at the next frame)
+                    else
+                        running = false;
+                }
+            } else if (makerOn && fe.screen() != 100) {
+                makerOn = false;
+                fe.creator = nullptr;
+                makerGallery.close();
+                makerThumbs.close();
+            }
             if (gTotdDrill && gTyping) {   // totdpacks: Practice's words over the page
                 static game::TypingHud drillHud;
                 drillHud.drawDrill(*gTyping, ww, wh);
@@ -15624,6 +18200,12 @@ int main(int argc, char* argv[])
                     padTarget.drawAt(ww, wh, tu * ww, tv * wh);
                     padNote.setText(wiimotes.CalibrationLines(), wh >= 720 ? 3 : 2);
                     padNote.drawAt(ww, wh, ww * 0.5f, wh * 0.5f);
+                } else if (!gMenuNote.empty() && util::menuTicks() < gMenuNoteUntil) {   // F9's notice
+                    padNote.setText(gMenuNote, wh >= 720 ? 2 : 1);
+                    padNote.drawAt(ww, wh, ww * 0.5f, wh * 0.5f);
+                } else if (const std::vector<std::string> unsaved = fe.splashActive() ? std::vector<std::string>{} : saveNote(); !unsaved.empty()) {   // (the 8 s: from the menu, not the intro)
+                    padNote.setText(unsaved, wh >= 720 ? 2 : 1);
+                    padNote.drawAt(ww, wh, ww * 0.5f, wh * 0.82f);
                 }
             }
             // HOTD_GALLERY_SHOT's picture: the page over the model (regallery: the Cut-scenes page too, reached with
@@ -15642,6 +18224,7 @@ int main(int argc, char* argv[])
                                 gallery.group().c_str(), gallery.sourceLabel().c_str(), gallery.motionLabel().c_str(),
                                 game::galleryBackgroundName(gallery.background), gallery.status().empty() ? "" : ": ",
                                 gallery.status().c_str());
+                if (fe.screen() != 19) std::printf("GALLERY FACTS: %s\n", gallery.facts().c_str());   // (h2look: the line under the name, checked by text)
                 std::fflush(stdout);
                 running = false;
             }
@@ -15677,6 +18260,9 @@ int main(int argc, char* argv[])
                 std::fflush(stdout);
                 running = false;
             }
+            if (static const char* cp = std::getenv("HOTD_CHARSEL_PADS_TEST"); cp && running && !fe.splashActive() &&
+                !game::charselPadsTest(fe, pads, menu.cfg, std::clamp(std::atoi(cp), 1, 4)))
+                running = false;
             // padglyphs: HOTD_CURSOR_TEST=1 (testing, hidden): a virtual DualSense with a touchpad and a gyro on the main
             // menu: a stroke on its touchpad, then the gyro turned with ZL held, then its click; the hand's moves, the end
             if (static const bool ct = std::getenv("HOTD_CURSOR_TEST") != nullptr; ct && !fe.splashActive()) {
@@ -15755,8 +18341,14 @@ int main(int argc, char* argv[])
                 std::string e2;
                 if (!regions.empty() || (!regionsTried && (regionsTried = true) && arcadeRegions(e2))) {
                     fe.setArcadeRegions(regions);   // (remake2: a first start's checked ROMs: the arcade's blood from now)
-                    gViewPrefetch.start(regions, dumps, texsets, 0, viewPcDirOf(menu.cfg),
-                                        bloodOf(menu.cfg), viewMixOf(menu.cfg));
+                    // v150fix (B6): a changed setting restarts it only after the settings pages, once it stayed 2 s (PrefetchGate)
+                    static game::PrefetchGate gate;
+                    const std::string pcDir = viewPcDirOf(menu.cfg);
+                    const int blood = bloodOf(menu.cfg);
+                    const game::ModelMix mix = viewMixOf(menu.cfg);
+                    const bool editing = fe.screen() == 2 || fe.screen() == 100;   // (Options and the settings pages)
+                    if (gate.ready(ViewPrefetch::keyOf(0, pcDir, blood, mix), SDL_GetTicks(), editing))
+                        gViewPrefetch.start(regions, dumps, texsets, 0, pcDir, blood, mix);
                 }
             }
             if (menuShot)
@@ -15788,6 +18380,11 @@ int main(int argc, char* argv[])
                     std::snprintf(name, sizeof name, "/menu_%05d_%06u.png", menuShown, unsigned(SDL_GetTicks()));
                     writePng(dir + name, ww, wh, grab.readBack(ww, wh));
                 }
+            }
+            game::Hud::menuView.zoom = 1.0f;   // (mobile: the menu is drawn; its zoom is for its own frame only, the pan stays)
+            if (gTouchUi && (shot || menuShot || (!shotAt.empty() && shotAt.front() == 0))) {   // (mobile: the Back button is in the picture)
+                gTouchPage = int(hotd::touch::Page::Menu);
+                touchFrame(window);
             }
             if (shot || menuShot || (!shotAt.empty() && shotAt.front() == 0)) {
                 Renderer grab;
@@ -15822,6 +18419,21 @@ int main(int argc, char* argv[])
                 static auto tLast = tNow;
                 const double gap = std::chrono::duration<double, std::milli>(tNow - tLast).count();
                 tLast = tNow;
+                if (static int flushN = 0; ++flushN % 120 == 0) modlog::flushSoon();   // (menulag: mods.log's late lines)
+                // menulag: HOTD_MENU_STALLS=<ms> (developer, docs/performance.md): the menu's frame gaps from its first
+                // frame after the splash; the summary at --auto-start's Arcade, or after <ms> of menu (then the run ends)
+                if (static const char* ms = std::getenv("HOTD_MENU_STALLS"); ms && !fe.splashActive() && screen == Screen::Menu) {
+                    static double since = -1;
+                    if (since < 0) since = sinceStartMs();
+                    else gMenuStalls.add(gap);
+                    if (gap > 50.0) SDL_Log("menu stalls: %.0f ms, %.0f ms after the start", gap, sinceStartMs());
+                    if (!autoArcade && sinceStartMs() - since >= std::atof(ms)) {
+                        std::printf("menu stalls: %s; frame rate cap %d, live background %s\n", gMenuStalls.summary().c_str(), menuFpsAuto(),
+                                    liveSlow ? "off (ran slow)" : liveHalf ? "half rate" : "on");
+                        std::fflush(stdout);
+                        running = false;
+                    }
+                }
                 // Live Background's budget, over 3 s with the attract shown: the menu's GPU time over 6 ms a frame: the
                 // attract at 30 pictures a second; Auto, over 10 ms or a third of the frames late: the attract off
                 // (the still instead) for this run
@@ -15835,7 +18447,8 @@ int main(int argc, char* argv[])
                 // is the desktop's), a step needs two late windows in a row, and a graphics card never goes to 30 for
                 // late frames alone (only for its GPU time: late frames there are stalls 30 fps does not help)
                 const SDL_WindowFlags twf = SDL_GetWindowFlags(window);
-                const bool tierSeen = !(twf & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN)) && (twf & SDL_WINDOW_INPUT_FOCUS);
+                static const bool seenAlways = std::getenv("HOTD_MENU_TIER_SEEN") != nullptr;   // (menulag, testing: a hidden run counts as seen)
+                const bool tierSeen = seenAlways || (!(twf & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN)) && (twf & SDL_WINDOW_INPUT_FOCUS));
                 if (!liveCapture) {
                     ++tierFrames;
                     if (gap > double(menuNs) / 1e6 * 1.5 && tierSeen) ++tierLate;
@@ -15968,11 +18581,13 @@ int main(int argc, char* argv[])
             // players (with those picks) once the splash is over; with HOTD_MENU_SHOT for its picture
             if (static const char* cs = std::getenv("HOTD_MENU_CHARSEL"); cs && !fe.splashActive() && fe.screen() == 1) {   // (on the main menu: after the attract)
                 static bool done = false;
-                int n = 1, c[4] = {1, 2, 3, 4};
-                if (!done && std::sscanf(cs, "%d,%d,%d,%d,%d", &n, &c[0], &c[1], &c[2], &c[3]) >= 1) {
+                int n = 1, c[4] = {1, 2, 3, 4}, tab = -1;   // (charsel5: a 6th field, the tab: 0 HOTD1, 1 HOTD2, 2 Mods, 3 Custom)
+                if (!done && std::sscanf(cs, "%d,%d,%d,%d,%d,%d", &n, &c[0], &c[1], &c[2], &c[3], &tab) >= 1) {
                     done = true;
                     std::copy(c, c + 4, fe.pcChars);
                     fe.charSelectOpen(n);
+                    if (tab >= 0)
+                        fe.charSelectTab(tab);
                 }
             }
             if (static const char* pm = std::getenv("HOTD_MENU_PCMODE"); pm && action < 0) {
@@ -16024,6 +18639,45 @@ int main(int argc, char* argv[])
                     continue;
                 }
             }
+            // h2front (user 2026-12-22: "you can pick any character in survival thats fine" ... "allow you to pick any
+            // character you want"): Gameplay > Character Select in the modes that have their own start too: Survival, Boss Mode and
+            // The Typing of the Dead 0 show the cards first; their Start / Default Characters (feAction 50) go on with the
+            // mode's own start kept here (openCharSelect below is the one Arcade, Chapter Select and Horde use)
+            static int csSurvival = 0, csBoss = 0, csAction = -1, csKeepPc[4] = {};
+            const bool csHere = menu.cfg.charSelect && inputTestFile.empty() && !gNet && !cabinetStart;   // (--input-test: its menu walks start the game directly)
+            bool csPicked = false;   // (this frame the cards came back)
+            if (action == 50 && (csSurvival || csBoss || csAction >= 0)) {
+                csPicked = true;
+                feSurvival = csSurvival, feBoss = csBoss, action = csAction;
+                csSurvival = csBoss = 0, csAction = -1;
+                std::copy(csKeepPc, csKeepPc + 4, fe.pcChars);   // (PC Mode's own picks as they were)
+            }
+            const auto openCharSelect = [&]() {
+                std::copy(fe.pcChars, fe.pcChars + 4, csKeepPc);
+                for (int k = 0; k < 4; ++k)
+                    fe.pcChars[k] = gCharPick[k] != 0 ? gCharPick[k] : k + 1;   // (the last picks, else Rogan, G, Rogan 2, G 2)
+                if (csBoss)   // Boss Mode: an On pack's own players (pack.ini boss_players) in place of the arcade's
+                    for (int k = 0; k < 4; ++k)
+                        if (const int bp = game::modchars::bossPlayer(k); bp != 0 && fe.pcChars[k] == k + 1) fe.pcChars[k] = bp;
+                fe.onCharSelectStart = [&](bool defaults) {
+                    std::string s;
+                    for (int k = 0; k < 4; ++k)
+                        gCharPick[k] = !defaults && k < fe.charSelPlayers ? fe.pcChars[k] : 0;
+                    for (int k = 0; k < fe.charSelPlayers && !defaults; ++k)
+                        s += (s.empty() ? "" : ",") + std::to_string(k + 1) + "=" + std::to_string(gCharPick[k]);
+                    menu.cfg.characters = cfg.characters = s;   // (remembered: launcher.ini characters=)
+                    menu.cfg.save(cache + "launcher.ini");
+                    SDL_Log("Character Select: %s", s.empty() ? "default characters" : s.c_str());
+                    feAction = 50;
+                };
+                fe.charSelectOpen(menu.cfg.players);
+            };
+            if (csHere && !csPicked && (feSurvival || feBoss || (action == 48 && gVrBackend.empty()))) {
+                csSurvival = feSurvival, csBoss = feBoss, csAction = action;
+                feSurvival = feBoss = 0;
+                openCharSelect();
+                continue;
+            }
             if (feSurvival) {   // Survival Mode (game/survival.h): the arena's game (the players asked first)
                 gPcMode = 0;
                 bossModeOpt = 0;
@@ -16044,7 +18698,7 @@ int main(int argc, char* argv[])
             if (feBoss || action == 0 || action == 6 || action == 16)
                 gSurvivalArena = -1;   // (a game of another mode never keeps a Survival arena: one left by Exit)
 #if HOTD_HORDE
-            if (feBoss || action == 0 || action == 16 || action == 48)   // (nor a Horde size: only Horde's own start sets it)
+            if (!csPicked && (feBoss || action == 0 || action == 16 || action == 48))   // (kept through the cards; nor a Horde size: only Horde's own start sets it)
                 gHordeSize = !feBoss && action == 0 && feHorde ? gHordeMenuSize : 0;
             feHorde = false;
 #endif
@@ -16067,6 +18721,22 @@ int main(int argc, char* argv[])
             // startPcMode (docs/pcmode.md): a PC Mode game (THOTD.EXE 0x425990: frontend_state 5) with the characters
             // chosen on screen 16 (feAction 16); then the game starts as Arcade's does. Seats 3 / 4: their panels'
             // picks with four panels (Players 3 / 4), else --pc-char's / the defaults
+            if (gSceneModPlay) {   // fe2: the HOTD2 section's Cut-scenes: the chosen scene mod full screen, then the page again
+                gSceneModPlay = false;
+                const std::vector<game::SceneChoice> h2 = gH2Scenes ? gH2Scenes() : std::vector<game::SceneChoice>();
+                if (fe.screen() == 19 && gSceneMod >= 0 && gSceneMod < int(h2.size())) {
+                    const game::SceneChoice c = h2[size_t(gSceneMod)];
+                    if (!game::playSceneIntro(window, c, sceneOptions(c), &audio))
+                        continue;   // (the window was closed: the quit event is back in the queue)
+                    audio.silence();
+                    if (fe.onCue) {   // (the menu's song again, as the Jukebox's Exit)
+                        fe.onCue(1);
+                        fe.onCue(fe.menuCue);
+                    }
+                    fe.screenScenes();
+                    continue;
+                }
+            }
             if (action == 40) {   // the Cut-scenes page's Play (game/scene_view.h)
                 SDL_ShowCursor();
                 if (sceneStart())
@@ -16105,40 +18775,27 @@ int main(int argc, char* argv[])
             // need it"): More Modes' Horde too (the story's game with more creatures: feAction 0 with gHordeSize, set
             // above and kept through the cards' feAction 50); Survival (its own start, feSurvival) and TotD 0 not
             {
-                static int csAction = -1, csKeepPc[4] = {};
-                if (action == 50 && csAction >= 0) {
-                    action = csAction;
-                    csAction = -1;
-                    std::copy(csKeepPc, csKeepPc + 4, fe.pcChars);   // (PC Mode's own picks as they were)
-                } else if ((action == 0 || action == 6) && menu.cfg.charSelect && inputTestFile.empty() &&
-                           !gTotd && !gNet && !gPcMode) {   // (--input-test: its menu walks start the game directly;
+                if (csPicked) {
+                    // (h2front: the cards came back above: on with the game)
+                } else if ((action == 0 || action == 6) && csHere && !gTotd && !gPcMode) {   // (--input-test: its menu walks start the game directly;
                     // user 2026-11-13: never after PC Mode, which has its own character screen)
-                    csAction = action;
-                    std::copy(fe.pcChars, fe.pcChars + 4, csKeepPc);
-                    for (int k = 0; k < 4; ++k)
-                        fe.pcChars[k] = gCharPick[k] != 0 ? gCharPick[k] : k + 1;   // (the last picks, else Rogan, G, Rogan 2, G 2)
-                    fe.onCharSelectStart = [&](bool defaults) {
-                        std::string s;
-                        for (int k = 0; k < 4; ++k)
-                            gCharPick[k] = !defaults && k < fe.charSelPlayers ? fe.pcChars[k] : 0;
-                        for (int k = 0; k < fe.charSelPlayers && !defaults; ++k)
-                            s += (s.empty() ? "" : ",") + std::to_string(k + 1) + "=" + std::to_string(gCharPick[k]);
-                        menu.cfg.characters = cfg.characters = s;   // (remembered: launcher.ini characters=)
-                        menu.cfg.save(cache + "launcher.ini");
-                        SDL_Log("Character Select: %s", s.empty() ? "default characters" : s.c_str());
-                        feAction = 50;
-                    };
-                    fe.charSelectOpen(menu.cfg.players);
+                    csAction = action, csSurvival = csBoss = 0;
+                    openCharSelect();
                     // qa140 (v1.4.0, Character Select On by default): --auto-start (testing) used to wait on the
                     // cards for ever; it takes Default Characters (Rogan / G), as its Enter on the main menu did
                     // (fix140b, testing: HOTD_CHARSEL_HOLD=1 keeps them up, for HOTD_MENU_SHOT's picture of them)
                     if (autoCharSel && fe.onCharSelectStart && !std::getenv("HOTD_CHARSEL_HOLD"))
-                        fe.onCharSelectStart(true);
+                        fe.onCharSelectStart(!gAutoPlayGame);   // (#114: --autoplay keeps the last picks)
                     autoCharSel = false;
                     continue;
                 }
-                if (action == 0 || action == 6)
+                if (action == 0 || action == 6) {
+                    if (cabinetStart)   // (#114: the cabinet's game: the default characters, as no cards were shown)
+                        std::fill(gCharPick, gCharPick + 4, 0);
+                    cabinetLive = cabinetStart;   // (a game picked in the menu: the cabinet is over for this run)
+                    cabinetStart = false;
                     autoCharSel = false;   // (Character Select Off: --auto-start's game as before)
+                }
             }
             if (action == 0 || action == 6) {   // Arcade (0x420F70, frontend_state 2): Chapter 1 directly (the attract came
                 // before); 6: Chapter Select's chapter (menuChapter set by it)
@@ -16253,8 +18910,9 @@ int main(int argc, char* argv[])
             if (launcher && feLoaded) {
                 leaveGame();
                 screen = backToMenu();
-                auto table = [&fe]() {
-                    fe.rankingTable = gSurvivalRankTable;
+                const int page = 1 + gSurvivalRow.arena;   // (the arena just played)
+                auto table = [&fe, page]() {
+                    fe.rankingTable = gSurvivalRankTable + (page > 0 && page < gSurvivalRankTables ? page : 0);
                     fe.screenRanking();
                 };
                 if (gSurvivalPending) {
@@ -16384,11 +19042,11 @@ int main(int argc, char* argv[])
         }
         if (host.runtime().gameOverDone && launcher && feLoaded && !gNet && inputTestFile.empty() && !gScene.active() &&
             !host.runtime().boss.active() && !gBot && checkpoints.empty() && !pause.gameOver()) {
-            SDL_Log("front end: game over -> %s", cfg.title ? "the attract" : "the main menu");
+            SDL_Log("front end: game over -> %s", cfg.title || cabinetLive ? "the attract" : "the main menu");
             leaveGame();
             screen = backToMenu();
-            if (cfg.title && enterAttract(true)) {
-                attractKind = 0;
+            if ((cfg.title || cabinetLive) && enterAttract(true)) {
+                attractKind = cabinetLive ? 3 : 0;
                 SDL_ShowCursor();
                 screen = Screen::Game;
             }
@@ -16444,7 +19102,7 @@ int main(int argc, char* argv[])
             g.y = std::clamp(g.y + dy, -m, float(lh) + m);
         };
         if (inputTest)
-            inputTest(0, rt, lw, lh);   // --input-test: this frame's injected events
+            util::menuClock().frame(), inputTest(0, rt, lw, lh);   // --input-test: this frame's injected events
         // a second mouse has really been used (motion / a button): relative mode from now on, each mouse its own
         // gun (P1 the mouse used first); its first event before the switch went to the desktop cursor
         if (!relMice && cfg.p2Input == 0 && cfg.p1Input == 0 && !lightGuns.active() && gMiceUsed.size() >= 2) {
@@ -16819,6 +19477,12 @@ int main(int argc, char* argv[])
                 feAttract = false;
                 leaveGame();
                 screen = backToMenu();
+                if (attractKind == 3 && cabinetLive && !(e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE)) {
+                    SDL_Log("front end: the cabinet's attract: a button: an Arcade game");   // #114: Esc alone goes on to the menu
+                    autoArcade = true;
+                    cabinetStart = true;
+                } else
+                    cabinetLive = false;
                 if (attractKind == 2 && screen == Screen::Menu) {   // (liveattract: the Gallery's Attract Demo: its page,
                     fe.mainMenuGroup(2);                            // its Exit back to Extras)
                     fe.screenScenes();
@@ -16827,7 +19491,9 @@ int main(int argc, char* argv[])
                 break;
             } else if (feAttract && isFullscreenKey(e))
                 toggleFullscreen(window);
-            else if ((e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) &&
+            else if (gTouchUi && e.type == gTouchEvent) {   // mobile: a two-finger tap (touchFilter): the touch's player reloads
+                if (!paused) guns[playerOf(SDL_TOUCH_MOUSEID)].reload = true;
+            } else if (!gTouchUi && (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) &&
                      e.tfinger.touchID != SDL_PEN_TOUCHID && e.tfinger.touchID != SDL_MOUSE_TOUCHID) {
                 // edgereload: a touch screen has no off-screen to point at: a second finger put down while one is on
                 // the screen = the touch's player reloads (the first finger is the gun: SDL's touch mouse events)
@@ -16855,7 +19521,7 @@ int main(int argc, char* argv[])
                 if (relMice && e.button.which == 0)
                     continue;
                 if (paused) {   // the pause menu: a mouse button activates the selected item (0x41ADF0: 0x12FDB84)
-                    pauseIn.activate = true;
+                    pauseIn.activate = pauseIn.click = true;
                     continue;
                 }
                 if (lightGuns.active() && e.button.which != SDL_TOUCH_MOUSEID && e.button.which != SDL_PEN_MOUSEID)
@@ -16917,8 +19583,26 @@ int main(int argc, char* argv[])
                     wiimotes.CancelCalibration();
                 else if (lightGuns.calibrating() && sc == SDL_SCANCODE_ESCAPE)   // pads: Esc ends the light-gun calibration
                     lightGuns.cancelCalibration();
-                else if (sc == SDL_SCANCODE_F9 && lightGuns.active() && !paused)   // pads: the light-gun calibration
+                // sinden104 (issue #104: the Sinden border button "makes the game go haywire"): the Sinden software maps its
+                // buttons to keys / mouse buttons, and F9 (the calibration) in the middle of the shooting took the next two
+                // pulls as calibration targets. In live play (the shots on) F9 now needs Shift (F9 as before elsewhere)
+                else if (sc == SDL_SCANCODE_F9 &&
+                         game::f9StartsCalibration(lightGuns.active(), paused,
+                                                   rt.mem.at<int16_t>(game::A::G::game_mode) == 4 && rt.mem.u32(game::A::G::shot_enable) != 0,
+                                                   (e.key.mod & SDL_KMOD_SHIFT) != 0))   // pads: the light-gun calibration (game/gun_keys.h)
                     lightGuns.startCalibration();
+                // GitHub #112 (a light gun's shot reaching the pause's items): the Freeze Key holds / lets go of a game in
+                // play with no menu (offline: online the lockstep never stops); Esc / P while frozen let it go too
+                else if (!e.key.repeat && !gNet && screen == Screen::Game && !feAttract && !gScene.active() && !gPhoto.on &&
+                         !pause.paused() && (gFreeze ? (sc == SDL_SCANCODE_ESCAPE || (pauseKey && !rt.name_entry_active()) || freezeKeyIs(cfg.freezeKey, sc))
+                                                      : (freezeKeyIs(cfg.freezeKey, sc) && freezeMayStart(rt)))) {
+                    gFreeze = !gFreeze;
+                    audio.pause(gFreeze);
+                    if (!gFreeze)
+                        for (int p = 0; p < 4; ++p)
+                            guns[p].trigger = guns[p].reload = guns[p].held = false;   // (a shot pulled meanwhile is not fired after)
+                    SDL_Log("freeze: %s at frame %llu", gFreeze ? "on" : "off", (unsigned long long)rt.frameCount);
+                }
                 else if (sc == SDL_SCANCODE_ESCAPE || (pauseKey && !rt.name_entry_active()))   // (the name entry types P)
                     pauseIn.toggle = true;
                 else if (paused && (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_KP_8))
@@ -17258,8 +19942,11 @@ int main(int argc, char* argv[])
                 // ours: which pause item player 1's pointer is on. The items (Hud::drawPause) are centred on the PC's
                 // 640 x 480 screen fitted to the window's height: "Continue" at y 248, "Exit" at y 272, ~20 high
                 // (fxux: as the last drawPause laid them out, every way of drawing them: Settings, #5's Retry Chapter)
-                const float s = float(lh) / 480.0f, px = (guns[0].x - (float(lw) / 2.0f - 320.0f * s)) / s,
-                            py = guns[0].y / s;
+                // mobile (docs/mobile.md "Menu zoom"): the phone's pause is drawn larger; the pointer's units follow it
+                static const bool pzAllowed = !std::getenv("HOTD_MENU_ZOOM") || std::string(std::getenv("HOTD_MENU_ZOOM")) != "0";
+                game::Hud::pauseZoom = pzAllowed && gTouchUi && !gVr && game::MenuView::zoomFor(true, lh) != 1.0f;
+                float px, py;
+                hud.pauseUnits(guns[0].x, guns[0].y, lw, lh, px, py);
                 pauseIn.hover = hud.pauseItemAt(px, py);
             }
             if (paused && gVr && view) {   // quest: the VR gun on the pause items (the HUD panel: the arcade screen's
@@ -17271,7 +19958,7 @@ int main(int argc, char* argv[])
                     const float s = float(ph) / 480.0f, px = (ax - (float(pw) / 2.0f - 320.0f * s)) / s, py = ay / s;
                     const int over = hud.pauseItemAt(px, py);   // (fxux: the items as drawn)
                     if (over >= 0) pauseIn.hover = over, pauseIn.pointerMoved = true;
-                    if (va.pulls > 0 && over >= 0) pauseIn.activate = true;
+                    if (va.pulls > 0 && over >= 0) pauseIn.activate = pauseIn.click = true;
                 }
             }
             pause.cutScenes = !gNet;   // (bossbug: the pause in cut-scenes too, local games)
@@ -17298,7 +19985,9 @@ int main(int argc, char* argv[])
             }
             if (gPhoto.on && !pause.paused() && gPhoto.fromPause)
                 gPhoto.fromPause = false;   // (the pause closed under it, e.g. focus: leaving goes back to play)
-            paused = pause.paused() || gPhoto.on;   // (photomode: Photo Mode holds the game as the pause does)
+            if (gFreeze && (pause.paused() || gPhoto.on || gNet || screen != Screen::Game || feAttract))
+                gFreeze = false;   // (#112: the pause / Photo Mode / the menus take over from the Freeze Key's hold)
+            paused = pause.paused() || gPhoto.on || gFreeze;   // (photomode: Photo Mode holds the game as the pause does)
             if (gNet) {   // online: every PC shows who paused (P<n> PAUSED); paused, this PC keeps the link alive
                 gNet->setPaused(paused);
                 if (paused) gNet->idle();
@@ -17339,6 +20028,8 @@ int main(int argc, char* argv[])
                                SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000 || pads.fireHeld(p);   // (padpass: its own fire too)
                 for (int p = 0; p < game::kInputPlayers && !held; ++p)
                     held = wiimotes.fireHeld(p);
+                if (gVr && !held)   // vr116 (issue #116): a VR trigger held, wherever the gun points (off the screen too)
+                    held = gVr->triggerHeld();
                 const bool scene = cutSceneNow(rt);
                 if (static const bool dbg = std::getenv("HOTD_SKIP_TRACE") != nullptr; dbg && scene && rt.frameCount % 30 == 0)
                     std::printf("frame %llu: skip trace: held %d stale %d fast %d heldS %.2f holdSkip %d reward %d/%d skip_on %u card %u\n",
@@ -17523,9 +20214,9 @@ int main(int argc, char* argv[])
                     // its second seat in the 4P game on two PCs (below for a local game)
                     rt.pm_auto_reload = cfg.autoReload;
                     if (cfg.autoReload && autoReloadWanted(rt, gNet->localPlayer()))
-                        in.flags = uint8_t((in.flags & ~net::Input::kOnScreen) | net::Input::kTrigger);
+                        in.flags = uint16_t((in.flags & ~net::Input::kOnScreen) | net::Input::kTrigger);
                     if (cfg.autoReload && twoHere && autoReloadWanted(rt, gNet->secondSeat()))
-                        in.flags2 = uint8_t((in.flags2 & ~net::Input::kOnScreen) | net::Input::kTrigger);
+                        in.flags2 = uint16_t((in.flags2 & ~net::Input::kOnScreen) | net::Input::kTrigger);
                     // Survival online (protocol 22): the trigger held (the automatic weapons), the weapon switch (the
                     // wheel, the number keys, a pad's shoulders / d-pad) and the light gun's auto best weapon, for
                     // this PC's seats, in the input (an input with its start carries none: its character bits)
@@ -17615,6 +20306,9 @@ int main(int argc, char* argv[])
                 g.y = ay;
                 g.trigger = gp.trigger || gp.reload || edgeReload;
                 g.held = gp.held && !gp.reload;   // (Survival Mode's SMG only)
+                if (gTouchUi && gp.pointer && !gp.reload && !atEdge && !g.onScreen &&   // (mobile: Touch: Off-screen Reload off: a tap off the picture is nothing)
+                    hotd::touch::tapAction(false, false, gTouchOpt) == hotd::touch::TapAction::Ignore)
+                    g.trigger = edgeReload, g.held = false;
                 if (p == 0) vrKeyReload = gp.reload;   // (vr: the reload button / key, below)
                 gp.trigger = gp.reload = false;
             }
@@ -17683,6 +20377,9 @@ int main(int argc, char* argv[])
                 } else
                     for (auto& g : rt.gun) g = {};
             }
+            // testing (GitHub #22, HOTD_WINDOW_AUTOFIRE=1): the headless autofire's shots in a window run
+            if (static const bool windowFire = std::getenv("HOTD_WINDOW_AUTOFIRE") != nullptr; windowFire && !gNet)
+                autofire(rt, int(rt.frameCount));
             if (rt.audio) rt.audio->frameNo = rt.frameCount;
             if (cfg.smooth)
                 prevFrame.take(rt);   // rate: the frame drawn so far becomes the one to blend from
@@ -17772,7 +20469,7 @@ int main(int argc, char* argv[])
             }
             // perf: the chapter clear prepares the next chapter's view on a worker (ViewPrefetch)
             if (const int c = rt.mem.at<int8_t>(game::A::G::chapter); view && rt.clear.active && c >= 0 && c < 3)
-                gViewPrefetch.start(regions, dumps, texsets, c + 1, viewPcDirOf(cfg, pcFilesOk), viewBlood(), viewMixOf(cfg));
+                gViewPrefetch.start(regions, dumps, texsets, c + 1, viewPcDirOf(cfg, pcFilesOk), viewBlood(), viewMixOf(cfg), view.get());
             if (const int c = rt.mem.at<int8_t>(game::A::G::chapter);
                 view && rt.mem.at<int16_t>(game::A::G::game_mode) == 4 && c != viewChapter && c >= 0 && c < 4) {
                 auto fresh = std::make_unique<game::GameView>();
@@ -17829,12 +20526,22 @@ int main(int argc, char* argv[])
             if (gScene.active() && gScene.slow)   // the cut-scene viewer's slow motion: half speed
                 next += lastTickNs;
             ++runs;
-            if (stopAt && rt.frameCount >= stopAt)
+            if (stopAt && rt.frameCount >= stopAt) {   // (not one catch-up tick more: netplay compares the ends)
                 running = false;
+                break;
+            }
             if (rt.chapterDone || (shot && !checkpoints.empty()) || (gScene.active() && gScene.phase != game::SceneView::Phase::Watching))
                 break;
             if (skipFast && !cutSceneNow(rt))   // the skipped scene is over: the game's pace again from here
                 break;
+        }
+        // GitHub #115: what this loop's game frames did to each player here, to their light gun (a seat with another kind
+        // of input: "-", no gun's; a CPU teammate the same)
+        {
+            std::string device[game::GunFeedback::kPlayers];
+            for (int p = 0; p < game::GunFeedback::kPlayers; ++p)
+                device[p] = (lightGuns.want[p] || lightGuns.mouseWant[p]) && !teamSeatShown(pads.gamePlayer[p]) ? lightGuns.deviceKeyOf(p) : std::string("-");
+            gunFeedback.frame(rt, !feAttract && !gScene.active() && !gBot, pads.gamePlayer, device);
         }
         if (paused || sceneHold || lightGuns.calibrating() || wiimotes.Calibrating() || now > next + 4 * frameNs || skipFast)
             next = now;
@@ -17912,7 +20619,8 @@ int main(int argc, char* argv[])
         rt.teammateFlash = cfg.teamFlash;   // (Options can change it in the game)
         hud.translucentMarks = cfg.clearMarks;   // bugs1 (#35): Video > Hit Marks
         hud.bossCodenames = cfg.bossCodenames;   // spanish3: Gameplay > Boss Names
-        rt.hideSparks = !cfg.hitSparks, rt.shotFlashScale = game::shotFlashScaleOf(cfg.shotFlashSize), rt.hideMuzzle = !cfg.muzzleFlash; rt.hideBlood = !cfg.bloodParticles; rt.transparency = cfg.transparency; rt.pcD3d = cfg.pcRenderer == 1;
+        rt.hideSparks = !cfg.hitSparks, rt.shotFlashScale = game::shotFlashScaleOf(cfg.shotFlashSize), rt.hideMuzzle = !cfg.muzzleFlash; rt.hideBlood = !cfg.bloodParticles; rt.transparency = cfg.transparency; rt.blinkSmooth = cfg.blinkSmooth; rt.pcD3d = cfg.pcRenderer == 1;
+        game::GameView::setPcDirectTextures(cfg.pcRenderer == 1);   // (#103: the next PC load's texture colours)
         // totd5 (the feel report 2026-11-05: "every letter fires the arcade gun's big flash over the word; TotD: a small
         // white spark on the body"): The Typing of the Dead 0's shots with a small flash, no muzzle (no gun on screen)
         if (gTotd && gTyping && !gNet)
@@ -17935,7 +20643,11 @@ int main(int argc, char* argv[])
         // in-game look (the arcade draws no crosshair in play: the light gun; the PC's sight option not compared).
         view->overlay.clear();
         if (rt.weapons.live && !gTrailer)   // the weapons (game/weapons.h): the shop's items, the pickups (no gun in a hand)
-            rt.weapons.overlay(rt, view->overlay);
+            {
+                rt.weapons.overlay(rt, view->overlay);
+                if (!pause.paused() || settingsCapture || gPhoto.on)   // (user 2026-12-28: "when i pause the pistol still shows": as the rest of the HUD)
+                    hud.appendWeaponIcons(rt, view->overlay);
+            }
         // the sights are 2D, drawn by the HUD (the PC's sprites 0x45E / 0x45F or the arcade-style one): the gun mark
         // models drawn here before were 0x660 `tamahi`, the shot spark (user 2026-10-16: "an image of a gunshot")
         std::copy(cfg.sights, cfg.sights + 4, hud.sights);   // (firing range: each player's own)
@@ -17946,7 +20658,7 @@ int main(int argc, char* argv[])
         hud.widen2D = cfg.widen2d == 0;   // wide2d: Video > Widen 2D Screens
         hud.drawCross[0] = !(gTotd && gTyping && !gNet);   // The Typing of the Dead 0: no sight for player 1 (the typist)
         hud.anchorEdges = cfg.aspect != 1;   // display2: widescreen (16:10: its edges): the per-player HUD at the window's edges
-        hud.maxAspect = cfg.aspect == 2 ? 1.6f : 0.0f;   // aspect1610
+        hud.maxAspect = cfg.aspect == 2 ? 1.6f : cfg.aspect == 3 ? 16.0f / 9.0f : 0.0f;   // aspect1610
         // rate: the blend between the previous game frame and the newest (Smooth motion): how far the time is past the
         // newest tick's due time, in periods (the picture is one tick behind; the sights are the live input's)
         // bugs4 (#20): not with Variable Refresh Rate (each game frame shown once, at its own time: nothing to blend)
@@ -18017,7 +20729,9 @@ int main(int argc, char* argv[])
             static uint64_t totdNoteAt = 0;
 #if HOTD_HORDE
             const bool labelled = gTotd || rt.horde.on();
-            const bool playing = ((gTotd && gTyping) || rt.horde.on()) && rt.mem.at<int16_t>(game::A::G::game_mode) == 4;
+            // (user 2026-12-17: Horde's tag overlapped the chapter title card: it starts with the shooting, scene state 2, as Hud::drawHorde)
+            const bool playing = ((gTotd && gTyping) || (rt.horde.on() && rt.mem.at<uint8_t>(game::A::G::scene_state) == 2)) &&
+                                 rt.mem.at<int16_t>(game::A::G::game_mode) == 4;
 #else
             const bool labelled = gTotd;
             const bool playing = gTotd && gTyping && rt.mem.at<int16_t>(game::A::G::game_mode) == 4;
@@ -18028,27 +20742,7 @@ int main(int argc, char* argv[])
                 totdNoteAt = std::max<uint64_t>(SDL_GetTicks(), 1);
             hud.totdNote = playing && totdNoteAt && SDL_GetTicks() < totdNoteAt + 6000 && !trailerNow;
         }
-        {   // qa2: Survival's results card: the place its points take in the table (looked up once a game over)
-            static uint64_t rankFor = 0;
-            static int rankWas = -1;
-            if (rt.survival.phase == game::SurvivalMode::Over && gSurvivalTest <= 0) {
-                if (rankFor != rt.survival.overFrame + 1) {
-                    rankFor = rt.survival.overFrame + 1;
-                    game::SurvivalScores t;
-                    if (!gSurvivalScoresFile.empty())
-                        t.load(gSurvivalScoresFile);
-                    rankWas = -1;
-                    if (rt.survival.score > 0 && t.isHigh(rt.survival.score)) {
-                        rankWas = 0;
-                        for (const game::SurvivalScores::Row& r : t.rows)
-                            rankWas += r.score >= rt.survival.score && r.score > 0 ? 1 : 0;
-                    }
-                }
-                hud.survivalRank = rankWas;
-            } else {
-                hud.survivalRank = -1;
-            }
-        }
+        hud.survivalRank = survivalCardRank(rt);
         auto drawOverlays = [&]() {
             // The Typing of the Dead 0: the prompts over the enemies, the typing line, the chapter's typing results
             // (not over the pause menu, the cut-scene viewer)
@@ -18092,6 +20786,7 @@ int main(int argc, char* argv[])
             // pads: a lost controller's message; the light-gun calibration's text and target
             {
                 std::vector<std::string> note = pads.notice();
+                if (note.empty() && !gPackNote.empty() && SDL_GetTicks() - gPackNoteAt < 8000) note = gPackNote;
                 float tu, tv;
                 if (wiimotes.CalibrationTarget(tu, tv)) {
                     note = wiimotes.CalibrationLines();
@@ -18105,6 +20800,9 @@ int main(int argc, char* argv[])
                 if (!note.empty()) {
                     padNote.setText(note, wh >= 720 ? 3 : 2);
                     padNote.drawAt(ww, wh, ww * 0.5f, wh * (paused ? 0.25f : 0.5f));
+                } else if (const std::vector<std::string> unsaved = saveNote(); !unsaved.empty()) {
+                    padNote.setText(unsaved, wh >= 720 ? 2 : 1);
+                    padNote.drawAt(ww, wh, ww * 0.5f, wh * 0.82f);
                 }
             }
             // netplay's text (8 x 8 font): about 1/45 of the window's height a line, smaller when a line would not fit
@@ -18192,7 +20890,7 @@ int main(int argc, char* argv[])
             gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, ww, wh);
             gl::FramebufferRenderbuffer(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::RENDERBUFFER, depth);
             if (gVr && gl::CheckFramebufferStatus(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE) {   // vr: its picture
-                hud.pauseSelection = paused && !settingsCapture && !gPhoto.on ? pause.selection() : -1;
+                hud.pauseSelection = pause.paused() && !settingsCapture && !gPhoto.on ? pause.selection() : -1;   // (not the Freeze Key's hold)
                 hud.pauseLines = pauseLinesOf(pause), hud.pauseGrey = pauseGreyOf(pause);   // (#5; photomode: grey)
                 const std::function<void(int, int, const float[4][2])> vrHud = [&](int pw, int ph, const float a[4][2]) {
                     hud.draw(rt, pw, ph, a, false, hudLines(rt, paused));
@@ -18203,7 +20901,7 @@ int main(int argc, char* argv[])
                 view->opt.clearColor = !hud.drawUnder(rt, ww, wh, view->opt.clear);
                 view->draw(rt, ww, wh);
                 pillarbox(ww, wh);
-                hud.pauseSelection = paused && !settingsCapture && !gPhoto.on ? pause.selection() : -1;
+                hud.pauseSelection = pause.paused() && !settingsCapture && !gPhoto.on ? pause.selection() : -1;   // (not the Freeze Key's hold)
                 hud.pauseLines = pauseLinesOf(pause), hud.pauseGrey = pauseGreyOf(pause);   // (#5; photomode: grey)
                 hud.draw(rt, ww, wh, aimSrc, (debugLines && !trailerNow && !photoClean) || (gScene.active() && !sceneClean), gScene.active() && !sceneClean ? gScene.lines(rt) : hudLines(rt, paused));
                 if (!photoClean) {   // (photomode: the HUD hidden: none of these either; its help line never in a shot)
@@ -18225,7 +20923,7 @@ int main(int argc, char* argv[])
             gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             hud.drawLines(ww, wh, gScene.lines(rt));
         } else if (gVr) {   // vr: the eyes and the HUD on their screen plane; the window shows the backend's picture
-            hud.pauseSelection = paused && !settingsCapture && !gPhoto.on ? pause.selection() : -1;
+            hud.pauseSelection = pause.paused() && !settingsCapture && !gPhoto.on ? pause.selection() : -1;   // (not the Freeze Key's hold)
             hud.pauseLines = pauseLinesOf(pause), hud.pauseGrey = pauseGreyOf(pause);   // (#5; photomode: grey)
             const bool dbg = (debugLines && !trailerNow && !photoClean) || (gScene.active() && !sceneClean);
             const std::vector<std::string> lines = gScene.active() && !sceneClean ? gScene.lines(rt) : hudLines(rt, paused);
@@ -18269,7 +20967,7 @@ int main(int argc, char* argv[])
         view->opt.clearColor = !hud.drawUnder(rt, ww, wh, view->opt.clear);
         view->draw(rt, ww, wh, blendFrom, alpha);   // rate: the 3D picture blended; the HUD / sights below are not
         pillarbox(ww, wh);
-        hud.pauseSelection = paused && !settingsCapture && !gPhoto.on ? pause.selection() : -1;
+        hud.pauseSelection = pause.paused() && !settingsCapture && !gPhoto.on ? pause.selection() : -1;   // (not the Freeze Key's hold)
         hud.pauseLines = pauseLinesOf(pause), hud.pauseGrey = pauseGreyOf(pause);   // (#5; photomode: grey)
         hud.deferSights = crtCrisp;
         hud.draw(rt, ww, wh, aimSrc, (debugLines && !trailerNow && !photoClean) || (gScene.active() && !sceneClean), gScene.active() && !sceneClean ? gScene.lines(rt) : hudLines(rt, paused));
@@ -18284,6 +20982,11 @@ int main(int argc, char* argv[])
         if (!photoClean) {   // (photomode: the HUD hidden: none of these)
             drawOverlays();
             drawGunAids(cfg, ww, wh, gunFlash.now && !paused);   // padpass: the shot flash / the light gun border
+            gTouchOpt = {cfg.touchOffscreenReload, cfg.touchReloadButton, cfg.touchEdgeReload};
+            gTouchEdgeStrip = cfg.touchEdgeReload;
+            gTouchPaused = paused ? 1 : 0;   // (mobile: the on-screen buttons: Start / Pause in play, none in an attract or a cut-scene viewer)
+            gTouchPage = int(feAttract || gScene.active() ? hotd::touch::Page::None : hotd::touch::Page::Game);
+            touchFrame(window);   // (drawn here, with the HUD: a screenshot of the frame has them too)
         }
         // photomode: Photo Mode's help line at the top (hidden with the HUD) and its short notes at the bottom (why it
         // cannot start, the HUD hidden / shown, a screenshot saved; shown outside Photo Mode too). Window only: never in
@@ -18309,7 +21012,7 @@ int main(int argc, char* argv[])
         // entry): over the sight it showed as a grey plus (user 2026-10-16)
         // (the cut-scene viewer's Clean View, Trailer Mode: none at all; Trailer Mode's pause: the cursor for its menu;
         // photomode: Photo Mode: none, the mouse turns its camera)
-        if (const bool hideCursor = hud.drewSight[0] || sceneClean || gPhoto.on || (trailerNow && !paused) || (gTotd && !paused && game::Typing::inPlay(rt));hideCursor == SDL_CursorVisible()) {
+        if (const bool hideCursor = game::p1SightDrawn(hud.drewSight, rt.soloSeat) || sceneClean || gPhoto.on || (trailerNow && !paused) || (gTotd && !paused && game::Typing::inPlay(rt));hideCursor == SDL_CursorVisible()) {
             if (hideCursor) SDL_HideCursor();
             else SDL_ShowCursor();
         }
@@ -18392,8 +21095,8 @@ int main(int argc, char* argv[])
             const std::string path = dir + (shotName.empty() ? "/hotd_" + timestamp() + "_f" + std::to_string(rt.frameCount)
                                                              : "/" + shotName) + ".png";
             if (writePng(path, ww, wh, shotPixels)) {
-                SDL_Log("screenshot: %s (frame %llu, event %d)", path.c_str(), (unsigned long long)rt.frameCount,
-                        int(rt.mem.at<int8_t>(game::A::G::event_index)));
+                SDL_Log("screenshot: %s (frame %llu, event %d), desktop cursor %s", path.c_str(), (unsigned long long)rt.frameCount,
+                        int(rt.mem.at<int8_t>(game::A::G::event_index)), SDL_CursorVisible() ? "shown" : "hidden");   // (#88)
                 if (gPhoto.on)   // (photomode: a note under the picture, after it was saved)
                     gPhoto.note("Screenshot saved", SDL_GetTicks(), 1500);
             }
@@ -18493,6 +21196,9 @@ int main(int argc, char* argv[])
         std::printf("%s\n", gNet->finish(host.runtime(), 1500).c_str());
     else if (gNet)
         gNet->leave(300);
+    SDL_RemoveEventWatch(setupWatch, &setupRedraw);
+    if (setupWin)
+        setupRemember();   // (the setup closed: its size kept)
     if (audioOn)
         audio.shutdown();
     leaveGame();

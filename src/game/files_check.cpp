@@ -178,6 +178,12 @@ CheckReport checkArcade(const std::string& where, const std::string& regionsDir,
         return r;
     }
     say("Looking for the arcade ROMs ...");
+    {
+        ZipFile z;
+        std::string err;
+        std::error_code zec;
+        r.damagedZip = fs::is_regular_file(where, zec) && lower(fs::path(where).extension().string()) == ".zip" && !z.open(where, err);
+    }
     // 1. candidates: zip entries (size + CRC from the zip's directory) and loose files of a ROM's size (CRC read)
     std::set<uint32_t> sizes;
     for (const Rom& rom : kRoms)
@@ -306,6 +312,7 @@ CheckReport checkArcade(const std::string& where, const std::string& regionsDir,
         f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
         if (!f) {
             r.lines.push_back("Cannot write " + (dir / (name + ".bin")).string());
+            r.cannotWrite = true;
             return r;
         }
     }
@@ -444,6 +451,7 @@ CheckReport checkPc(const std::string& folder, const std::string& cacheFile, std
         std::string err;
         if (!pcfs::listZip(folder, items, err)) {
             r.lines.push_back("PC files: cannot read the zip: " + err);
+            r.damagedZip = true;
             return r;
         }
         const std::string zipStamp = fileStamp(folder);
@@ -780,11 +788,14 @@ std::string placementHint(const std::string& where, bool arcade)
         if (image && std::find(names.begin(), names.end(), "thotd.exe") == names.end()) {
             std::vector<uint8_t> d;
             std::string rerr;
+            int kind = 0;
             if (z.read(*image, d, rerr)) {
                 d.resize(std::min(d.size(), size_t(17 * 2352 + 64)));
-                return discHint(discKind(d));
+                kind = discKind(d);
             }
-            return discHint(0);
+            // a small unknown .bin is some other program's data, not a disc image (those are far bigger)
+            if (kind != 0 || image->size >= (32u << 20))
+                return discHint(kind);
         }
     }
     bool hasPcExe = false, hasRomName = false, hasMameOther = false;

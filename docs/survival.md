@@ -87,6 +87,145 @@ next room or on another floor, and the turned copies stood in walls or in the fu
 | Dog rounds | every 7th or 8th round only the game's Kenfis dogs, cleared: **Max Ammo** (see "Dog rounds" below) |
 | Break | 8 s ("ROUND n CLEARED"; the shop is open, a countdown at the top); **no free life** |
 
+
+**Special Rounds (survplay, user 2026-12-17):** the dog rounds below are the first kind of the **Special Rounds**: every
+7th or 8th round one small kind, cleared: Max Ammo. The kinds: the dogs (below), the slugs, the monkeys, the bats and the
+axe throwers ("Which creatures"). (Ebitan C and the small zombies are no special rounds any more: they walk, so they are
+normal enemies, "Walkers".) Testing: `HOTD_SURVIVAL_SPECIAL_KIND=k` (0 dogs, 1 slugs, 2 monkeys, 3 bats, 4 axe throwers: the
+kind of the first special round; 5 Harris, 6 falling Ebitans; the rest follow in that order).
+**Harris (user 2026-12-24: "harris should be special because hes unique"):** types 47 / 71 / 77 at random, the story's kind
+32 kit 4 (the iron-ball swinger, Chapter 3 / 4), 10-15 a round, his type's hit points x the round's. At once: 4 for one
+or two players, 7 for three or four (one more from the second special round, at most 7); three or four players: they
+follow each other closely and throw again at once. He walks to a place of his own in view (apart from the others:
+`kSwingApart`; a lane's in its aisle, where he walks straight from his door: by the lane's via place he went off the picture and never threw), swings and throws; a shot at the ball sparks as in the story and does not stop
+it, a hit on him does (before the throw). Survival moves him (`holdSwingers`): to his place while he walks (left to the
+kit he walked off the picture), still while he swings, and it keeps what the camera looks at (`+0x2D4`, a front attack
+place while those are free), else the camera tilted up and away and he could not be shot. With several, the camera
+follows one (the one throwing, else the one whose throw comes first), and one off the picture does not throw: his swing
+wait holds until his chest is in view (`kSwingSeenX` / `kSwingSeenY`). "At his place" is judged by where Survival holds
+him, not by where his own walk step has just put him (else, on some headings, he walked there for good).
+Every room draws Chapter 4's ball and chain (`port::gIronBallArea`: the game has them for areas 4, 5, 8 and 9 only) and no
+unseen hit boxes trail the ball before his body. Banner HARRIS ROUND.
+
+**Falling Ebitans (user 2026-12-24 / 25; `src/game/survival_fall.cpp`):** the story's own kind 135 (Ebitan B, type 4: Chapter
+2's), 10-15 a round, the story's own 60 hit points in every round (user 2026-12-27: one or two shots, as in the arcade; mutant `HOTD_SURVIVAL_MUTANT=falltough`); one shot down gives the story's 80 points. **They come
+from overhead, "like in story".** The story's scenes, measured: Chapter 2 events 2 / 14 hang three apart 25-40 units away,
+50-80 over the eye, the camera 50-80 degrees up; one lets go, comes down onto the camera, fills the picture and hits.
+Here: the camera looks 50 degrees up for the whole round (the roof's clouds still show at its top; the courtyard's sky is one flat color from 29 degrees up, the lowest of that view, so no pitch of the story's shows clouds there; level
+again only when the last one is done). 3 hang for one player, 4 for two, 5 for three or four (3 under a low ceiling: the
+dining hall), at fixed places on the picture, 60 units along the sight line (nearer under a ceiling), so no two bodies
+again only when the last one is done). **In twos and threes, none hangs waiting (user 2026-12-27: "in the story mode 2-3 spawn at the same time and they fall on you"; 20 frames between two of a group, `kFallApart`; mutant `fallone`; the 90 frames of a player's invulnerability let a whole group cost one life. Before that, one at a time; "fall like in the arcade and not
+leviating there for 4 seconds"):** the round's name shows first (120 frames, the camera going up
+meanwhile), then the first group is made, each falling at once (user: "shoiwng the text then spawning them after that way as soon
+as they spawn they fall"), at the story's -0.7 a frame, or the fastest speed that leaves 57 frames (1 s) until it hits
+(`fallSpeed`, by the fall itself), at one of the places on the picture (3 to 5 by the players; 3 under a low ceiling), 75
+units along the sight line (nearer under a ceiling). Between two the camera keeps its look point by a record without a body
+(`kFallEyeRec`); the next group is made 90 frames after the one before is all shot or has hit (15 fewer each later falling round, 60
+at least, 5 fewer per extra player, 45 at least). 56 frames from the first one to the first hit, all four arenas. It falls along
+the line from its place to 12 units before the camera (its body's offset off its own place through the fall: the
+`kFallBody` table) and takes a life there. Survival sets the creature's `+0x360` (0 in the story: Chapter 2 unchanged): the
+height it hits at, and no landing motion (it stood on the floor in it). The check (`SURVIVAL FALL: text= still=`) fails on a live one
+seen over 5 frames without falling (mutant `HOTD_SURVIVAL_MUTANT=hang`), one seen under the round's name (`falltext`) and
+a hit in under 55 frames (`fallfast`).
+A round is not cleared while one made in the last 60 frames lives (`kNewborn`; the game counts it only later: the round was over as
+its last one appeared, and the camera followed it to the ground in the shop; mutant `earlyclear`, with `fallone`).
+`HOTD_SURVIVAL_TRACE_FALL=1` prints each one's parts on or off the picture; `HOTD_SURVIVAL_FALL_NOCAM=1` leaves the camera
+alone (that check's mutant).
+
+**The slug round is the Murrers (user 2026-12-27, `spawnSlug`):** the story's own kind 35 (creature type 6, BO_molb, Chapters 1-2) in place of the kind 141 slug the paragraph below describes: up to 3 + players at once, crawling from 125 units out to 30 before the camera, leaping at a player, dropping back and coming again; one shot, 80 points. The camera looks at a fixed point on the floor ahead (`holdLook`; the check fails over 25 degrees of turn, mutant `HOTD_SURVIVAL_MUTANT=nolook`).
+
+**Little creatures round (the monkeys; user 2026-12-27):** named LITTLE CREATURES ROUND. None appears beside a player: they begin 105-120 units ahead (the dining hall: its lanes' far ends) the camera is the story's own. The check (`SURVIVAL LITTLE:`) fails if one comes within 32 units before 45 frames on the picture, or stands within reach over 30 degrees beside the camera's heading more than 30 frames; mutant `HOTD_SURVIVAL_MUTANT=beside`.
+
+**Slugs and monkeys (survspecial, user 2026-12-17):** the fourth and fifth kinds, the real object kinds (the order: dogs, slugs, monkeys, bats, axe throwers, Harris, falling Ebitans).
+A **slug** is kind 141 (Chapter 1's waterway slug, models 0x971..: crawl, 0x99F burst, 0x9BE.. leap; 80 points, one hit, bursts when shot).
+The story's slug follows a fixed path and leaps along x only, so `+0x360` (`kind141_slug_frame`; set by Survival only, 0 in the story, so Chapter 1 is
+unchanged) makes it crawl straight from a spawn point (dining hall: by its lane's via place) to a point 28 units in front of the camera at 0.5 a frame, then
+leap at the camera on the line to it (the story's speed 1.75 and gravity 0.0125, rising to the eye height) and bite (`player_hit`, one life) within 3 units. Its kill gives Survival's points (`survival_hits`: the story's `add_score` is off there). Its action
+0 / 1 is the seat it bites in 2P (action 1 waits 60 frames, as in the story). As many as the dogs, all but at once (1-2 frames apart).
+A **monkey** is kind 70 (the agile creatures, `enemy_agile.cpp`; types 1 Saruzou, 38 Kage) made by ENTBE on a copy of a kind 70 record (a ring at `0x7E1A00`)
+with set-up 6: it jumps from the spawn point to a home point 70 units from the camera (the lane's via place in the dining hall), then the story's own AI runs
+(approach, leap and bite on the player, jump back, stance, think; AI flags bit 3 only: no wall moves, the arenas have no room box). Hit points: the type's base
+x the round's health. Textures: the slug models are mapped to area 1 (rows `5:39 7:81 9:50 11:6`), the monkeys to areas 3 (Saruzou) and 7 (Kage), as the small ones
+(`Runtime::survival_areas`).
+Runners: a runner's step per frame is kept 3/4 (`SurvivalMode::slowRunners`; the motion lists' speed word is 0, the
+dash is the animation's own steps): 0.65 -> 0.49 units a frame in the dining hall, a 150 unit walk 3.2 s -> 4.2 s.
+Texture areas: a creature's area from another chapter is drawn from Chapter 4's stage with that look's colour rows also
+when the arena's own chapter has that area (the dining hall's area 5: the cut Debu now looks as in the courtyard).
+### Checking the special rounds
+
+`HOTD_SURVIVAL_CHECK=1` (testing; `game/survival_check.cpp`, reads the game only) watches a special round and prints
+`SURVIVAL CHECK: ok|FAIL ..` at its clear: all creatures of one kind and the banner naming it, 10-15 of them, none
+sent away / ended / alive for 60 s, Max Ammo and a full magazine for every seat in play, Harris throwing (none standing
+120 frames at his place without swinging) and, for Harris and the falling Ebitans, no frame in which one can hit while
+wholly off the picture, and no falling one hanging through what is over it (`near` / `above` / `top` in the line: the
+room around its parts' places). With it the test shooter holds its fire until the round's first ball is thrown / a falling one
+has landed (a perfect aim kills them before they do anything). CTest: `module.special_<kind>_<arena>_<1|4>p`, 56 runs
+of one forced round each (`ctest -L special`, about 60 s one at a time, 33 s with `-j 2`). Mutants that must fail:
+without Harris' turn to swinging, another kind's banner, 9 enemies, no Max Ammo refill, `kDogStall` 100, Harris
+throwing from off the picture, `HOTD_SURVIVAL_FALL_NOCAM=1`, the falling ones hung at 45 everywhere.
+
+For the falling round the check also fails on two hanging ones' part boxes over each other, two coming down at once, a live
+one seen within 5 units of the floor, the camera under 45 degrees once up, or under 60 frames between two (`SURVIVAL FALL:`
+line; specials3's seven-at-once version fails it).
+
+**How they come** (`module.arrive_<kind>_<arena>`, `HOTD_SURVIVAL_CHECK_NOFIRE=1`: the shooter holds fire until the first
+life is lost; `SURVIVAL ARRIVAL:` line, the limits in `survival_check.cpp` `kArrive`): the nearest one as it appears, the
+widest off the arena's middle way, the share of its frames on the picture, the frames from the first one to the first life
+lost. Mutants (`HOTD_SURVIVAL_MUTANT=`): `near`, `side`, `behind`, `nolook` (slugs), `left` (LEFT from the game's own count). The falling ones come from overhead instead: at most 40 units away and the camera 40 degrees up or more as each lets go.
+Normal rounds: `module.walk_<arena>`.
+
+**A seat joining mid-round** (`module.special_join_<kind>_<2|4>p`: the 2nd into a game of one, the 4th into a game of
+three; `module.special_online_harris` / `_falling`: the 4th online): the round keeps the count it started with, ends as
+usual, the joiner gets Max Ammo and the falling round's camera stays on them. A 3rd seat cannot join mid-game: the
+four-seat mode is on only in games that start with 3 or 4 players, and those seats start in play.
+
+### Special rounds balance (2026-12-24)
+
+Lives lost in one forced special round (round 1), bot skill 0.9 on every seat, lives kept, 4 arenas x 16 seeds (64 runs
+a cell):
+
+| kind | 1P | 2P | 3P | 4P |
+|---|---|---|---|---|
+| dogs | 1.30 | 1.58 | 0.25 | 0.16 |
+| slugs | 1.19 | 1.53 | 0.66 | 0.52 |
+| monkeys | 3.02 | 5.83 | 1.94 | 1.30 |
+| bats | 0.56 | 0.72 | 0.00 | 0.03 |
+| axe throwers | 1.58 | 3.03 | 0.28 | 0.09 |
+| Harris | 0.83 | 1.70 | 0.28 | 0.17 |
+| falling Ebitans, before | 0.77 | 1.12 | 0.28 | 0.00 |
+| falling Ebitans, now | 1.12 | 1.64 | 0.53 | 0.19 |
+
+Only the falling round was changed then (more at once and closer together; the hang before letting go as long as before).
+
+After the user's play test (12-24: farther, ahead, more time), the same 64 runs a cell, before -> after:
+
+| kind | 1P | 2P | 3P | 4P |
+|---|---|---|---|---|
+| dogs | 0.53 -> 0.31 | 0.75 -> 0.41 | 0.25 -> 0.11 | 0.14 -> 0.05 |
+| slugs | 0.58 -> 0.02 | 0.73 -> 0.02 | 0.48 -> 0.00 | 0.47 -> 0.00 |
+| monkeys | 2.55 -> 1.52 | 5.52 -> 3.06 | 1.33 -> 1.02 | 1.52 -> 0.86 |
+| bats | 0.12 -> 1.02 | 0.23 -> 1.27 | 0.00 -> 0.00 | 0.00 -> 0.00 |
+| axe throwers | 1.08 -> 1.64 | 2.69 -> 2.25 | 0.09 -> 0.11 | 0.03 -> 0.09 |
+| Harris | 0.42 -> 0.48 | 1.20 -> 0.97 | 0.23 -> 0.25 | 0.09 -> 0.12 |
+| falling Ebitans | 1.02 -> 0.06 | 1.53 -> 0.33 | 0.33 -> 0.00 | 0.09 -> 0.00 |
+Far from the others: the monkeys (2-4 times the median of the seven at every player count) and, the other way, the bats.
+The bot is not a person: compare kinds with each other, not these figures with real play.
+
+The slugs and the falling Ebitans again (2026-12-25; the user asked 0.5-1.0 lives for one player): all but at once (slugs: every
+one of the round, falling: 7, 1-2 frames apart), the same warning, distance, hang and camera. Lives lost, bot 0.9, 64 runs a cell:
+
+| kind | 1P | 2P | 3P | 4P |
+|---|---|---|---|---|
+| slugs | 0.02 -> 0.20 | 0.02 -> 0.36 | 0.00 -> 0.00 | 0.00 -> 0.00 |
+| falling Ebitans | 0.06 -> 0.02 | 0.33 -> 0.23 | 0.00 -> 0.00 | 0.02 -> 0.00 |
+
+0.5-1.0 at skill 0.9 is out of reach this way: every one in consecutive frames gave 0.22 (slugs) / 0.17 (falling, hung ahead) (that bot
+fires 8 frames after its sight is there and clears them within the crawl / the hang). At bot skill 0.6: slugs 0.95, falling (from overhead) 0.38.
+
+The falling round one at a time (2026-12-25, 1 player, 4 arenas): bot 0.9 loses 0.00 (64 runs) whether the gap between two
+falls is 90 frames or the least, 60 (32 runs each); bot 0.6 loses 1.09 / 1.12. The gap does not move it: a bot at 0.9 shoots
+them while they hang (4 s or more) or in the second it takes one to come down.
+
 ### Dog rounds (survdogs, user 2026-11-10)
 
 "Add dog rounds to survival for every 7-8 waves", and Max Ammo "only dog rounds" (Call of Duty Zombies' hellhound
@@ -106,8 +245,8 @@ rounds, with the game's own dogs):
   `0x7E1000`, outside the original map, saved with the snapshots as the body table) gets the place of one of the
   arena's spawn points (+-20), the heading toward the camera and its circling point (the part's +0x10: where a pack
   dog waits) 40 units in front of the camera on the line to the dog (the story's: 37 from its camera stop).
-- **How many:** 6 dogs for one player the first time, 2 more each dogs' round after, + 50 % for each other player
-  (2P 9, 3P 12, 4P 15 the first time), at most 40. At once: `min(8, 2 + the dogs' round's number + players)` (the
+- **How many** (every kind of special round; user 2026-12-24): 10 for one player the first time, one more each special
+  round after and for each other player, never over 15 (`SurvivalMode::specialCount`). At once: `min(8, 2 + the dogs' round's number + players)` (the
   original's 14 body slots, where its pack list looks); a gap of `max(20, 50 - 5k) + rand(60)` frames. Hit points:
   the story's 1 (every hit kills) the first time, then + 40 each dogs' round (41, 81 ..; at most 400).
 - **Other chapters' arenas** (the platform, the roof): the dogs' textures are Chapter 1's (area 1), drawn from Chapter 4's
@@ -120,6 +259,9 @@ rounds, with the game's own dogs):
   player in play holds full (magazine and reserve: `Weapons::refill(-1)`). Other rounds: no refill.
 - **Online:** the next dogs' round, its stream, the counts and every creature's dog flag are in `SurvivalMode` (the
   snapshot copies it whole) and in `digest()`.
+- **Random every game** (user 2026-12-24): a player's game draws its own seed (online: the host's, for everyone), so the special
+  rounds and all others come in another order each time; `--survival-seed`, a test and a headless run keep the fixed one
+  (`HOTD_SURVIVAL_FRESH=1`: a headless test of the random one).
 - **The test line** (`--survival-test`): `dogrounds=` `dogs=<made>/<dead>` `stalled=` `maxammo=` (seats refilled)
   `nextdogs=`; each round's line says "(dogs)".
 
@@ -134,11 +276,25 @@ every 300 frames): dogs' round 7, 9 dogs, Max Ammo for both seats, hashes equal 
 1818 rollbacks); 3 players (seed 7): round 8, 12 dogs, Max Ammo 3; 4 players: round 7, 15 dogs, Max Ammo 4. In 3-4
 player games the dogs pick their target as the original does (`kind97_ddog_kenfis`: players 1 / 2 only).
 
+**Counts (user 2026-12-24):** 10-15 of a special kind, but the bats always 15 and the monkeys 6 to 8.
+**Where the dogs and slugs come from (user 2026-12-24):** far off and in view (dogs 130-150 units ahead, slugs 125-145, not
+the arena's near spawn places; the dining hall keeps its aisles); three waiting dogs stand side by side; a slug's speed varies
++-20 %. A slug still waiting its 60 frames has its camera look point set (else the camera turned away, the platform).
+
+**Which creatures (survival2, user 2026-12-22):** each special round is drawn from the seed (a stream of its own,
+`SurvivalMode::nextKind`): the dogs, the slugs, the monkeys, the bats (kind 68: 15 a round, up to 8 at once, from straight ahead about 140-150 units off, flying at a player at once as Chapter 2's: one bite, one shot) or the axe throwers (kind 32, Cyril: two\naxes each, then he walks off; an axe shot out of the air: 100 bonus points; they come in pairs, 120-130 units ahead, one a little left and one right, the next pair 3-5 s later. User 2026-12-27: the throwers are immune to every shot and explosion (`SurvivalMode::immune`, mutant `HOTD_SURVIVAL_MUTANT=axehurt`) and the camera stays on the middle of the arena, also as they walk off (`holdThrowers`, mutant `axecam`)), never the same twice in a row, the same for every player
+online; each with its own name on the banner (DOG / SLUG / LITTLE CREATURES / BAT / AXE / HARRIS / FALLING EBITAN ROUND). A dog set up to run in while others are alive runs (`game/survival_dogs.h`; before, it stood looking
+around for good and the waiting dogs never attacked).
+
 **Lives:** at most **3** when a seat joins (fewer when the Lives setting is lower), up to 5 with bought ones. No
 continue: when every player is out, game over (as Boss Mode); its results line ("REACHED ROUND n POINTS p KILLS k")
 stays over the game over scene, then the menus: the name entry for a new row ("ROUND n p PTS"), then High Scores on
-the **Survival** table (`survival_scores.txt` in the settings folder: points, round, arena, name; ten rows; shown as
-"Round n" and the points).
+the **Survival** tables (`game/survival_scores.h`: points, round, arena, name; shown as "Round n" and the points). The
+ten best of **each arena** are kept; High Scores has **All Arenas** (the ten best of all) and one table per arena,
+custom arenas included, turned like the other tables; the results card's "NEW HIGH SCORE! n PLACE" is the place in the
+arena just played, and High Scores opens on that arena. File: `survival_arena_scores.txt` in the settings folder.
+Older versions' `survival_scores.txt` is read once, while the new file does not exist, and never written, so an older
+version keeps its own table (scores made after that in one version do not appear in the other).
 
 **Out until the next round (2-4 players; survrevive, user 2026-11-05: "if a player loses all their lives, they come
 back in the next wave where they get half their points back"):**
@@ -186,7 +342,7 @@ with an empty reserve) is that same reload, the weapon's own magazine and time. 
 **HUD** (redone 2026-11-04, survfix; one title block for 1-4 players and the shop's stacks, survfix2:
 [weapons.md](weapons.md#survival)): in the font of the game's own score line (Score Display's `SCORE:00000`), on the
 arcade HUD's cell grid with shadows: one title block at the top centre for 1-4 players, rounds and shop alike ("ROUND
-n" over "LEFT k"; in the break "ROUND n IN s" over "SHOOT AN ITEM TO BUY" or the moment's buy / NOT ENOUGH POINTS;
+n" over "LEFT k" (the round's creatures not yet down: it only goes down; thrown axes and the like are not in it); in the break "ROUND n IN s" over "SHOOT AN ITEM TO BUY" or the moment's buy / NOT ENOUGH POINTS;
 at the end "REACHED ROUND n" over "POINTS p   KILLS k" over the fallen players and the GAME OVER card), per player
 the weapon with `rounds/reserve` and `PTS:00000` over the arcade's bullets (past 6: one bullet and "X N"), the shop's
 signs (model, name, gold price, the seats that can buy it; grey when nobody can), the moment's banner in the gap
@@ -227,6 +383,48 @@ comes later) 250 units out of view; the test kills whoever attacks. Result: A se
 4571, round 1 cleared at 4717 (after B). With `HOTD_SURVIVAL_KEEP_IDLE=1` (the old rule) the round never ends.
 `HOTD_SURVIVAL_TRACE_ALIVE=n`: every n frames each creature's routine, AI state, delay,
 attack position, distance and depth.
+
+## Walkers (user 2026-12-24)
+
+"Any walking humanoid zombies should be in the normal rounds." Every creature type with a walk in its motion list
+(`enemy_motion_lists` 0xC6B60) that the story spawns (event records of kinds 0 / 8 / 11 / 32 / 98 / 99) is a normal enemy
+of all four arenas (`src/game/survival_walkers.cpp`, weakest first):
+
+| Creature | Types | Walk | Story spawns (kinds) |
+|---|---|---|---|
+| Sam | 11 | MO_z_walk_c | 0, 7, 9, 99 |
+| Neil | 28 | MO_z_a_walk7a | 0, 8, 98, 99 |
+| Kageo | 24, 61, 86 | MO_z_walk_g | 0, 8 |
+| small zombies | 41, 42, 43 | MO_z_a_walk7a | 0, 9, 96 |
+| Ebitan C | 46 | MO_z_a_walk7a | 0 |
+| Ebitan A | 3 | MO_z_a_walk7a | 0, 11 (a leap: not used), 12, 98 |
+| Bourbon | 57, 62, 73 | MO_z_a_walk7a | 0, 99 |
+| Taalu | 83 | MO_z_a_walk7a | 0, 3, 8 |
+| Bentley | 33, 45, 51, 65, 72, 89 | MO_z_ben_ibali | 0, 32 |
+| Cyril | 29 | MO_z_ono_walk | 0, 32, 98, 99 |
+| Simon | 16 | MO_z_a_walk7a | 0, 32, 98, 99 |
+| Robert | 53 | MO_z_a_walk7a | 0, 8, 99 |
+| Gilmore | 32, 58, 63 | MO_z_han_aluki | 0, 99 |
+| Burner | 84 | MO_z_chn_aluki | 0 |
+| Samson | 30 | MO_z_chn_aluki | 0, 98 |
+
+Plus the five cut creatures, as before. **Not** walkers: Drake, Rubin, Moody and Kageta (kind 70 only: they jump, roll and
+climb; no motion list, no walk motion among their `MO_dr_` / `MO_mood` motions), Ebitan B (hangs: its own job), types the
+story never spawns (31, 74, 82, 85: no look), monkeys, dogs, bats, slugs, frogs, spiders, worms, bosses, people.
+
+- **Draw** (`pickType`): the round's first `3 + 2 x round` types of the list (round 1: five; all from round 14), each by
+  its weight (`survivalWalkerWeight`: hit points to the power `heavy`; the one-hit ones seldom). Per arena
+  (`SurvivalArena::heavy` / `oneHitWeight`: courtyard -2 / 8, platform and dining 1 / 8, roof 4 / 2) so each stays about as
+  hard as with its own types. A
+  custom arena's own list is drawn as before.
+- **The one-hit ones** (41-43, 46) come as a group of three (`survivalGroup`): the two others are added to the round.
+- **Ebitan A** walks (kind 0) like the rest: **no creature leaps or flies at the player in a normal round** (user
+  2026-12-24; until then half of them leapt in as the story's kind 11 does, which looked like the falling round's ones
+  flying level). Its own bite at close range (from about 23 units) is still the
+  story's short hop. Checked by `module.walk_<arena>` (`HOTD_SURVIVAL_CHECK=1`: no walker over the floor).
+- **Looks** (draw only, `src/game/survival_looks.cpp`): each type's parts are drawn in its own texture area and color
+  rows (from Chapter 4's stage), so types sharing an area never wear each other's colors: the Gallery's look, or for the
+  variants it has none, the rows the story draws them in the longest.
 
 ## Arenas
 
@@ -293,7 +491,7 @@ the Host page's).
 | # | Key | Name | Start | The arena's wait | Spawns |
 |---|---|---|---|---|---|
 | 2 | platform | Chapter 3: the platform | chapter 3 event 1 | the first creature wait after the hanging zombies (kind 7) come: the first stop on the platform under the overhead rail, camera 466 / -282 / 561, the story's own view | three places on the platform's floor 124-128 units in front of the camera (z 672-688; v1.4.0's far end, z 812-815, was 253-264 units away); no chain zombies (user 2026-11-10: the location only) |
-| 3 | roof | Chapter 4: the Magician's roof | chapter 4 event 4 | the creature wait after the Magician (kind 20) comes on the roof (he is captured: not there) | three places on the roof's floor 125-126 units in front of the camera, before the doorway he blasted open out of Curien's laboratory (v1.4.0's, just inside it, were 242-245 units away) |
+| 3 | roof | Chapter 4: the balcony terrace | chapter 4 event 4 | the creature wait after the Magician (kind 20) comes on the roof (he is captured: not there) | three places on the roof's floor 125-126 units in front of the camera, before the doorway he blasted open out of Curien's laboratory (v1.4.0's, just inside it, were 242-245 units away) |
 
 **Spawn distance** (fix140b, user 2026-11-10 on v1.4.0: "creatures spawn too far away" on the platform and the roof):
 measured with `HOTD_SURVIVAL_DUMP` (no autofire, lives kept: each creature's walk to 70 units of the camera) the
@@ -339,6 +537,32 @@ N ...): the arena starts in play".
   autofire test lost 8 lives in 10 rounds, the courtyard 0); `entryShare` is the knob. Online: the entries and their
   timers are in `SurvivalMode` (rollback's snapshot copies it whole) and in `digest()`.
 
+### Chapter 2's dining hall (survch2, user 2026-12-17: one arena per chapter)
+
+`hotd --survival dining` (4; menu: More Modes > Survival > "Chapter 2: the dining hall"). Appended after the roof so the
+arena numbers in old score tables and online settings keep their meaning. Chapter 2's other route, event 12, its third
+creature wait (the lead-in's last music is the story's own), with the fixed view of the roof's kind (arena2b, user 2026-12-17: the player at one end of the long table, creatures from the left aisle, the right aisle or both): the eye at the table's east end (676, -105, 34) looking west down its length (480, -115, 34), an aisle on each side.
+
+- **Why this spot.** Candidates from the earlier survey (the old `dining` / `lab` pass, "Arenas" above) and this one's
+  shots: the pillar hall at the chapter's start (barred windows between pillars, a 30-wide walk), the green bedroom /
+  bedroom waits (the story's cameras face walls and curtains: shots of waits 3, 6 and 8 show a wall, a wall and a
+  bedroom corner), the gallery hall (35 wide round a stairwell) and the dining hall. The dining hall is the biggest room
+  the chapter has: x 460..690, z -15..85 (the Ragdoll mod's walls), 230 x 100, with the table (x 470..630, z 15..50) in
+  it (its collision object: x 480..642, z 16..51). Its story cameras sit in the west doorway; a view from the west end
+  loses part of the picture (the draw zone's black band).
+- **The table (survch2b, user 2026-12-17: "make sure they can't walk through the table").** The creatures walk straight
+  lines to the game's attack places in front of the camera and ignore the table. The first view (east end, along the
+  table) put those places on its east end: 21996 samples of 301 creatures inside the table's box (autofire, arcade),
+  4880 with no autofire. Now the camera stands in the north aisle (z 51..85) and every spawn is in that aisle: (553, -122,
+  74), (540, -122, 78), (525, -122, 72), (510, -122, 77), 120-160 units out, so every walk and attack place is on the
+  aisle's floor. The creatures come down one aisle (the south aisle's spawns walked through the table).
+  arena2b: the camera is back at the table's end (the attack places are 25 units ahead of it, x 651, clear of the table's x 642) and the creatures use both aisles (`SurvivalArena::lanes`): each spawns in the south (left) or north (right) aisle by the round's sides (left only, right only, both: `(round*7+3)%4`), walks the aisle held on its floor band to the via place (656, z 2 / 66) past the table's end, then straight to the player; dogs come in at the via place. Checked: 0 samples inside the table box, 0 crossing segments, both aisles used (proof folder `arena2b`).
+- **Checked** (headless, muted; the dump logs every creature every 4 frames): table box 0 samples inside, 0 crossing
+  segments in autofire runs of 297-301 creatures (arcade, `--models pc`, two seeds) and in no-autofire runs (creatures
+  reach the player); the closest any came to the table's face 6.0 units. `--frames 200000` autofire: round 8, arcade 116
+  spawned / 106 killed, PC 113 / 103, 0 retired, 0 stalled (the courtyard: round 8, 113). Proof files and a user test
+  list: private\notes\proof_2026-12-17\survival_ch2.
+
 The balance tables below were measured on the old arenas (courtyard / bedroom / lab / furnace).
 
 ## Cut creatures
@@ -355,8 +579,8 @@ record spawns any of them; scratch tool recs.py: 1037 records of the 4 chapters)
 | 56 | Neozom (Sam's parts, own clawed chest) | 18 | none | **all set**: list 0xC6B10 (Zom's), attacks 0xC6EC0, choice 0xC6CF0 | its own tables, 120 hp |
 | 10 | Syndy (leather, mask, stick) | 18 | MO_synd_demo only (a demo pose) | all 0 | borrows type 29's (BO_siriru, Cyril) motion list, attacks, attack choice and death motion with his axe set-up (action 1; hordepub 2026-11-09, was Neil's 28: below); 180 hp |
 | 66 | Baba (skull face, coat) | 18 | none | all 0 | borrows type 29's (BO_siriru); 140 hp |
-| 5 | MrG (masked wrestler) | **19** | 4 own: MO_mrg_aruki / kiai / naguri / taore | all 0 | **not yet** (open question): 19 joints, so no 18-joint creature's motions fit (the frame records are read with the body's joint count); a list of his own four motions would cover walk / shout / punch / fall, not the hit reactions |
-| 39 | Lubin (officer, tattoos) | **16** | none | all 0 | **not yet**: the 16-joint creatures (Drake, Kageo, Moody) have no standard tables either (their own kinds' code) |
+| 5 | MrG (masked wrestler) | **19** | 4 own: MO_mrg_aruki / kiai / naguri / taore | all 0, no hit spheres | 12-28 (`mrg_moves.cpp`): Simon's (16) tables and his joint count for the motions the game reads; `pose_own` poses his 19 joints for each frame: his own walk, shout (Simon's stance), blow (his blows, the hit on the same frame) and fall, Simon's hit reactions carried over joint by joint; hit spheres from his models; his own size (0.5); 320 hp |
+| 39 | Lubin (officer, tattoos) | **16** | none | part roles and damage as Drake's | 12-28: spawned as the monkeys are (kind 70, set-up 6): the agile creatures' code runs type 39 as it is, with Drake's motions; 200 hp. Horde: one Drake record in two |
 | 75 | Hiru (leech, 9 segments) | **9** | 6 own: MO_hiru_a / blur / blurb / walk / y / yy | all 0 | **not yet**: no behaviour to borrow (a crawler) |
 
 So three of them (Disiprin, Debu, Neozom) were left in the ROM as complete standard enemies: the game only never
@@ -382,7 +606,66 @@ for every type Survival spawns (scratch `audit.py`: the 23 arena types and the f
 | Syndy (10), the tall woman with the mallet | could not be hurt | her `part_damage_table` row (0x12F9F0 + 10 x 0x100) is all 0, and every part role has armour 0xFF: a hit did only the difficulty bonus (0x14AAF0: +20..30 at rank 0, 0 or less from rank 6-7), so she died in the early test waves (rank 0) and never once the rank rose | Neil's (28) damage row (since hordepub: Cyril's, 29, her donor now) |
 | Baba (66) | the body "glitched out" when shot | its roles 2-4, 6, 7, 10, 11, 14, 15 (head, arms, legs) have armour 1 and sever 1, but its `part_replacement` rows (0x11DFF0) are empty: no stump or damage models, so the first hit on each part cut it off with nothing in its place (the skinned body stretched to the lost joints). Siriru's (29) replacement models are another creature's meshes, so they are not borrowed | Siriru's damage row; every role armour 0xFF and sever 0 (as Syndy's and Disiprin's are): it takes hits and dies whole |
 
-**Syndy's walk (hordepub, user 2026-11-09: "Syndy's animation when she is approaching the player looks wrong"):** with
+**Syndy's own walk (user 2026-12-27, `src/game/syndy_arms.cpp`):** Cyril's axe walk (below) put her arms through her body. Her
+MO_synd_demo is no standing pose, as was written here: over its 300 frames she walks 31 units. Two of its steps (frames 40-127,
+the ends' poses the nearest) are looped in the 52 frames of his walk, with their own step length (9.5 units a loop, his 12: she
+comes about a fifth slower). The intro is one of the motions (byte table 0x7C6F0) that keep the feet's angles from the body, not
+from the shin: they are turned into the walk's kind first (else the boots point aside and back). In his stance and step back only her arms are hers;
+her attacks stay his. She dies by one of the zombies' five falls at random, as Disiprin does (user 2026-12-28; the day before only
+561, "falls down like a pillar"), fitted to her body (`src/game/syndy_fall.cpp`, draws only): her lowest point on the floor, a limb
+that would go through it bent up at its joint, the hand turned until the hammer lies on the ground away from her. The check: `SURVIVAL SYNDY: arms=` (the nearest an elbow or hand comes to her spine: 2.0, his 1.0; toes=: how far the toes are before the ankles;
+mutants `HOTD_SURVIVAL_MUTANT=syndyarms` and `syndyfeet`; falls=: frames of the five / of another, mutant `syndyfall`; over= / in=: lying,
+how far her trunk is off the floor and how deep any part is in it, at most 0.5, mutant `syndyfloat`; kicks= / jump=: how often a foot
+goes up in a fall on her back, once at most, and how far it goes from one frame to the next, 1.2 at most, mutant `syndykick`). In the
+two falls on her back (560, 561) the motions kick both legs up twice; hers lift once, by a part of the first kick, and come down
+to the motion's last pose (user 2026-12-29: "1 and 2 has her legs spasm"; `src/game/syndy_legs.cpp`).
+
+**Lubin falls where he stands (2026-12-30, seen while filming him):** a hit in the head, the chest or the belly throws him down by the
+monkeys' code (`kind70_fall_wall`), which keeps him inside the room box; the arenas have none, so he was put at the world's middle, 1167
+units away, and died or walked back from there. The box is opened in every round now (it was in the monkeys' rounds:
+`survival_room.h`). The check: `SURVIVAL LUBIN: far=` (116; 1168 before), mutant `lubinroom`, `module.fall_lubin`.
+
+**A torn chest takes both arms (2026-12-30, seen while filming):** the game's own severing (`part_hit`, sever 2) takes one of a part's
+children a shot, the head first; the zombies whose chests come off have a routine that takes all three. The four cut creatures without
+one (5, 10, 52, 66) now use it (`cut_chest_torn`). The check: `SURVIVAL CUT: hang=` (frames with an upper arm beside a chest at its last
+wound; Disiprin in round 10: 1547 before, 0), mutant `armshang`, `module.torn_cut_<type>`.
+
+**Syndy is a little of everything (user 2026-12-30: "shes so unique we have to give her a litlte bit of everytthing. we still want all
+of her orignal animations intact"):**
+- Hers, from her one motion MO_synd_demo: the walk (two of its steps, above) and her pose (its last frame, a hand on the hip).
+- Gilmore's (type 32, action 1; "7, Gilmore" on the numbered sheet): run 585, step back 575, blows 586 after a run and 576 a leap, his
+  hits, by his tables (`SurvivalCut::fights`; only the falls are the zombies' five), and the sound of his blows (`cut_heavy`: the
+  swing 0xA0131A, the hit 0xA0123A; mutant `syndyvoice`). In them her mallet turns half round in her hand, its head up in front as
+  his (`syndyGripFrame`, mutant `syndygrip`).
+- Waiting ("She doesnt get ready to swint that hammer of hers"): her pose for 45 frames when she comes from her walk, then his stance
+  584, frames 0 to 36 and back, the mallet in both hands. The record that moves her is taken by the frame she shows: before, she slid
+  about in her pose ("moving around like a png"). `SURVIVAL SYNDY SLIDE:` 0.000, before 0.051 a frame, mutant `syndyposes`,
+  `module.still_syndy`.
+- The tackle 512 ("only makes sense when both of her arms are gone or when the arm that carries her hammer is gone and she loses the
+  hammer too"): her files have her sides the other way round, so his attack table read the wrong arm (`cut_arms`, mutant
+  `syndytackle`). The arm with the mallet comes off now, the mallet with it; with the other arm gone she swings one-handed.
+  `SURVIVAL SYNDY NO MALLET:` / `ONE HAND:`, `module.arm_syndy_6` / `_4`. Without her mallet she waits in her own pose.
+- `heel_lift.cpp`: his longer legs left her soles 0.8 to 1.4 over the floor: she is put down on it (mutant `syndyhover`).
+- Not in: her intro's mallet twirl as she arrives (private notes, syndy_twirl.patch): her arm sweeps across her there, `arms=` 1.04,
+  under the check's 1.5.
+The checks: `SURVIVAL SYNDY: arms=`; `SURVIVAL SYNDY HAMMER: stands=` (0.972; all of his stance 0.963), `face=` (5.5; his overhead taunt
+2.3), `hammer=` / `axe=`; mutants `syndyhis` (all of it his), `syndyaxe`.
+
+**The cut creatures' wounds and shadows (user 2026-12-30, from the film of them):**
+- "body torn apart is missing body texture underneath": a chest torn off leaves the donor a strip over his belt, narrower than he
+  was, so Disiprin's own skin was cut there and one looked into her. Hers is whole up to that strip's end (`cut_wounds.cpp`, `belt`;
+  mutant `nowaist`; test cutwounds a_torn_chest_keeps_its_waist).
+- Syndy keeps her chest to the last wound, as Simon his: Samson's torn-off one was tried ("her torso fully gone doesnt look good").
+- "hit in the chest shows no damage": the first chest wound comes with the first hit (Baba's and MrG's came with the second), and
+  MrG's head shows its wound at once, the spare shot now before it comes off (`cut_gore.cpp`; mutant `latewound`).
+- "missing their belly shadow": the shadow is the creature's own parts in black; the generated belly between them now too (`view.cpp`;
+  `HOTD_BELLY_SHADOW_OFF=1` as before). No creature of the game has a wound for the belly itself (part class 9: no replacement
+  model but type 4's).
+- "their body flickers after dying" (with Bodies Stay): in the frame its task ends the game draws the body once more, before Syndy's
+  and Disiprin's falls are fitted, beside the kept one. Ours alone (`bodies_stay.cpp`; HOTD_BODIES_TRACE `twice`, `HOTD_BODIES_TWICE=1`
+  as before).
+
+**Syndy's walk before (hordepub, user 2026-11-09: "Syndy's animation when she is approaching the player looks wrong"):** with
 Neil's list (the plain zombies' row 0xC6B00) she walked MO_z_a_walk7a, a shamble with the arms swinging free, so the long
 mallet in her hand (her `bagbag` parts) flailed at her hip with every step (at her type's scale 1.2, 0x118060: she covers
 1.2x Neil's distance on the same cycle, as her body is 1.2x). Her only motion of her own, MO_synd_demo (452), is a
@@ -409,7 +692,8 @@ Neil, Cyril, Samson, Harris, Gilmore, Bentley, Kageo, Bourbon, Robert, Burner, t
 a flat silvery copy of herself where every other creature casts a dark shadow. That is the original code's own path
 (the arcade would draw her so too, but never spawns her: nothing to compare in MAME). Her part tree has the same 17
 roles in the same order as theirs, so Survival now gives her her donor Neil's word (the zombies' table) with the other
-borrowed words: the same shadow models, opacity and floor projection as the others, posed by her own skeleton. Her
+borrowed words: the same shadow models, opacity and floor projection as the others, posed by her own skeleton. (Since 2026-12-29 all seven
+cut creatures cast their own parts in black instead: `src/game/own_shadow.cpp`.) Her
 mallet (drawn by her part hook, not a part) has no shadow, as Gilmore's hammer has none. Of the other types without a
 table, only the Hangedman's Chapter 1 copy (55, carrying Sophie off) draws a shadow pass (a trace of every shadow
 model drawn, per type: Chapters 1-4 with `--strict --default-route`, and `--survival-test 10`): the original's own
@@ -431,7 +715,7 @@ The original's fixed tables that bound how many creatures can be in play, read f
 | Attackers list | `attack_users` 0x53E1C0 | 13 (checked: `attacker_list_add` stops at 13) | | unchanged |
 | Depth list | `depth_list` 0x541470..0x542070, 12-byte entries | 256 | not checked when added | unchanged (24 creatures + the room's props are far below 256) |
 | Shot candidates | `shot_candidates` 0x53F070..0x541470, 0x24 bytes | 256 | not checked | unchanged (only parts the ray crosses are added: 24 creatures in one line would be needed) |
-| Task / object memory | the heap 0x543B00..0x5FFFF8 (0x2F13B words); each creature 0x3C8 + its parts (0xD8 each) and pose buffers | ~750 KB | "memory allocation error" and a hang when full | unchanged; 24 creatures + corpses fit (the stress run below) |
+| Task / object memory | the heap 0x543B00..0x5FFFF8 (0x2F13B words); each creature 0x3C8 + its parts (0xD8 each) and pose buffers | ~750 KB | "memory allocation error" and a hang when full; each freed body loses its +0xE4 pose block (`body_free_parts` 0x39030 frees 4 of `body_init`'s 5), cleared by the chapter's heap reset | 24 creatures + corpses fit (the stress run below); the lost block is freed (`Game::freeBlendTo`, survcrash 2026-12-18: ~1000 lost blocks split the heap until round ~26 crashed in every arena) |
 | Creatures at once | Survival's own cap | | the scripts send 2-6 | **24** by default (`--survival-cap`, at most 64; the body slots follow it) |
 
 Stress run (`HOTD_SURVIVAL_START_WAVE=20 --survival-test 23`, and 25 waves from wave 1 in all four arenas): 24 creatures

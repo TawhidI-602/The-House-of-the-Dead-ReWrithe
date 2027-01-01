@@ -75,6 +75,7 @@ public:
     explicit TtfText(std::vector<const TtfFont*> fonts) : fonts_(std::move(fonts)) {}
     bool empty() const { return fonts_.empty() || !fonts_[0]->loaded(); }
     const TtfFont& primary() const { return *fonts_[0]; }
+    const std::vector<const TtfFont*>& fonts() const { return fonts_; }   // (subfont: a mod's font put before them)
     // the font with the character (the first one when none has it) and its glyph
     const TtfFont& pick(uint32_t cp, int& gid) const
     {

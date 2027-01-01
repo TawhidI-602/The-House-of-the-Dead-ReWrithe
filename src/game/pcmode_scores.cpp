@@ -1,6 +1,8 @@
 // PC Mode's high-score table (pcmode_scores.h). From THOTD.EXE: the defaults (table 1 at 0x5CDC74), FUN_0042593c,
 // InsertScore 0x425798 / FUN_0042556c, mode67_ranking_pc 0x44D0C4. UNVERIFIED (teaser).
+#include "util/save_file.h"
 #include "game/pcmode_scores.h"
+#include "port/zombie_chars.h"
 #include "util/utf8.h"
 
 #include <algorithm>
@@ -37,7 +39,7 @@ bool PcModeScores::load(const std::string& path)
             r.name.clear();
         std::replace(r.name.begin(), r.name.end(), '_', ' ');   // (a space in a name is kept as '_')
         r.name = util::utf8Head(r.name, 15);
-        r.ch = std::clamp(r.ch, 0, 19);   // (pmextra: the Extra Characters 7..19, port::Game::kPmCharCount)
+        if (!port::zp::isMore(r.ch)) r.ch = std::clamp(r.ch, 0, port::zp::kLastChar);   // (pmextra: the Extra Characters 7..19, port::Game::kPmCharCount)
         r.stage = std::clamp(r.stage, 0, 3);
         r.score = std::clamp(r.score, 0, 99999999);
         t.rows[n++] = r;
@@ -48,15 +50,13 @@ bool PcModeScores::load(const std::string& path)
 
 bool PcModeScores::save(const std::string& path) const
 {
-    std::ofstream f(path, std::ios::trunc);
-    if (!f)
-        return false;
+    std::ostringstream f;
     for (const Row& r : rows) {
         std::string n = r.name;
         std::replace(n.begin(), n.end(), ' ', '_');
         f << r.score << ' ' << r.ch << ' ' << r.stage << ' ' << (n.empty() ? "_" : n) << '\n';
     }
-    return bool(f);
+    return util::writeSaveFile(path, f.str());
 }
 
 bool PcModeScores::isHigh(int score, const std::vector<int>& others) const

@@ -13,7 +13,7 @@
 // the rest: the creatures walk to the attack places, attack, take hits and die as everywhere else. The rounds: a
 // count, a cap of creatures at once, a spawn interval, hit points, a share of runners and a mix that rise with the
 // round; every 5th round a special one; a break between rounds (the shop: signs shot to buy). The game ends when every
-// player is out (no continue, as Boss Mode); its points and round go into the Survival table (survival_scores.txt).
+// player is out (no continue, as Boss Mode); its points and round go into the Survival table (game/survival_scores.h).
 //
 // Normal play is unchanged: every Survival hook in the logic (Game::evt_spawned, Game::survivalRounds,
 // Game::survivalScoring, the runtime's event task case, the input's gun, the creature limits) does nothing while
@@ -21,9 +21,11 @@
 #pragma once
 
 #include "game/engage.h"
+#include "game/survival_scores.h"   // the Survival table
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -46,7 +48,7 @@ struct SurvivalArena {
     int chapter;            // 0-based
     int event;              // the event the game starts at (its section 1, as a chapter start)
     int waitSkip;           // the arena is the (waitSkip + 1)-th creature wait of the lead-in
-    std::vector<int> types; // the chapter's own standard creature types (kind 0 records of that chapter), weakest first
+    std::vector<int> types; // the normal rounds' types, weakest first (the public arenas: survival_walkers.h; a custom one: its own)
     // arenas (2026-11-05): the room's entrances (world x, floor y, z): doors, corridors, stairs, the far end, each on the
     // room's floor with a clear walk to the camera (checked against the stage's walls: docs/survival.md "Arenas"); the
     // creatures come from these. Empty: the places the lead-in captured (the old rule)
@@ -67,8 +69,27 @@ struct SurvivalArena {
     // the game camera's stop held at this eye (x, y, z) looking at this point (all 0: the stop's own): the turn
     // toward the attackers and back as everywhere, from this view
     std::array<float, 6> view{};
+    // arena2b (user 2026-12-17, the dining hall: "the player in the middle, the zombies walk from the left side of the
+    // table or the right side or both"): per door (same order), a lane. The creatures walk straight lines, so a creature
+    // of a lane first goes to (viaX, viaZ), kept on the floor band zLo..zHi (the aisle beside the table), and only from
+    // there on straight to the player. Empty: no lanes (every other arena)
+    struct Lane { float viaX, viaZ, zLo, zHi; };
+    std::vector<Lane> lanes;
+    // survmenu (user 2026-12-17: Survival > Chapter > map name): the name under its chapter's page (a key, translated), and
+    // whether a player's arena mod (type = arena: docs/modding.md "Custom Survival arenas") made it; the built-ins come first,
+    // in chapter order, the custom ones after them
+    const char* shortName = "";
+    bool custom = false;
+    int heavy = 0;          // the walkers' tilt to the tougher ones (survivalWalkerWeight)
+    int oneHitWeight = 8;   // .. and the one-hit groups' weight
 };
 const std::vector<SurvivalArena>& survivalArenas();
+// the arenas of the arena mods that are on (each mod folder's mod.ini [arena]); replaces the earlier custom ones. Returns
+// the messages of the arenas it left out (one a line)
+std::string survivalSetCustomArenas(const std::vector<std::string>& modDirs);
+// the arenas of a chapter page: chapter 1-4, 0 = the Custom tab; their indexes into survivalArenas(), in order
+std::vector<int> survivalArenasOfChapter(int chapter);
+std::vector<SurvivalArena>& survivalArenaStore();   // (survival.cpp: the table survival_custom.cpp adds the custom arenas to)
 int survivalArenaParse(const std::string& v);   // a key, an old key or a number (1-based); -1 none
 
 // a cut creature brought back (docs/survival.md "Cut creatures"): its type, its look and how it moves
@@ -79,8 +100,10 @@ struct SurvivalCut {
     int donor;              // 0: its own motion list (the ROM has one); else the type whose motion list it borrows
     int life;               // hit points (its nearest relative's)
     int action = 0;         // its set-up (the row of its list it walks with: hordepub, Syndy 1, Cyril's axe set)
+    int fights = 0;         // whose attacks it has (0: the donor's): Syndy Gilmore's, he has a hammer too (his hit reactions hold it in both hands: from them her arms went through her on the way back to her walk)
 };
 const std::vector<SurvivalCut>& survivalCuts();
+constexpr int kLubinType = 39, kDrakeType = 37;
 void survivalCutTables(Runtime& rt);   // the cut creatures' borrowed tables (survival.cpp)
 
 class SurvivalMode {
@@ -100,12 +123,46 @@ public:
     // survdogs (user 2026-11-10: "add dog rounds to survival for every 7-8 waves"; Max Ammo "only dog rounds"): every
     // 7th or 8th round only the game's own Kenfis dogs (kind 97, Chapter 1's records), cleared: Max Ammo (docs/survival.md
     // "Dog rounds"). The next one's round is drawn from its own stream (dogRng_), so the other rounds' draws are as before
-    static constexpr int kDogs = 3;
+    // survplay (user 2026-12-17: "turn the dog rounds into Special Rounds"): the same every 7th or 8th round, each time one
+    // small creature type, in turn: the dogs, Ebitan C (type 46, the waterway creature), the small zombies (Neopetit, types 41-43)
+    static constexpr int kDogs = 3, kSlug = 6, kMonkey = 7, kBat = 8, kAxe = 9, kHarris = 10, kFalling = 11, kKinds = 7;   // (kKinds: the special rounds drawn from)
+    // survival2 (user 2026-12-22): the special round's kind, 0 .. kKinds - 1, drawn from a stream of its own, never the
+    // one before (`last`; -1: none yet)
+    static int specialCount(int nth, int players);   // the nth special round's enemies: 10 .. 15
+    static int nextKind(uint32_t& rng, int last, int kinds)
+    {
+        rng = rng * 1103515245u + 12345u;
+        const int r = int((rng >> 16) & 0x7FFF);
+        return last < 0 ? r % kinds : (last + 1 + r % (kinds - 1)) % kinds;
+    }
+    uint32_t kindRng_ = 0;
+    int lastKind = -1;
     int dogWave = 0;                // the next dogs' round (7 or 8, then 7 or 8 after each)
     int dogRounds = 0;              // dogs' rounds begun
     int dogSpawned = 0, dogKilled = 0, dogStalled = 0;   // dogs made / killed / ended by the stall guard (testing line)
+    int monkeySpawned = 0, batSpawned = 0, axeSpawned = 0;
+    static constexpr int kAxePoints = 100;   // survival2: the bonus for an axe shot out of the air
+    int swingSpawned = 0;   // Harris made (their records' ring)
+    int grouped = 0;   // the groups' extra creatures (testing line)
+    int axesShot = 0;          // survspecial: monkeys made (their records' ring)
     int refills = 0;                // Max Ammo given (a seat each)
     bool dogs() const { return special == kDogs; }
+    bool slugs() const { return special == kSlug; }       // survspecial: the real slugs (kind 141)
+    bool bats() const { return special == kBat; }          // survival2: the bats (kind 68)
+    bool fallRound() const { return special == kFalling; }   // the falling Ebitans (kind 135, survival_fall.cpp)
+    int fallSpawned = 0;
+    int fallGap = 0, fallDropped = 0;   // the falling round: frames to the next being made; how many have this round
+    bool axeWaits = false;   // (the axe round: no free place for a thrower this time)
+    int fallRounds = 0;  // the falling rounds so far: the first one is gentler
+    int fallGroup = 0;   // .. how many of the group now falling are still to be made
+    static constexpr int kFallGroup = 3;   // (they fall in twos and threes, as the story's: user 2026-12-27)
+    static constexpr int kFallLife = 60;   // (the story's own hit points, every round: one or two shots, user 2026-12-27)
+    static constexpr uint32_t kFallEyeRec = 0x7E3F00;   // (the falling round's look point with no body: after the Murrers' records)
+    bool harrisRound() const { return special == kHarris; }   // Harris and his iron ball (kind 32 kit 4)
+    bool axes() const { return special == kAxe; }          // survival2: the axe throwers (kind 32, type 29)
+    bool monkeys() const { return special == kMonkey; }   // survspecial: the agile monkeys (kind 70)
+    bool oneHit() const { return slugs(); }               // (the shorter gap, the larger cap)
+    bool specialRound() const { return special >= kDogs; }
     int toSpawn = 0;                // this round's creatures still to come
     int waveTotal = 0;              // this round's count
     int spawnTimer = 0;             // frames to the next spawn
@@ -119,6 +176,12 @@ public:
     int peakAlive = 0;              // the most creatures alive at once (enemy_count)
     int peakBodies = 0;             // the most body slots taken at once (creatures and their corpses)
     int alive = 0;                  // creatures alive now
+    // the HUD's LEFT: the round's creatures still to be killed (to come, and made and not yet down). Not `alive` (the
+    // game's enemy_count): thrown axes and the like are counted there, and it went up again
+    int left = 0;
+    struct Planned { int type; bool cut; };
+    std::vector<Planned> plan;      // a normal round's creatures to come, drawn at its start: the groups' extras are in LEFT
+    void countLeft(const Runtime& rt);
     int score = 0;                  // the points earned by every player (at the end)
     bool smgOn = false;             // any seat holds the SMG
     bool justFinished = false;      // the game ended this frame (the host files the score)
@@ -188,6 +251,7 @@ public:
     void gunInput(Runtime& rt, int p, bool& trigger, bool onScreen, bool held, float x, float y);
     // enemy_part_hits' report (Game::survival_hits): the points
     void hits(Runtime& rt, uint32_t obj, uint32_t seats, int killer, uint32_t headSeats);
+    bool immune(const Runtime& rt, uint32_t obj) const;   // an axe thrower: shots do nothing to him
 
     // (survfix2, the balance runs: the points every seat had earned / still had when the round was cleared)
     struct WaveStat { int wave = 0, count = 0, cut = 0, peak = 0, special = 0, earned = 0, banked = 0, hurt = 0; uint64_t start = 0, end = 0; };   // (hurt: lives lost)
@@ -198,7 +262,7 @@ public:
     long long ttkFrames[8] = {};
     int ttkKills[8] = {};
     std::vector<WaveStat> stats;    // one per round begun (end 0: not cleared)
-    struct Point { float pos[3]; int32_t ang[3]; uint32_t flags; int kind; int type; };
+    struct Point { float pos[3]; int32_t ang[3]; uint32_t flags; int kind; int type; int lane = -1; };
     std::vector<Point> points;      // the arena's spawn points (the lead-in's captured creatures)
     std::vector<Point> section;     // captured in the lead-in since the last creature wait
     // survmaps: the arena's entry records (SurvivalArena::entryKind: the story's own records, ENTBE's), each's type
@@ -206,7 +270,11 @@ public:
     struct Entry { uint32_t rec = 0; int type = 0; uint64_t freeAt = 0; };
     std::vector<Entry> entries;
     int entrySpawned = 0;           // spawns that came by an entry record
-    struct Mine { uint32_t task = 0, serial = 0; uint64_t born = 0; int type = 0; bool cut = false; bool dog = false; };
+    struct Mine { uint32_t task = 0, serial = 0; uint64_t born = 0; int type = 0; bool cut = false; bool dog = false; int lane = -1; bool viaDone = false; float last[2] = {0, 0}; bool haveLast = false; float hold[2] = {0, 0}; int held = 0; float aim[2] = {0, 0}; bool lived = false, gone = false; int place = -1; };
+    int sideSpawned[2] = {};        // arena2b: spawns by side of the table (left, right), in arenas with lanes
+    int sideWave[2] = {};           // the same for the round under way (pickPoint: both aisles every round)
+    std::map<int, int> waveTypes;   // the round under way: creatures made by type (the log line at its end)
+    int laneClamps = 0;             // .. times a creature of a lane was held back on its aisle (testing)
     std::vector<Mine> mine;         // Survival's creatures made this game (task, its serial: alive while it matches)
     EngageWatch engage;             // survfix: the ones that will never attack are sent away (game/engage.h)
     int retiredN = 0;               // .. how many (not kills; the round does not wait for them)
@@ -257,27 +325,37 @@ private:
     void startWave(Runtime& rt);
     void testIdleFrame(Runtime& rt);
     void spawnOne(Runtime& rt);
+    void spawnFaller(Runtime& rt);
+    void holdFallers(Runtime& rt);
+    void hangFallers(Runtime& rt);
+    bool fallerLives(const Runtime& rt, const Mine& m) const;
+    int fallPlaces(const Runtime& rt) const;
+public:
+    void traceFallers(Runtime& rt) const;
+private:
+    static void cameraOn(Runtime& rt, uint32_t task, const float p[3]);   // the camera looks at an attack place's holder
+    void spawnHarris(Runtime& rt);   // his round's next one
+    void spawnSwinger(Runtime& rt, const Point& p, const float pos[3], int type, int life);   // Harris
+    int pickPoint();                // the spawn point of the next creature: at random; an arena with lanes: by the round's sides (left, right or both)
+    void steerLanes(Runtime& rt);  // arena2b: the creatures of a lane walk its aisle to its via place, then straight on
+    void slowRunners(Runtime& rt);  // survplay: the runners make 3/4 of their dash steps
+    void holdSwingers(Runtime& rt); // Harris swings and throws where he stopped
+    void holdLook(Runtime& rt);     // the axe round: the camera stays on the middle of the arena (user 2026-12-27)
     bool spawnEntry(Runtime& rt, int life);   // survmaps: a copy by an entry record (false: none free)
     uint32_t dogRng_ = 0;           // survdogs: the dogs' rounds' own stream (which round)
     int dogNext() { dogRng_ = dogRng_ * 1103515245u + 12345u; return 7 + int((dogRng_ >> 16) & 1); }
     void spawnDog(Runtime& rt);     // survdogs: a dog by a copy of one of the story's records at a spawn point
+    void spawnSlug(Runtime& rt);    // survspecial: a slug (kind 141) crawling from a spawn point to the camera, leaping at it
+    void spawnBat(Runtime& rt);     // survival2: a bat (kind 68) circling in the air, diving at a player
+    void spawnThrower(Runtime& rt); // survival2: an axe thrower standing and throwing
+    void spawnAgile(Runtime& rt, int type, int life);   // .. one of the agile ones (kind 70)
+    void spawnMonkey(Runtime& rt);  // survspecial: a monkey (kind 70, set-up 6) jumping in from a spawn point
     int pickType(const Runtime& rt, bool& cut);
     void countMine(Runtime& rt);
     void seats(Runtime& rt);        // each frame: lives at the start, the weapons flag, the score, the shop's models
     void goOut(Runtime& rt, int p); // survrevive: seat p out until the next round (no CONTINUE?)
     void comeBack(Runtime& rt, int p);   // .. and back at the next round's start
     void say(const std::string& s, int frames, Tone tone = Alert) { banner = s; bannerFrames = frames; bannerTone = tone; }
-};
-
-// the Survival table (survival_scores.txt in the settings folder): ten rows of points, round, arena and name
-struct SurvivalScores {
-    struct Row { std::string name; int score = 0, wave = 0, arena = 0; };
-    Row rows[10];
-    SurvivalScores();
-    bool load(const std::string& path);
-    bool save(const std::string& path) const;
-    bool isHigh(int score) const;
-    int insert(const Row& r);   // its rank (0-based) or -1
 };
 
 } // namespace hotd::game

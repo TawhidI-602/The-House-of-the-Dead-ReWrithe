@@ -37,6 +37,8 @@ void Runtime::game_ending_finish()
 {
     if (log)
         log("the ending is over");
+    if (onEndingOver)   // (unlocks.h: the game cleared once)
+        onEndingOver();
     game_ending_rank();
 }
 

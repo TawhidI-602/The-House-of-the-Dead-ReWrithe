@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <map>
 
 namespace hotd::game {
@@ -59,6 +61,15 @@ std::vector<CustomSight> findCustomSights(const std::vector<std::string>& dirs)
         for (const auto& e : fs::directory_iterator(dir, ec))
             if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".png")
                 png[lower(e.path().filename().string())] = e.path();
+        int lines = 1080;   // h2front: sight.ini
+        bool recolor = false;
+        if (std::ifstream ini(dir / "sight.ini"); ini)
+            for (std::string l; std::getline(ini, l);) {
+                int v = 0;
+                if (std::sscanf(lower(l).c_str(), " lines = %d", &v) == 1 && v >= 240 && v <= 2160) lines = v;
+                char w[8] = {};
+                if (std::sscanf(lower(l).c_str(), " recolor = %7s", w) == 1) recolor = std::string(w) == "on" || std::string(w) == "1";
+            }
         std::vector<CustomSight> out;
         if (auto it = png.find("crosshair.png"); it != png.end())
             out.push_back({name, it->second.string(), "", true});
@@ -68,7 +79,7 @@ std::vector<CustomSight> findCustomSights(const std::vector<std::string>& dirs)
             for (const auto& [fn, path] : png)
                 if (fn != "crosshair.png" && fn != "p1.png" && fn != "p2.png")
                     out.push_back({path.stem().string(), path.string(), "", true});
-        for (auto& c : out) found.emplace(lower(c.name), c);
+        for (auto& c : out) c.lines = lines, c.recolor = recolor, found.emplace(lower(c.name), c);
     };
     for (const std::string& d : dirs) {
         if (d.empty() || !fs::is_directory(d, ec))

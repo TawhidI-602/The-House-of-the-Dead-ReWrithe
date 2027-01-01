@@ -30,7 +30,7 @@ private:
     game::Runtime::GunInput gun_[4];   // (4: the 4-seat game, docs/coop4.md phase 7)
     int seats4_ = 0;
     game::Runtime::SeatNotice seatNotice_[2];
-    uint32_t inputFrames_ = 0, shotsIn_[4] = {}, reloadsIn_[4] = {}, startsIn_[4] = {};
+    uint32_t inputFrames_ = 0, shotsIn_[4] = {}, shotsFired_[4] = {}, reloadsIn_[4] = {}, startsIn_[4] = {};
     uint64_t frameCount_ = 0;
     bool startRequest_[4] = {}, gameOverDone_ = false, chapterDone_ = false, attract_ = false, titleFlow_ = false;
     int chapterChanged_ = -1, textureArea_ = -1, whiteFade_ = -1, paletteWhite__ = -1, nameKey__ = 0, letterbox_ = 0;

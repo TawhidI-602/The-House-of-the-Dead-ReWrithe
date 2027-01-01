@@ -442,18 +442,4 @@ std::string findProgram(const std::string& name) {
 }
 #endif
 
-void dialogFrame(void* hwnd, bool on)
-{
-#ifdef _WIN32
-    HWND h = static_cast<HWND>(hwnd);
-    if (!h) return;
-    LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
-    st = on ? st & ~LONG_PTR(WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME) : st | LONG_PTR(WS_MINIMIZEBOX);
-    SetWindowLongPtrW(h, GWL_STYLE, st);
-    SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-#else
-    (void)hwnd, (void)on;
-#endif
-}
-
 }  // namespace winshell

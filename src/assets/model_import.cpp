@@ -1,5 +1,6 @@
 // Model packs: the glTF 2.0 reader (our own; the format: Khronos' glTF 2.0 specification). See model_import.h.
 #include "assets/model_import.h"
+#include "assets/mod_log.h"
 
 #include "util/png_read.h"
 
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -18,9 +20,18 @@ namespace fs = std::filesystem;
 
 namespace hotd {
 
+std::string importName(std::string name)
+{
+#if !defined(_WIN32)
+    for (char& c : name)
+        if (c == '\\') c = '/';
+#endif
+    return name;
+}
+
 std::string importInsideDir(const std::string& dir, const std::string& name)
 {
-    const fs::path n = fs::path(name);
+    const fs::path n = fs::path(importName(name));
     if (name.empty() || n.has_root_name() || n.has_root_directory())
         return std::string();
     for (const fs::path& part : n)
@@ -266,7 +277,7 @@ struct Gltf {
         if (!a || index < 0) return fail("bad accessor " + std::to_string(index));
         if (a->get("sparse")) return fail("sparse accessors are not supported");
         const std::string type = a->strOr("type");
-        const int comps = type == "SCALAR" ? 1 : type == "VEC2" ? 2 : type == "VEC3" ? 3 : type == "VEC4" ? 4 : 0;
+        const int comps = type == "SCALAR" ? 1 : type == "VEC2" ? 2 : type == "VEC3" ? 3 : type == "VEC4" ? 4 : type == "MAT4" ? 16 : 0;   // (MAT4: rigswap's inverse bind matrices)
         if (!comps || comps < wantComps) return fail("accessor " + std::to_string(index) + ": type " + type);
         const int ct = a->intOr("componentType", 0);
         const int size = ct == 5120 || ct == 5121 ? 1 : ct == 5122 || ct == 5123 ? 2 : ct == 5125 || ct == 5126 ? 4 : 0;
@@ -366,7 +377,38 @@ M4 nodeMatrix(const Json& n)
 
 } // namespace
 
-bool readGltf(const std::string& path, ImportModel& out, std::string& err)
+namespace {
+
+// rigswap: a 4 x 4 inverse (column-major; general, by cofactors). False: singular
+bool invert4(const M4& m, M4& o)
+{
+    const float* a = m.data();
+    float inv[16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    const float det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (!std::isfinite(det) || std::abs(det) < 1e-12f) return false;
+    for (int i = 0; i < 16; ++i) o[size_t(i)] = inv[i] / det;
+    return true;
+}
+
+} // namespace
+
+bool readGltf(const std::string& path, ImportModel& out, std::string& err, bool wantSkin)
 {
     std::vector<uint8_t> file;
     if (!readModelBytes(path, file, err)) return false;
@@ -418,6 +460,22 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
         ImportMaterial im;
         im.name = mj ? mj->strOr("name") : std::string();
         if (im.name.empty()) im.name = "material" + std::to_string(m);
+        if (mj) {   // srclook: alphaMode (OPAQUE / MASK / BLEND) and alphaCutoff (default 0.5)
+            const std::string am = mj->strOr("alphaMode");
+            im.alphaMode = am == "BLEND" ? kAlphaBlend : am == "MASK" ? kAlphaMask : am == "OPAQUE" ? kAlphaOpaque : -1;
+            im.alphaCutoff = std::clamp(float(mj->numOr("alphaCutoff", 0.5)), 0.0f, 1.0f);
+            // rigfix (additive): glTF has no additive mode: a material whose extras say "blend" (or the HOTD2 converter's
+            // "hotd2_blend") = "add" is drawn added onto what is behind it (glows, visors)
+            if (const Json* ex = mj->get("extras")) {
+                auto low = [](std::string s) { for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c))); return s; };
+                im.additive = low(ex->strOr("blend")) == "add" || low(ex->strOr("hotd2_blend")) == "add";
+                im.bloodShape = low(ex->strOr("blood")) == "shape";   // fxanim
+                im.bloodWound = low(ex->strOr("blood")) == "wound";   // h2look
+                const std::string cr = low(ex->strOr("creator"));
+                im.creator = cr == "cloth" ? ImportMaterial::kCloth : cr == "skin" ? ImportMaterial::kSkin : cr == "texels" ? ImportMaterial::kTexels : ImportMaterial::kKeep;
+                im.bloodMark = low(ex->strOr("blood")) == "mark";     // blood marks (game/blood_marks.h)
+            }
+        }
         const Json* pbr = mj ? mj->get("pbrMetallicRoughness") : nullptr;
         if (const Json* f = pbr ? pbr->get("baseColorFactor") : nullptr; f && f->arr.size() >= 3)
             for (int c = 0; c < 3; ++c) im.kd[c] = float(f->arr[size_t(c)].num);
@@ -432,7 +490,7 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
                     if (uri[i] == '%' && i + 2 < uri.size()) { name += char(std::strtoul(uri.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
                     else name += uri[i];
                 im.picture = importInsideDir(g.dir, name);
-                if (im.picture.empty()) std::fprintf(stderr, "mods: %s: image %s outside the mod's folder (ignored)\n", path.c_str(), uri.c_str());
+                if (im.picture.empty()) modlog::warn("mods: %s: image %s outside the mod's folder (ignored)\n", path.c_str(), uri.c_str());
             } else {
                 std::vector<uint8_t> bytes;
                 std::string e;
@@ -449,9 +507,24 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
                                          pic->width, pic->height, pic->rgba, e))
                     im.image = pic;
                 else
-                    std::fprintf(stderr, "mods: %s: material %s: its picture is not a readable PNG (%s%s): its colour is used\n", path.c_str(),
+                    modlog::warn("mods: %s: material %s: its picture is not a readable PNG (%s%s): its colour is used\n", path.c_str(),
                                  im.name.c_str(), mime.c_str(), e.empty() ? "" : (", " + e).c_str());
             }
+        }
+        // a see-through material without a picture (HOTD2's plain plates, alpha in baseColorFactor): the alpha was lost and
+        // they drew solid (user 12-27: Franklin's lilac patches). A small picture of its color and alpha: blended as
+        // any soft picture
+        if (const Json* f = pbr ? pbr->get("baseColorFactor") : nullptr;
+            // (or a plain piece the Creator colors, Dr. Curien's loose strands: drawn as every other hair; user 2026-12-29)
+            !img && !im.image && f && f->arr.size() >= 4 && ((im.alphaMode == kAlphaBlend && f->arr[3].num < 0.999) || im.creator == ImportMaterial::kCloth)) {
+            auto pic = std::make_shared<ReplImage>();
+            pic->width = pic->height = 4;
+            for (int i = 0; i < 16; ++i) {
+                for (int c = 0; c < 3; ++c) pic->rgba.push_back(uint8_t(std::clamp(im.kd[c], 0.0f, 1.0f) * 255.0f + 0.5f));
+                pic->rgba.push_back(uint8_t(std::clamp(f->arr[3].num, 0.0, 1.0) * 255.0 + 0.5));
+            }
+            im.image = pic;
+            im.kd[0] = im.kd[1] = im.kd[2] = 1;
         }
         const int idx = int(out.mats.size());
         out.mats.push_back(std::move(im));
@@ -474,6 +547,106 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
         for (int i = 0; i < int(nodes->arr.size()); ++i)
             if (!held.count(i)) roots.push_back(i);
     }
+    // rigswap: the skins' joints (merged by node), their rest matrices and joint parents; the animations
+    std::shared_ptr<ImportSkin> sk;
+    std::vector<int> parentOf, jointOfNode;
+    std::vector<M4> worldOf;
+    if (wantSkin && nodes && g.j.get("skins") && !g.j.get("skins")->arr.empty()) {
+        const size_t nn = nodes->arr.size();
+        parentOf.assign(nn, -1);
+        jointOfNode.assign(nn, -1);
+        worldOf.assign(nn, M4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+        for (size_t i = 0; i < nn; ++i)
+            if (const Json* ch = nodes->arr[i].get("children"))
+                for (const Json& c : ch->arr)
+                    if (c.num >= 0 && size_t(c.num) < nn && size_t(c.num) != i) parentOf[size_t(c.num)] = int(i);
+        std::vector<char> done(nn, 0);
+        std::function<const M4&(int, int)> world = [&](int n, int depth) -> const M4& {
+            if (!done[size_t(n)]) {
+                done[size_t(n)] = 1;
+                const M4 own = nodeMatrix(nodes->arr[size_t(n)]);
+                worldOf[size_t(n)] = parentOf[size_t(n)] >= 0 && depth < 256 ? mul(world(parentOf[size_t(n)], depth + 1), own) : own;
+            }
+            return worldOf[size_t(n)];
+        };
+        sk = std::make_shared<ImportSkin>();
+        for (const Json& s : g.j.get("skins")->arr) {
+            const Json* js = s.get("joints");
+            if (!js) continue;
+            std::vector<float> ibm;
+            size_t nibm = 0;
+            if (s.get("inverseBindMatrices") && !g.accessor(s.intOr("inverseBindMatrices", -1), 16, ibm, nibm)) { err = g.err; return false; }
+            for (size_t k = 0; k < js->arr.size(); ++k) {
+                const int n = int(js->arr[k].num);
+                if (n < 0 || size_t(n) >= nn) { err = path + ": skin joint " + std::to_string(n) + " is not a node"; return false; }
+                if (jointOfNode[size_t(n)] >= 0) continue;
+                if (sk->joints.size() >= 1024) { err = path + ": more than 1024 joints"; return false; }
+                ImportSkin::Joint jt;
+                jt.node = n;
+                jt.name = nodes->arr[size_t(n)].strOr("name");
+                if (jt.name.empty()) jt.name = "node" + std::to_string(n);
+                M4 rest = world(n, 0);
+                if (k < nibm) {
+                    M4 inv;
+                    std::copy(ibm.begin() + std::ptrdiff_t(k * 16), ibm.begin() + std::ptrdiff_t(k * 16 + 16), inv.begin());
+                    if (!invert4(inv, rest)) { err = path + ": joint " + jt.name + ": its inverse bind matrix cannot be inverted"; return false; }
+                }
+                std::copy(rest.begin(), rest.end(), jt.rest);
+                const M4 loc = nodeMatrix(nodes->arr[size_t(n)]);
+                std::copy(loc.begin(), loc.end(), jt.local);
+                jointOfNode[size_t(n)] = int(sk->joints.size());
+                sk->joints.push_back(jt);
+            }
+        }
+        for (ImportSkin::Joint& jt : sk->joints)
+            for (int p = parentOf[size_t(jt.node)], d = 0; p >= 0 && d < 1024; p = parentOf[size_t(p)], ++d)
+                if (jointOfNode[size_t(p)] >= 0) { jt.parent = jointOfNode[size_t(p)]; break; }
+        // the animations: the joints' channels (rotation / translation / scale; morph weights left out)
+        if (const Json* an = g.j.get("animations"))
+            for (size_t a = 0; a < an->arr.size(); ++a) {
+                const Json& aj = an->arr[a];
+                ImportSkin::Clip clip;
+                clip.name = aj.strOr("name");
+                if (clip.name.empty()) clip.name = "clip" + std::to_string(a);
+                const Json* chs = aj.get("channels");
+                const Json* sms = aj.get("samplers");
+                if (!chs || !sms) continue;
+                for (const Json& c : chs->arr) {
+                    const Json* tg = c.get("target");
+                    const Json* sm = sms->at(size_t(c.intOr("sampler", -1)));
+                    if (!tg || !sm) continue;
+                    const int n = tg->intOr("node", -1);
+                    const std::string pth = tg->strOr("path");
+                    if (n < 0 || size_t(n) >= nn || jointOfNode[size_t(n)] < 0) continue;
+                    ImportSkin::Channel ch;
+                    ch.joint = jointOfNode[size_t(n)];
+                    ch.path = pth == "rotation" ? 0 : pth == "translation" ? 1 : pth == "scale" ? 2 : -1;
+                    if (ch.path < 0) continue;
+                    const std::string interp = sm->strOr("interpolation");
+                    ch.step = interp == "STEP";
+                    size_t nt = 0, nv = 0;
+                    const int comps = ch.path == 0 ? 4 : 3;
+                    if (!g.accessor(sm->intOr("input", -1), 1, ch.times, nt) || !g.accessor(sm->intOr("output", -1), comps, ch.values, nv)) { err = g.err; return false; }
+                    if (interp == "CUBICSPLINE" && nv == nt * 3) {   // (in-tangent, value, out-tangent: the values alone)
+                        std::vector<float> v(nt * size_t(comps));
+                        for (size_t i = 0; i < nt; ++i)
+                            for (int k = 0; k < comps; ++k) v[i * size_t(comps) + size_t(k)] = ch.values[(i * 3 + 1) * size_t(comps) + size_t(k)];
+                        ch.values.swap(v);
+                        nv = nt;
+                    }
+                    if (nt == 0 || nv != nt) continue;
+                    clip.length = std::max(clip.length, ch.times.back());
+                    clip.channels.push_back(std::move(ch));
+                }
+                if (!clip.channels.empty()) sk->clips.push_back(std::move(clip));
+            }
+    }
+    // the joint an unskinned mesh node follows (its nearest joint ancestor; else the first joint)
+    auto jointAbove = [&](int n) {
+        for (int p = n, d = 0; p >= 0 && d < 1024; p = parentOf[size_t(p)], ++d)
+            if (jointOfNode[size_t(p)] >= 0) return jointOfNode[size_t(p)];
+        return 0;
+    };
     bool skinned = false;
     std::vector<std::pair<int, M4>> stack;
     for (int r : roots) stack.push_back({r, M4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}});
@@ -505,6 +678,21 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
             if (!g.accessor(at->intOr("POSITION", -1), 3, pos, np)) { err = g.err; return false; }
             if (at->get("TEXCOORD_0") && !g.accessor(at->intOr("TEXCOORD_0", -1), 2, uv, nt)) { err = g.err; return false; }
             if (nt && nt != np) { err = path + ": TEXCOORD_0 and POSITION differ in count"; return false; }
+            // modelfit: the corners' normals (smooth shading); a count that differs from POSITION's: the faces' own
+            std::vector<float> nrm;
+            size_t nn = 0;
+            if (at->get("NORMAL") && !g.accessor(at->intOr("NORMAL", -1), 3, nrm, nn)) { err = g.err; return false; }
+            if (nn != np) nn = 0;
+            // normals turn with the node by the inverse transpose of its 3 x 3 (its cofactors: their scale is normalized away)
+            float nm[9];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) {
+                    auto e = [&](int i, int j) { return mm[size_t(j * 4 + i)]; };   // row i, column j (column-major)
+                    const int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+                    nm[r * 3 + c] = e(r1, c1) * e(r2, c2) - e(r1, c2) * e(r2, c1);
+                }
+            if (mm[0] * nm[0] + mm[4] * nm[1] + mm[8] * nm[2] < 0)   // (a mirroring node: the determinant's sign)
+                for (float& v : nm) v = -v;
             std::vector<uint32_t> idx;
             if (pr.get("indices")) {
                 if (!g.indices(pr.intOr("indices", -1), idx)) { err = g.err; return false; }
@@ -515,14 +703,62 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
             for (uint32_t i : idx)
                 if (i >= np) { err = path + ": index " + std::to_string(i) + " past the vertices (" + std::to_string(np) + ")"; return false; }
             const int mat = material(pr.intOr("material", -1));
+            // rigswap: each vertex's 4 joints and weights (the skin's own joint numbers -> ours); an unskinned mesh: its
+            // joint above, weight 1
+            std::vector<ImportSkin::Corner> vc;
+            const bool rigged = sk && !sk->joints.empty();
+            if (rigged) {
+                vc.assign(np, ImportSkin::Corner{{uint16_t(jointAbove(ni)), 0, 0, 0}, {1, 0, 0, 0}});
+                const Json* skin = n->get("skin") && g.j.get("skins") ? g.j.get("skins")->at(size_t(n->intOr("skin", -1))) : nullptr;
+                if (skin && at->get("JOINTS_0") && at->get("WEIGHTS_0")) {
+                    std::vector<float> jv, wv;
+                    size_t nj = 0, nw = 0;
+                    if (!g.accessor(at->intOr("JOINTS_0", -1), 4, jv, nj) || !g.accessor(at->intOr("WEIGHTS_0", -1), 4, wv, nw)) { err = g.err; return false; }
+                    if (nj != np || nw != np) { err = path + ": JOINTS_0 / WEIGHTS_0 and POSITION differ in count"; return false; }
+                    const Json* sj = skin->get("joints");
+                    for (size_t v = 0; v < np; ++v) {
+                        ImportSkin::Corner c{};
+                        float sum = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const size_t ji = size_t(jv[v * 4 + size_t(k)]);
+                            const float w = std::max(0.0f, wv[v * 4 + size_t(k)]);
+                            const Json* jn = sj ? sj->at(ji) : nullptr;
+                            if (!jn || w <= 0) continue;
+                            const int node = int(jn->num);
+                            if (node < 0 || size_t(node) >= jointOfNode.size() || jointOfNode[size_t(node)] < 0) continue;
+                            c.j[k] = uint16_t(jointOfNode[size_t(node)]);
+                            c.w[k] = w;
+                            sum += w;
+                        }
+                        if (sum > 0) {
+                            for (float& w : c.w) w /= sum;
+                            vc[v] = c;
+                        }
+                    }
+                }
+            }
             auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
+                if (rigged) {
+                    sk->triNode.push_back(n->strOr("name"));
+                    sk->corners.push_back(vc[a]);
+                    sk->corners.push_back(vc[b]);
+                    sk->corners.push_back(vc[c]);
+                }
                 ImportModel::Tri t{};
                 const uint32_t q[3] = {a, b, c};
                 for (int k = 0; k < 3; ++k) {
                     const float* p = &pos[size_t(q[k]) * 3];
                     for (int r = 0; r < 3; ++r) t.p[k][r] = mm[size_t(r)] * p[0] + mm[size_t(4 + r)] * p[1] + mm[size_t(8 + r)] * p[2] + mm[size_t(12 + r)];
                     if (nt) { t.t[k][0] = uv[size_t(q[k]) * 2]; t.t[k][1] = 1.0f - uv[size_t(q[k]) * 2 + 1]; }   // glTF v runs down
+                    if (nn) {
+                        const float* n = &nrm[size_t(q[k]) * 3];
+                        float o[3], l = 0;
+                        for (int r = 0; r < 3; ++r) o[r] = nm[r * 3] * n[0] + nm[r * 3 + 1] * n[1] + nm[r * 3 + 2] * n[2], l += o[r] * o[r];
+                        l = std::sqrt(l);
+                        for (int r = 0; r < 3; ++r) t.n[k][r] = l > 0 ? o[r] / l : 0.0f;
+                    }
                 }
+                t.hasN = nn != 0;
                 t.mat = mat;
                 out.tris.push_back(t);
             };
@@ -535,7 +771,8 @@ bool readGltf(const std::string& path, ImportModel& out, std::string& err)
             if (out.tris.size() > kImportMaxTriangles) { err = path + ": more than 1048576 triangles"; return false; }
         }
     }
-    if (skinned) std::fprintf(stderr, "mods: %s: skinned mesh drawn in its bind pose (skins are not used: docs/modding.md)\n", path.c_str());
+    if (sk && !sk->joints.empty()) out.skin = sk;
+    if (skinned && !wantSkin) modlog::warn("mods: %s: skinned mesh drawn in its bind pose (skins are not used: docs/modding.md)\n", path.c_str());
     if (out.tris.empty()) { err = path + ": no triangles in its scene"; return false; }
     return true;
 }

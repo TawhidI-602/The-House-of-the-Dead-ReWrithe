@@ -7,7 +7,7 @@ Run from the repo root in PowerShell. The package is made OUTSIDE the repo; noth
 
 The Typing of the Dead 0 ships since v1.3.0, labelled "Experimental / Proof of Concept"; the unreleased modes are **not**
 in a public release until they are polished; Survival Mode **is** (user 2026-11-03), with all three arenas since v1.4.0 (survpub, user 2026-11-10: the courtyard,
-Chapter 3's platform, Chapter 4's Magician's roof). Every
+Chapter 3's platform, Chapter 4's balcony terrace). Every
 release build is configured with **`-DHOTD_EXPERIMENTAL_MODES=OFF -DHOTD_TOTD_MODE=ON -DHOTD_SURVIVAL_MODE=ON -DHOTD_HORDE_MODE=ON`** ([porting.md](../porting.md#experimental-modes)):
 
 - [ ] Windows: `tools\make_portable_hotd.ps1 -Release` (its own `build-release` folder, configured OFF; it stops if the

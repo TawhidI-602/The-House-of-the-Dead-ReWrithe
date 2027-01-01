@@ -40,7 +40,7 @@ template <class P> void Game<P>::voice_message_task(uint32_t task)
     const uint32_t rec = G::voice_messages + e * 12;
     const uint32_t snd = mem.u32(rec + 8);
     if (snd != 0xA00000)
-        sound_cue(snd);
+        civ_message_cue(task, e, snd);
     if (text_region() == 0) {
         sprite_draw_anim(mem.at<uint8_t>(rec + 6) != 0 ? 0x1004000 : 0x1000000, 1, 0, 53, 5, mem.at<uint16_t>(rec));
     } else {

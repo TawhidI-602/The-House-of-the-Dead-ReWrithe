@@ -601,6 +601,12 @@ template <class P> void Game<P>::flying_axe_frame(uint32_t obj)
 template <class P> void Game<P>::flying_axe_shot(uint32_t obj)
 {
     const uint32_t r = of<uint32_t>(obj, 0x368);
+    if (survivalScoring) {   // (survival2, Survival's axe rounds: the bonus for the axe; SurvivalMode::hits)
+        uint32_t seats = coop4_on() ? coop4_hit_seats(obj) : 0;
+        if (seats == 0)
+            seats = (of<uint32_t>(obj, 0x58) >> 1) & 3;
+        survival_hits(obj, seats, coop4_shooter(obj, prop_shooter(obj)), 0);
+    }
     of<int32_t>(obj, 0x2EC) = 60;
     of<uint8_t>(obj, 0x3C4) = of<uint8_t>(obj, 0x3C4) | 4;
     if (of<uint8_t>(obj, 0x2E7) != 0xFF)

@@ -1,6 +1,7 @@
 // Chapter 3's hostage scenarios 12-15 (kind 100, scenario table 0xC1580; worker "ch3own", docs/chapter2_3_plan.md).
 // Reached through hostage_call's default (the runtime's dispatch). Read from the arcade decompilation / disassembly;
 // arcade forms only. Proven on A (ch3own_full, vf_c3a; decl/hostages_ch3.h) but where marked UNVERIFIED (teaser).
+#include "port/civ_voice.h"
 #include "port/game.h"
 
 namespace hotd::port {
@@ -12,7 +13,7 @@ template <class P> void Game<P>::hostage_s12_cell(uint32_t obj)
     body_init(obj, mem.at<int32_t>(G::hit_type), 0xFD);
     of<int16_t>(obj, 0x5C) = 4;
     of<uint32_t>(obj, 0) = F::hostage_s12_wait;
-    sound_cue(hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
+    civ_cue(obj, civ::kHelp, hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
 }
 
 // 0x57CE0: shot / struck; the captor gone (8 frames) or the padlock broken (0x51E9D8, 16 frames): turns to the
@@ -57,7 +58,7 @@ template <class P> void Game<P>::hostage_s12_rescue(uint32_t obj)
                                        mem.f32(G::camera_pos + 8));
         if (d < 30.0f) {
             attack_slot_free(obj);
-            sound_cue(hostage_is_female(obj) == 0 ? 0xA01332 : 0xA0132A);
+            civ_cue(obj, civ::kThanks, hostage_is_female(obj) == 0 ? 0xA01332 : 0xA0132A);
             mem.at<uint16_t>(G::hostages_rescued) = uint16_t(mem.at<uint16_t>(G::hostages_rescued) + 1);
             mem.at<uint16_t>(G::hostages_rescued_chapter) = uint16_t(mem.at<uint16_t>(G::hostages_rescued_chapter) + 1);
             add_score(mem.at<uint8_t>(0x51E973) == 0 ? 1 : 0, 400);
@@ -108,7 +109,7 @@ template <class P> void Game<P>::hostage_s13_platform_gift(uint32_t obj)
     of<int32_t>(obj, 0x50) = 0;
     of<uint8_t>(obj, 0x3C4) = uint8_t(of<uint8_t>(obj, 0x3C4) | 0x40);
     of<uint8_t>(obj, 0x3C5) = uint8_t(of<uint8_t>(obj, 0x3C5) | 8);
-    sound_cue(hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
+    civ_cue(obj, civ::kHelp, hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
 }
 
 // 0x57F70: shot / struck; the captor gone: MO 0x103 (8 frames), NoBias off, hostage_s13_rescue; else at its
@@ -166,7 +167,7 @@ template <class P> void Game<P>::hostage_s13_rescue(uint32_t obj)
         break;
     case 6:
         if (of<int16_t>(obj, 0xF4) == 24) {
-            sound_cue(0xA0132A);
+            civ_cue(obj, civ::kGift, 0xA0132A);
             of<int16_t>(obj, 0x60) = 2;
         }
         break;
@@ -220,7 +221,7 @@ template <class P> void Game<P>::hostage_s14_message_route(uint32_t obj)
     of<int16_t>(obj, 0x5C) = 20;
     of<uint32_t>(obj, 0) = F::hostage_s14_wait;
     of<uint8_t>(obj, 0x3C5) = uint8_t(of<uint8_t>(obj, 0x3C5) | 8);
-    sound_cue(hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
+    civ_cue(obj, civ::kHelp, hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
 }
 
 // 0x58380: shot / struck; the captor gone: MO 0xFF (4 frames), counts, NoBias off, scene_state 5, hostage_s14_rescue
@@ -309,7 +310,7 @@ template <class P> void Game<P>::hostage_s15_gift(uint32_t obj)
     body_init(obj, mem.at<int32_t>(G::hit_type), 0xD4);
     of<int16_t>(obj, 0x5C) = 4;
     of<uint32_t>(obj, 0) = F::hostage_s15_wait;
-    sound_cue(hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
+    civ_cue(obj, civ::kHelp, hostage_is_female(obj) == 0 ? 0xA0133B : 0xA01328);
 }
 
 // 0x586B0: shot / struck; the captor gone: gets up toward the camera's side (MO 0xE6 / 0xE5), hostage_s15_rescue
@@ -359,7 +360,7 @@ template <class P> void Game<P>::hostage_s15_rescue(uint32_t obj)
         break;
     case 6:
         if (of<int16_t>(obj, 0xF4) == 24) {
-            sound_cue(0xA0132A);
+            civ_cue(obj, civ::kGift, 0xA0132A);
             of<int16_t>(obj, 0x60) = 2;
         }
         break;

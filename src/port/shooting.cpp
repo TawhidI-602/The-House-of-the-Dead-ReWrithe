@@ -77,6 +77,8 @@ template <class P> void Game<P>::shot_resolve()
         }
         pl.flags &= ~2u;
         bool hitMain = mem.u32(G::shot_candidate_count) != 0;
+        if (hitMain)
+            shotBalls.hit(p);   // (gunflash)
         weaponAimSet[p & 3] = false;
         if (weaponHooks && weaponShot[p & 3].projectile) {
             // weapons, survfix: a projectile hits nothing itself: its target (the bolt's end) is what the aim ray meets
@@ -135,6 +137,8 @@ template <class P> void Game<P>::weapon_extra_shots(int p, bool hitMain)
                 shot_test_object(k, p);
             if (mem.u32(G::shot_candidate_count) == 0)
                 return false;
+            if (flash)
+                shotBalls.hit(p);   // (gunflash)
             shot_targets_sort();
             const ShotCandidate c = mem.at<ShotCandidate>(G::shot_candidates, mem.u32(G::shot_nearest));
             if (range > 0.0f && c.hit[2] > range)
@@ -338,9 +342,28 @@ template <class P> void Game<P>::weapon_bolts_update()
 // or the ground or wall near it to do damage"): a projectile seat's target, what its aim ray meets first. The shot test
 // knows only the shootable objects (creatures, props) and the scene items: a shot at the ground or a wall found none
 // and the fireball flew on to 300 units away and burst there, out of everyone's reach (most shots that missed a
-// creature's spheres). Now the stage too (weapon_world_ray: the view's own triangles, the ragdolls' walls and ground):
+// creature's spheres). Now the stage too (weapon_world_ray: the arcade world's walls and ground, game/stage_walls.h):
 // the nearer of the shot's nearest hit and the stage; neither within kWeaponBoltRange: there. A candidate that is not a
 // creature (a prop, a crate, a scene item) is kept to be hit on arrival (weapon_bolts_update)
+// the stage, or where it has no ground there (the balcony terrace's, a player's own map): the height the creatures walk on
+// (user 2026-12-28: "I expect all maps and sections to work properly with the magician's hands")
+template <class P> bool Game<P>::weapon_floor_ray(const float o[3], const float d[3], float maxT, float& t)
+{
+    if (weapon_world_ray(o, d, maxT, t))
+        return true;
+    if constexpr (P::pc) {
+        return false;
+    } else {
+        if (d[1] > -1e-4f)
+            return false;
+        const float flat = (o[1] - ffrom(mem.u32(G::floor_y))) / -d[1];
+        if (flat < 2.0f || flat > maxT)
+            return false;
+        t = flat;
+        return true;
+    }
+}
+
 template <class P> void Game<P>::weapon_aim_target(int p, bool hitMain)
 {
     if constexpr (P::pc) {
@@ -371,7 +394,7 @@ template <class P> void Game<P>::weapon_aim_target(int p, bool hitMain)
         if (dl > 1e-3f) {
             for (int i = 0; i < 3; ++i)
                 d[i] /= dl;
-            world = weapon_world_ray(o, d, std::min(tc, kWeaponBoltRange) * dl / 100.0f, tw) && tw * 100.0f / dl < tc;
+            world = weapon_floor_ray(o, d, std::min(tc, kWeaponBoltRange) * dl / 100.0f, tw) && tw * 100.0f / dl < tc;
         }
         float* aim = weaponAim[p & 3];
         weaponAimItem[p & 3] = false;
@@ -408,7 +431,17 @@ template <class P> void Game<P>::weapon_blast_items(int seat, const float at[3],
         for (uint32_t i = 0; i < mem.u32(G::depth_list_count); ++i) {
             const uint32_t oa = mem.at<DepthEntry>(G::depth_list, i).obj.a;
             Obj& o = mem.at<Obj>(oa);
-            if (oa == skip || o.part_root != 0 || (o.flags & 1) == 0)
+            // hordefix (user 2026-12-17: "the Magician's hand does nothing against slugs or frogs"): the frogs and the bats have a body
+            // (part_root) but no part hits: they die on the object's own shot bit (flags bit 8), which only a shot or this marks. They
+            // were skipped here as bodies (whose parts weapon_blast_hit marks in enemy_part_hits, which these never run)
+            const uint32_t routine = mem.u32(oa);
+            // (the spiders and the gold frog the same: the Hand did nothing to them; the far walkers of kind 96 die on it too, and
+            // with the camera on its way it is all they have: enemy_part_hits runs only at a stop: found 2026-12-28 in Horde)
+            const bool own = routine == F::kind153_taran_frame || routine == F::prop_gold_frog_run || routine == 0x7EC60 ||
+                             routine == F::prop119_creature || routine == F::prop083_kyochuu;
+            const bool flagOnly = own || routine == F::kind69_frog_frame || routine == F::bat_frame || routine == F::bat_swarm_frame ||
+                                  (o.part_root != 0 && mem.at<int16_t>(oa + 0xCC) == 6);   // (the Murrers, the slug round's: user 2026-12-28)
+            if (oa == skip || (o.part_root != 0 && !flagOnly) || (o.flags & 1) == 0)
                 continue;
             const float dx = o.view_pos[0] - at[0], dy = o.view_pos[1] - at[1], dz = o.view_pos[2] - at[2];
             if (std::sqrt(dx * dx + dy * dy + dz * dz) - std::max(0.0f, o.hit_radius) > radius)
@@ -417,6 +450,8 @@ template <class P> void Game<P>::weapon_blast_items(int seat, const float at[3],
             if (coop4_on())
                 coop4_hit_add(oa, seat);
             ++blastsItems;
+            if (flagOnly && (std::getenv("HOTD_BLAST_TRACE") || std::getenv("HOTD_BLAST_LOG")))
+                std::printf("   blast marked a %s: obj %X routine %X\n", routine == F::kind69_frog_frame ? "frog" : routine == F::kind153_taran_frame ? "spider" : routine == F::prop_gold_frog_run ? "gold frog" : routine == 0x7EC60 ? "far walker" : own ? "bug" : o.part_root != 0 && mem.at<int16_t>(oa + 0xCC) == 6 ? "slug" : "bat", oa, routine);
         }
     }
 }

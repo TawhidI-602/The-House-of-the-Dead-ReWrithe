@@ -6,14 +6,20 @@
 
 #include "game/keybinds.h"
 #include "game/model_mix.h"
+#include "game/mod_sights.h"
 #include "game/sights.h"
+#include "game/song_pick.h"
 #include "render/crt.h"
 #include "render/overlay.h"
 #include "util/update_check.h"
 
 #include <SDL3/SDL.h>
 
+#include "game/addon_page.h"
+#include "game/proto_page.h"
+
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <thread>
@@ -226,7 +232,10 @@ struct LaunchConfig {
     // "humans,world,..." / "none"); the rest arcade. Default: none (every row arcade)
     int mixedPc = 0;
     bool mixExtras = true;       // mixmodels (user 2026-11-13): Mixed Models > Arcade Extras (launcher.ini mixextras=1 / 0)
-    int sound = 0;               // 0 auto (the arcade sound board; the PC sound without its ROMs), 1 arcade (the sound board), 2 PC
+    // Options > Audio: Music Source and Sound Effects Source (the voices with the effects), each 0 auto (the arcade sound
+    // board; the PC sound without its ROMs; the menu's song from the CD file), 1 arcade (the board), 2 PC. launcher.ini
+    // musicsource= / sfxsource=; an older file's sound= sets both (no longer written)
+    int musicSource = 0, sfxSource = 0;
     // spanish (docs/spanish.md): the voices, 0 Auto (spanish2: the Spanish dub while the language is Spanish), 1 Spanish
     // (the Spanish release's dub, from spanishVoiceDir: a Spanish PC copy as `pc`, as `spanishPc`, or in the package's
     // data\pc_spanish), 2 English; voice= / spanishpc= (the setup's Extras page sets spanishpc=)
@@ -263,6 +272,10 @@ struct LaunchConfig {
     // border 0 Auto (on for a Sinden), 1 Off, 2 Thin, 3 Medium, 4 Thick. Draw-only. launcher.ini guntype= gunflash=
     // gunborder=; --shot-flash = gunflash 2
     int gunKind = 0, gunFlash = 0, gunBorder = 0;
+    // GitHub #115 (game/gun_feedback.h): Controls > Light Gun Feedback: 0 off, 1 a Retro Shooter RS3 Reaper on its COM port
+    // (recoil, slide lock, ammo LEDs, rumble); the port of player 1 / 2's gun, 0: found by itself. launcher.ini
+    // gunfeedback= guncom1= guncom2=
+    int gunFeedback = 0, gunCom[2] = {0, 0};
     // padglyphs: Controls > Button Icons: 0 Auto (each pad its own model's; the keys after a key), 1-13 one model's
     // icons on every pad, 14 Keyboard (pad_prompts.h kButtonIconNames; launcher.ini padprompts=; global)
     int padPrompts = 0;
@@ -284,8 +297,15 @@ struct LaunchConfig {
     int lives = 9;               // the lives setting 0-11 (table 0xD780), or a (start, most) pair's code (game/lives.h, #30)
     bool chapterRetry = false;   // GitHub #5: Gameplay > Chapter Retry (the pause's Retry Chapter, the game over's question; launcher.ini chapterretry=)
     int soloSeat = 0;            // GitHub #29: a 1-player Arcade / Chapter Select game in seat 0 player 1, 1 player 2 (launcher.ini soloseat=)
+    bool autoPlay = false;       // GitHub #114: start straight into Arcade at launch, no menu or title (launcher.ini autoplay=, --autoplay)
+    int freezeKey = 1;           // GitHub #112: a key that freezes / unfreezes the game with no menu: 0 off, 1 Pause/Break, 2 Scroll Lock, 3 F2, 4 F6 (launcher.ini freezekey=)
     int blood = 0;              // 0 red, 1 green, 2 blue, 3 purple, 4 yellow (PC models), 5 custom (display: experimental)
+    int bloodWounds = -1;       // Blood Color on Wounds (game/blood_wounds.h): 1 on, 0 off, -1 not picked; launcher.ini bloodwounds=
     int bloodRgb = 0xFFFFFF;     // the custom colour 0xRRGGBB (launcher.ini bloodrgb=RRGGBB; white the preset)
+    // Menu Color (user 2026-12-23 "red should be default. in fact we should add the menu color and blood color as sepereate"): the
+    // menus' red, its own setting (launcher.ini menucolor=, menucolorrgb=): 0 red .. 4 yellow, 5 custom. Not the blood's
+    int menuColor = 0;
+    int menuColorRgb = 0xA00C08;
     bool cuts = true;            // teaser cut (1): default route + guards past unported objects
     bool title = true;           // the arcade's title screen and attract loop before Chapter 1 (start button: the game)
     bool fbi = false;            // the arcade attract's "WINNERS DON'T USE DRUGS" (FBI) screen; off by default
@@ -296,15 +316,18 @@ struct LaunchConfig {
     // (0 the player's). launcher.ini crosshair= crosshaircustom= crosssize= crossthick= crosscolour= (player 1), the
     // same with 2 / 3 / 4 after them (the others; missing: player 1's)
     SeatSight sights[4];
+    ModSights modSights;         // h2front (game/mod_sights.h): an On mod's own crosshair over them; modsight<1-4>= in launcher.ini
     // gunfb (a light-gun player's feedback 2026-11-03): Video > Show Crosshairs: off draws no player's crosshair (the
     // quick switch over every player's own Crosshair, which has Off too; the aim, RELOAD and the other prompts stay);
     // launcher.ini showcrosshairs=, --no-crosshair
     bool showCrosshairs = true;
-    int aspect = 0;              // display: 0 widescreen (hor+: the whole window), 1 the original 4:3 (pillarboxed), 2 16:10 (hor+ up to 16:10, pillarboxed past it)
+    int aspect = 0;              // display: 0 widescreen (hor+: the whole window), 1 the original 4:3 (pillarboxed), 2 16:10 (hor+ up to 16:10, pillarboxed past it), 3 16:9 (the same up to 16:9; #122)
     // wide2d (user 2026-11-03; Video > "Widen 2D Screens"): the 4:3-only 2D screens (chapter cards, GAME OVER, the route
     // map, the chapter clear's wall) in a wide window: 0 Stretch (widened from their own pixels, up to 16:9), 1 Original
     // 4:3 (side bars, as before). launcher.ini widen2d=
     int widen2d = 0;
+    int setupW = 0, setupH = 0;  // setupwindow: the setup window as the player left it (launcher.ini setupwindow=; 0: none)
+    bool setupMax = false;
     bool fullscreen = true;      // display: start in fullscreen (launcher.ini fullscreen= / displaymode=; F11 in play keeps it; --windowed / --fullscreen)
     // rescrash (Video > Display Mode: Windowed / Borderless / Fullscreen): the fullscreen is exclusive (in the
     // Resolution's display mode), else borderless at the desktop's size (launcher.ini exclusive=, displaymode= 0 / 1 / 2)
@@ -320,6 +343,9 @@ struct LaunchConfig {
     // the 4P mode's creatures (docs/coop4.md "Enemy pressure"): with 3 / 4 players a hit's damage / (1 + enemy4p % x
     // (players - 2)); launcher.ini enemy4p= (percent; --4p-enemy-step overrides it); Gameplay page
     int enemy4p = 50;
+    // Shot Damage (port/shot_damage.h): percent of the arcade's damage in Story and Horde, 25-400; launcher.ini
+    // shotdamage=; Gameplay page; online the host's. Not 100: no high scores
+    int shotDamage = 100;
     // Teammate Flashes (docs/coop4.md section 13): the other players' shot flashes / sparks: 0 Auto (Full with 1-2
     // players, Reduced with 3-4), 1 Full, 2 Reduced, 3 Off; launcher.ini teamflash=; Gameplay page
     int teamFlash = 0;
@@ -338,6 +364,7 @@ struct LaunchConfig {
     bool bloodParticles = true;   // Blood Particles: off hides the blood spray / bursts (draw-only); launcher.ini bloodparticles=
     bool clearMarks = false;      // bugs1 (#35) Hit Marks: Dithered (the arcade's stipple) / See-through (the PC's D3D look); launcher.ini hitmarks=
     int transparency = 3;         // Transparency (team 2026-11-03): 0 Smooth (as before), 1 Clean Edges, 2 Dithered (arcade), 3 Auto (default: 2 arcade models, 1 PC models); launcher.ini transparency=
+    bool blinkSmooth = false;     // flicker2: Blink Smoothing (game/blink_smooth.h, draw-only): Off the original's every-second-frame blink, On drawn at half each frame; launcher.ini blinksmoothing=
     // pcd3d (GitHub #79): PC Renderer, for the PC models only: 0 Software (default: point-sampled texels, as THOTD.EXE's
     // DirectDraw driver 0x5677F0), 1 Direct3D (THOTD.EXE's Direct3D driver 0x573CA0: TEXTUREMAG / MIN LINEAR on the 3D
     // polygons, 0x583A67; its 2D sprites stay point-sampled, 0x583133); draw-only; launcher.ini pcrenderer=software|d3d,
@@ -357,6 +384,10 @@ struct LaunchConfig {
     // GitHub #17 (user 2026-11-03 "HOTD 2 style reloading"): a mouse crosshair moved onto the screen's edge reloads,
     // no shot needed (launcher.ini edgereload=)
     bool edgeReload = false;
+    // mobile (docs/mobile.md): the touch screen's reload methods, independent (game/touch_input.h Options): a tap off the
+    // picture + a second finger (touchoffreload=, default on), an on-screen Reload button (touchreloadbtn=), a thin
+    // edge strip like HOTD 2's border reload (touchedgereload=)
+    bool touchOffscreenReload = true, touchReloadButton = false, touchEdgeReload = false;
     // vr4 (user 2026-11-09): Gameplay > Dual Pistols (VR), a VR run's row only: -1 not set (vr.ini dual_pistols decides),
     // 0 off, 1 on (launcher.ini vrdual=)
     int vrDual = -1;
@@ -395,13 +426,18 @@ struct LaunchConfig {
     std::string totdPacks = "builtin";   // totdpacks: Gameplay > Typing of the Dead 0 > Word Packs (totd_packs=: ids, comma list; game/typing_packs.h)
     std::string totdMutators;   // totdpacks: Gameplay > Typing of the Dead 0 > Mutators (totd_mutators=: ids, game/typing.h TypingMutators; empty: none)
     bool totdTts = false;   // totdpacks: Gameplay > Typing of the Dead 0 > Speak the Words (totd_tts=; the system voice, util/tts.h; off by default)
+    int totdWordSize = 0;   // #128: Gameplay > Typing of the Dead 0 > Word Size (totd_word_size=: 0 Normal, 1 Large, 2 Extra Large; the words' letters one or two steps bigger)
+    bool totdTypeSpaces = false;   // user 2026-12-17: Gameplay > Typing of the Dead 0 > Type Spaces (totd_type_spaces=: off = the TotD games' way: a space in a word / phrase is skipped by itself; on: the space bar is typed)
+    bool totdRandomWords = false;   // user 2026-12-17: Gameplay > Typing of the Dead 0 > Word Randomizer (totd_random_words=: off = the same words every play (seed fixed); on = a fresh seed each game)
+    bool totdTypewriter = true;   // user 2026-12-17: Gameplay > Typing of the Dead 0 > Typewriter in Cut-scenes (totd_typewriter=: on = the typewriter strapped on the players' backs in the cut-scenes, game/typewriter.h)
+    int totdWordSpeed = 0;   // #128: Word Speed (totd_word_speed=: 0 Normal, 1 Slow, 2 Very Slow: each word gives 25 / 50 % more time; the game does not slow)
     // skipfix (user 2026-10-27): the cut-scenes' hold-to-skip (main.cpp; only scenes the arcade cannot skip, the bars
     // up); Gameplay "Hold to Skip Cut-scenes", launcher.ini holdskip=
     bool holdSkip = true;
     // gametext: the game's own texts (subtitles / voice-message sprites, chapter cards, RELOAD hint, attract tutorial)
     // 0 English, 1 Japanese (the JAPAN region's, text only: the logic keeps the USA region); launcher.ini gametext=
     int gameText = 0;
-    // lang (translations, docs/translating.md): the menus' language, data\lang\<code>.txt ("en" English; "": not
+    // lang (translations, docs/translating.md): the menus' language, languages\<code>.txt ("en" English; "": not
     // chosen yet: the first start picks Windows' UI language when a file for it exists); launcher.ini lang=
     std::string language;
     // rate: the game logic's tick rate: 0 arcade (the Model 2's vblank, 16 MHz / (656 x 424) = 57.524 Hz: what the game
@@ -462,6 +498,10 @@ struct LaunchConfig {
     // menuperf (user 2026-10-26): the Remake menu's live background (the attract running behind it): 0 Auto (off on
     // integrated graphics, or when the menu's frames take too long), 1 On, 2 Off (livebg=; --live-bg auto|on|off)
     int liveBackground = 0;
+    bool menuWordmark = true;    // Video > ReWrithe Logo: our wordmark under the Remake menu's logo (menuwordmark=; user 2026-12-30; Classic never has it)
+    // recap (docs/modding/scenes.md, game/scene_backdrop.h): a scene mod as the intro after the start-up splash (introscene=,
+    // "": the original: the attract) and as the Remake menu's background (menuscene=, "": the live attract / Live Background)
+    std::string introScene, menuScene;
     // optui (user 2026-10-26: "the menu lags"): the menus' own frame rate cap (all front-end pages, the Gallery, the
     // Jukebox; the game follows frameRate): 0 Auto (by the graphics: 120 a card, 60 when the menu runs slow, 30
     // integrated), 30, 60, 120; never above the display's refresh (menufps=)
@@ -469,6 +509,18 @@ struct LaunchConfig {
     uint32_t menuBlood = 0;     // blood2: the Remake menu's splatter pattern (menublood=; 0 none yet: a random one at the start)
     int galleryLayout = 0;   // gallery3: 0 the style's own (Classic; regallery: the Remake style's Resident Evil-like page), 1 the portraits (gallerylayout=; key K), 2 the Classic page in the Remake style
     int menuMusic = 12;          // audio: the main menu's song, a PC CD track 2-12 (default 12: Chapter 4, what the PC played; 11 = name entry)
+    // the old Menu Music setting (menumusic=, a CD track or 101-103) as the picker's value; then back at its default. Done as the
+    // Audio page opens; until then the old setting plays (menuSongCue)
+    void menuMusicToPick()
+    {
+        if (songPick[kMenuSongSlot].empty() && menuMusic != 12) {
+            const int cue = menuSongOf(menuMusic).cue;
+            songPick[kMenuSongSlot] = "game:" + std::to_string(cue >= kArcadeSongCue ? cue - kArcadeSongCue + 8 : cue);
+        }
+        menuMusic = 12;
+    }
+    int menuSongCue() const { return menuSongOf(menuMusic).cue; }   // the menu's song while its pick is Default
+    std::string songPick[kSongSlots];   // audio: each chapter's / the credits' own music (game/song_pick.h; "" Default)
     int musicNumbering = 0;      // audio: the music files' numbers: 0 auto, 1 the PC CD's, 2 the Saturn disc's (audio.cpp)
     // mods (docs/modding.md; texture packs: docs/mods.md): the mods switched on, highest priority first (launcher.ini
     // mods=a,b), and the ones switched off (modsoff=); a mod in neither list is new: its mod.ini default (texture packs
@@ -530,6 +582,7 @@ public:
     // release util::updateInfo found)
     void open(Mode m);
     void setPage(int p) { step_ = p; }
+    bool testCheck() { return runCheck(); }   // (testing, game/addon_test.h)
     int page() const { return step_; }
 
     LaunchConfig cfg;
@@ -550,8 +603,8 @@ public:
     bool quiet = false;
     bool checked = false;        // the files check ran at least once (pcOk is its verdict)
     std::string wordmarkFile;    // our "ReWrithe" wordmark (data\ui\rewrithe_wordmark.png; empty: text only)
-    bool windowed = false;       // drawn as its own fixed window (the host's)
-    float wantW = 960, wantH = 600;   // the window's size in units of the display's scale
+    bool windowed = false;       // drawn as its own window (the host's)
+    float wantW = 960, wantH = 600;   // the page's design size (the window scales it: game/setup_window.h)
     // setup2: where this runs from: packageRoot = the package's folder ("" a developer build: Play from here only);
     // installed = it is an install (hotd_install.txt); version = this build's ("v1.1.0")
     std::string packageRoot, version;
@@ -563,6 +616,7 @@ public:
     void testZone(int which, const std::string& path, int state, const std::string& line, const std::vector<std::string>& more);
     void testInstallProgress(float f, const std::string& line);
     void testDone(const std::string& dest);
+    void testInstallState(int state, const std::string& error) { installState_ = state; installErr_ = error; }
     // a zone's source checked on its own thread (0 arcade, 1 PC, 2 the Spanish PC copy); its state (1 while it runs)
     void checkZone(int which, const std::string& path);
     int zoneState(int which) const;
@@ -574,18 +628,45 @@ public:
         for (const std::string& m : z.more) if (!m.empty()) s += " | " + m;
         return s + " | music " + std::to_string(z.music);
     }
+    // setupwindow: what a page draws at a window size (the layout check, tests/unit/test_setup_layout.cpp): no window or
+    // GL needed; `png`: the picture too. Hit: a clickable place (action); Button / Field / Image: a drawn box; Text: a
+    // line of text (cap: its capitals' height, pixels)
+    struct LayoutBox {
+        enum Kind { Page, Text, Button, Field, Image, Hit };   // (Page: the picture itself, at the window's 0, 0)
+        Kind kind;
+        int x0, y0, x1, y1, action;
+        float cap;
+        std::string text;
+    };
+    std::vector<LayoutBox> layout(int windowWidth, int windowHeight, const std::string& png = {});
+    int hovered() const { return hover_; }
+    int actionAt(float x, float y);   // the action under a point of the last layout, through handle() (0: none)
+    // the HOTD2 Add-on page (game/addon_page.h); `modsDir`: where this copy's mods are ("": no add-on button)
+    AddonPage addon;
+    ProtoPage proto;   // the Prototype Add-on page (game/proto_page.h)
+    void openProto();
+    void shotProto();
+    std::string modsDir;
     std::string shotFile;        // pchotfix: set: render() writes the page to this PNG instead of drawing it (--setup-shot)
-    // pchotfix: --setup-shot: the files check, then the Game files page (960 x 600) into `png`; returns whether Play is
-    // allowed
+    // pchotfix: --setup-shot: the files check, then the Game files page into `png`; returns whether Play is allowed.
+    // setupwindow (testing): HOTD_SETUP_SHOT_SIZE=<w>x<h> (960 x 600), HOTD_SETUP_SHOT_PAGE=<page number>
     bool shotPage(const std::string& png)
     {
         shotFile = png;
         windowed = true;
+        if (installDir_.empty()) installDir_ = "C:/Games/HOTD ReWrithe";   // (the picture: no init())
         const bool ok = runCheck();
         step_ = std::getenv("HOTD_SETUP_SHOT_OPTIONS") ? kOptions : kFiles;   // (vr3, testing: the Options page)
-        render(int(wantW), int(wantH));
+        if (const char* page = std::getenv("HOTD_SETUP_SHOT_PAGE")) step_ = std::atoi(page);
+        int w = int(wantW), h = int(wantH);
+        if (const char* size = std::getenv("HOTD_SETUP_SHOT_SIZE")) std::sscanf(size, "%dx%d", &w, &h);
+        shotAddon();
+        shotProto();
+        render(w, h);
         return ok;
     }
+    // setupwindow: the page drawn again at the window's new size while it is being dragged (no checks run)
+    void redraw(int windowWidth, int windowHeight) { if (!quiet) render(windowWidth, windowHeight); }
 
 private:
     struct Hot {
@@ -604,7 +685,8 @@ private:
     Overlay page_;
     std::vector<Hot> hot_;
     std::string drawnKey_;       // what the picture shows (rebuilt only when it changes)
-    float drawX_ = 0, drawY_ = 0, scale_ = 1;
+    std::vector<LayoutBox>* layoutOut_ = nullptr;
+    std::string layoutPng_;
     std::vector<uint8_t> word_;  // the wordmark's RGBA
     int wordW_ = 0, wordH_ = 0;
     bool wordTried_ = false;
@@ -635,6 +717,14 @@ private:
     bool runCheck();
     void render(int windowWidth, int windowHeight);
     void startInstall();
+    void openAddon();
+    // (testing, --setup-shot) HOTD_SETUP_SHOT_ADDON=<a zip / folder, or -> the add-on page with it chosen;
+    // HOTD_SETUP_SHOT_ADDON_PC=<the PC version>; HOTD_SETUP_SHOT_ADDON_BUILD=1: built first (into HOTD_SETUP_SHOT_ADDON_MODS, the mods folder)
+    void shotAddon();
+    // the copy the add-on goes into: the one just installed, else this one
+    std::string addonRoot() const;
+    void addonTurnOn(const char* pack = hotd2::kPackFolder);
+    void addonPlay(SDL_Window* window, const char* pack);
     Zone zoneCopy(int which) const { std::lock_guard<std::mutex> l(zoneMutex_); return zone_[which]; }
     bool zonesReady() const;
     bool extrasReady() const;   // spanish2: the Extras page's boxes empty or accepted (none checking)

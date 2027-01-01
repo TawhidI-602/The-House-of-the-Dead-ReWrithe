@@ -85,6 +85,7 @@ template <class P> void Game<P>::player_shoot(uint32_t task)
         }
         if (mem.u32(G::shot_enable) != 0) {
             pl.flags |= 2;
+            ++shotsFired[p & 3];
             shot_ray_setup(p, x, y, 496.0f);
             uint32_t test = mem.u32(G::gun_test_mode);
             gun.trigger = 0;
@@ -92,7 +93,7 @@ template <class P> void Game<P>::player_shoot(uint32_t task)
             pl.shot_pos[1] = int16_t(int32_t(y));
             if (test == 0) {
                 shot_effect(task);
-                sound_cue(shot_cue(p));   // (charsel4: Rogan / G their own in any seat)
+                sound_cue(shot_cue(p));
             }
             return;
         }
@@ -176,6 +177,7 @@ template <class P> void Game<P>::player_shoot_pc(uint32_t task)
         }
         if (mem.u32(G::shot_enable) != 0) {
             pl.flags |= 2;
+            ++shotsFired[p & 3];
             shot_ray_setup(p, x, y, 496.0f);
             gun.trigger = 0;
             pl.shot_pos[0] = int16_t(int32_t(x));

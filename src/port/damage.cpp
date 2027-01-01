@@ -58,6 +58,7 @@ template <class P> void Game<P>::enemy_part_hits(uint32_t obj)
     const uint32_t root = uint32_t(o.part_root);
     mem.at<uint8_t>(G::eye_hits) = 0xFF;
     survivalHitSeats = 0;
+    hitPartClass = -1;
     mem.at<int16_t>(G::part_tally + 2) = 0;
     mem.at<int16_t>(G::part_tally) = 0;
     if (coop4_on()) {   // 4P: seats 2 / 3's tallies
@@ -65,6 +66,8 @@ template <class P> void Game<P>::enemy_part_hits(uint32_t obj)
         mem.at<int16_t>(part_tally_at(3)) = 0;
         mem.at<uint8_t>(coop4::kEyeSeats) = 0;
     }
+    if (survival_immune(obj))   // (ours: no shot and no explosion does anything to it)
+        return;
     if (weaponHooks)   // weapons (ours, game/weapons.h): the Magician's Hand's explosion near it
         weapon_blast_hit(obj);
     uint32_t list = mem.at<BodyPart>(root).children.a;
@@ -154,6 +157,8 @@ template <class P> void Game<P>::enemy_part_hits(uint32_t obj)
         if (seats != 0 || head != 0)
             survival_hits(obj, seats | head, life - int32_t(mem.at<int16_t>(G::hit_damage)) > 0 ? -1 : int(mem.at<Obj>(obj).killer), head);
     }
+    if (life > 0 && mem.at<int16_t>(G::hit_damage) > 0 && life - int32_t(mem.at<int16_t>(G::hit_damage)) <= 0)
+        creature_killed(obj);   // (ours: noted for the HOTD2 Effects mod's pool check; changes nothing of the game)
     if (weaponHooks && life > 0 && mem.at<int16_t>(G::hit_damage) > 0 && life - int32_t(mem.at<int16_t>(G::hit_damage)) <= 0) {
         if (blastObj == obj) {   // (tests: a creature the Hand's explosion hit in this frame)
             ++blastKills;
@@ -163,6 +168,8 @@ template <class P> void Game<P>::enemy_part_hits(uint32_t obj)
         }
         weapon_kill(obj, mem.at<Obj>(obj).killer);   // weapons: the drops (a killed creature may drop a pickup)
     }
+    if (hitPartClass >= 0 && mem.at<uint8_t>(G::hit_class) == 0 && mem.at<int16_t>(G::hit_damage) > 0)   // (ours: the cut creatures')
+        mem.at<uint8_t>(G::hit_class) = cut_flinch(obj, hitPartClass);
     body_free_cut_parts(root);
 }
 
@@ -179,6 +186,8 @@ template <class P> void Game<P>::part_hit(uint32_t pa)
     const int8_t cls = mem.at<int8_t>(G::part_roles + uint32_t(type * 31) * kRole + uint32_t(part.role) * kRole + 3);
     uint8_t effect = 0;   // 1 sparks, 2 class-17 effect, else blood
     uint8_t severed = 0;
+    const uint8_t woundsBefore = part.w78;   // (sprays: ours, for the drawing)
+    const uint32_t flagsBefore = part.flags;
     if (part.part_id != 0 && (uint8_t(part.flags) & 6) != 0) {
         // 4P: the seats from the hit table (seats 2 / 3 set player 1's / 2's bit: shot_hit_nearest); a part not in it
         // keeps its bits' players. `pp` is the player the original's per-player tables see (seats 2 / 3 as 1 / 2).
@@ -193,6 +202,7 @@ template <class P> void Game<P>::part_hit(uint32_t pa)
             if (four ? ((seats >> p) & 1) == 0 : ((part.flags >> (((p & 0xFF) + 1) & 0x1F)) & 1) == 0)
                 continue;
             const uint32_t pp = four ? (p & 1) : p;
+            hitPartClass = cls;
             survivalHitSeats |= 1u << (p & 3);   // (Survival Mode's points: the seats whose shots hit this frame)
             const int32_t ht = int32_t(mem.u32(G::hit_type));
             const uint8_t sever = mem.at<uint8_t>(G::part_roles + uint32_t(ht * 31) * kRole + uint32_t(part.role) * kRole + 4);
@@ -293,11 +303,16 @@ template <class P> void Game<P>::part_hit(uint32_t pa)
             } else if (pm_on()) {   // ReWrithe's PC Mode on the arcade logic: the same factor (docs/pcmode.md)
                 total = int32_t(float(int16_t(total)) * pm_table(pm_seat_char(int(p & 0xFF))).damage);
             }
+            total = shot_scaled(total);   // Shot Damage (never in PC Mode: its factor above is the damage)
             if (int32_t(uint32_t(total) << 16) > 0) {
                 uint32_t slot = four ? part_tally_at(int(p)) : G::part_tally + (p & 0xFF) * 2;
                 mem.at<uint16_t>(slot) = uint16_t(mem.at<uint16_t>(slot) + total);
                 mem.at<uint16_t>(G::hit_damage) = uint16_t(mem.at<uint16_t>(G::hit_damage) + total);
             }
+        }
+        if (cls == 8 && (part.flags & 0x80000000u) && cut_chest_torn(type)) {   // (ours: the cut creatures', as the game's own zombies)
+            part_damage_head_off(pa);
+            part.flags &= ~0x80000000u;
         }
         if (P::pc || mem.at<int16_t>(G::game_mode) == 4 || gAttractGore) {
             if (effect == 1) {
@@ -307,6 +322,10 @@ template <class P> void Game<P>::part_hit(uint32_t pa)
                 part_hit_class17(pa);
                 sound_cue(P::pc ? 0x20 : 0xA0120A);
             } else {
+                {   // (sprays: what the hit did to the part)
+                    const BodyPart& now = mem.at<BodyPart>(pa);
+                    bloodSizes.next = BloodSizes::ofHit(now.w78 != woundsBefore, severed || (now.flags & ~flagsBefore & 0x80000000u) != 0);
+                }
                 blood_burst_spawn(pa);
             }
             Obj& b = mem.at<Obj>(mem.u32(G::body_current));

@@ -94,8 +94,10 @@ template <class P> void Game<P>::hud_ammo_draw(uint32_t task)
             // weapons (ours, game/weapons.h): a magazine of more than 6: one bullet (the HUD draws "x N" beside it, as
             // the lives above 5)
             int shown = int8_t(mem.template at<uint8_t>(pl + 0x3D));
-            if (weaponHooks && shown > 6)
-                shown = 1;
+            // weaponhud (user 2026-12-17, Horde / Survival): none of the game's own: the HUD draws a bullet a round, tight
+            // and leaning, beside the weapon's icon (game/hud.cpp ammoBullets); the arcade / PC HUD stays original
+            if (weaponHooks)
+                shown = 0;
             const bool none = noAmmoRow && p == 0;   // (totd6: TotD 0, player 1: every place put out)
             if (none)
                 shown = 0;

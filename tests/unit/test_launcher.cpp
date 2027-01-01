@@ -3,6 +3,8 @@
 #include "check.h"
 
 #include "game/launcher.h"
+#include "game/cosmods.h"
+#include "util/menu_clock.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -183,6 +185,31 @@ TEST(launcher, mixed_models_round_trip)
     CHECK_EQ(game::mixedModelsKey(0), std::string("none"));
 }
 
+TEST(launcher, autoplay_and_freeze_key)
+{
+    // GitHub #114 (autoplay= starts Arcade at launch, off by default) and #112 (freezekey=: 0 off, 1 Pause / Break
+    // (default), 2 Scroll Lock, 3 F2, 4 F6; out of range clamps)
+    LaunchConfig::readOnly = false;
+    const std::string dir = test::tempDir("launcher_autoplay");
+    const std::string a = dir + "/a.ini";
+    LaunchConfig d;
+    CHECK(!d.autoPlay);
+    CHECK_EQ(d.freezeKey, 1);
+    d.autoPlay = true;
+    d.freezeKey = 3;
+    d.save(a);
+    CHECK(asMap(readIni(a)).at("autoplay") == "1");
+    CHECK(asMap(readIni(a)).at("freezekey") == "3");
+    LaunchConfig l;
+    CHECK(l.load(a));
+    CHECK(l.autoPlay);
+    CHECK_EQ(l.freezeKey, 3);
+    writeIni(dir + "/b.ini", {{"freezekey", "99"}});
+    LaunchConfig m;
+    CHECK(m.load(dir + "/b.ini"));
+    CHECK_EQ(m.freezeKey, 4);
+}
+
 TEST(launcher, paths_relative_to_package)
 {
     LaunchConfig::readOnly = false;
@@ -307,4 +334,48 @@ TEST(launcher, frame_rates_and_songs)
     CHECK_NEAR(game::shotFlashScaleOf(0), 0.5, 0);
     CHECK_NEAR(game::shotFlashScaleOf(1), 1.0, 0);
     CHECK_NEAR(game::shotFlashScaleOf(9), 1.5, 0);
+}
+
+// Menu Color (user 2026-12-23 "red should be default ... menu color and blood color as separate"): its own setting, red whatever the
+// Blood Color of an older launcher.ini; Rainbow Blood's Blood and Menu Color rows switch each alone
+TEST(launcher, menu_clock)
+{
+    // the menus' timers: the real clock, except in --input-test, where one frame moves it by at most 50 ms
+    using C = util::MenuClock;
+    C real;
+    const uint64_t a = SDL_GetTicks(), b = real.now(), c = SDL_GetTicks();
+    CHECK(a <= b && b <= c);
+    CHECK_EQ(C::capped(1000, 500, 500), uint64_t(1000));
+    CHECK_EQ(C::capped(1000, 500, 516), uint64_t(1016));   // (a normal frame: the time it took)
+    CHECK_EQ(C::capped(1000, 500, 2500), uint64_t(1050));  // (a 2 s stall: 50 ms)
+}
+
+TEST(launcher, menu_color_apart_from_blood)
+{
+    LaunchConfig::readOnly = false;
+    const std::string f = test::tempDir("launcher_menucolor") + "/launcher.ini";
+    { std::ofstream(f) << "blood=1\nbloodv=2\n"; }
+    LaunchConfig c;
+    c.load(f);
+    CHECK_EQ(c.blood, 1);
+    CHECK_EQ(c.menuColor, 0);
+    c.menuColor = 5, c.menuColorRgb = 0x2040C0, c.blood = 0;
+    c.save(f);
+    LaunchConfig d;
+    d.load(f);
+    CHECK_EQ(d.menuColor, 5);
+    CHECK_EQ(d.menuColorRgb, 0x2040C0);
+    CHECK_EQ(d.blood, 0);
+    float rgb[3];
+    game::rainbowBloodConfigure(true, {{"colours", "Off"}, {"menu", "Rainbow"}, {"hud", "Both"}});
+    CHECK(!game::rainbowBloodSettings().blood());
+    CHECK(game::rainbowBloodSettings().on);   // (its HUD row still works)
+    CHECK_EQ(game::rainbowBloodSettings().hud, 3);
+    CHECK(game::rainbowMenuColour(1.0, rgb, true));
+    game::rainbowBloodConfigure(true, {});
+    CHECK(game::rainbowBloodSettings().blood());
+    CHECK(!game::rainbowMenuColour(1.0, rgb, true));
+    game::rainbowBloodConfigure(false, {{"menu", "Rainbow"}});
+    CHECK(!game::rainbowBloodSettings().blood());
+    CHECK(!game::rainbowMenuColour(1.0, rgb, true));
 }

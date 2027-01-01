@@ -178,6 +178,14 @@ private:
     double since_ = 0;
 };
 
+// vr116 (issue #116): either trigger held, with a hysteresis: a pull counts from 0.6, and stays held until both are
+// back under 0.4 (a trigger resting near one threshold does not flicker); Scene::frame keeps the state
+inline bool triggerHeldNext(bool wasHeld, float left, float right)
+{
+    const float th = wasHeld ? 0.4f : 0.6f;
+    return left > th || right > th;
+}
+
 // --vr-preview-test's math part: known rays -> known arcade points; prints each failure, returns the failures
 int selfTest(int& checks);
 

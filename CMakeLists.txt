@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 # THE version (a release: change this line only): the exes' VERSIONINFO, the main menu's corner, hotd --version
-project(hotd_m2 VERSION 1.4.1 LANGUAGES C CXX)
+project(hotd_m2 VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,20 +60,49 @@ set(HOTD_GAME_SOURCES
     src/game/host.cpp
     src/game/boot.cpp
     src/game/attract.cpp
+    src/game/zombie_looks.cpp
     src/game/name_entry.cpp
     src/game/runtime.cpp
     src/game/chapter.cpp
     src/game/diff_replay.cpp
     src/game/stand_ins.cpp
+    src/game/heel_lift.cpp
+    src/game/syndy_arms.cpp
+    src/game/mrg_moves.cpp
+    src/game/own_shadow.cpp
+    src/game/cut_gore.cpp
+    src/game/cut_wounds.cpp
+    src/game/cut_stump.cpp
+    src/game/cut_fall.cpp
+    src/game/cut_flinch.cpp
+    src/game/pose_page.cpp
+    src/game/syndy_fall.cpp
+    src/game/syndy_legs.cpp
+    src/game/zombieplay.cpp
     src/game/creature.cpp
+    src/game/charmaker_draw.cpp
+    src/game/charmaker_colors.cpp
+    src/game/charmaker_fit.cpp
+    src/game/packparts.cpp
+    src/game/packparts_audit.cpp
+    src/game/charmaker_headfix.cpp
+    src/game/charmaker_page.cpp
+    src/game/charmaker_view.cpp
+    src/game/charmaker_packview.cpp
+    src/game/charmaker_probe.cpp
+    src/game/charmaker_thumbs.cpp
     src/game/enemy_support.cpp
     src/game/t1_bounds.cpp
     src/game/palette.cpp
     src/game/palette_anim.cpp
     src/game/view.cpp
     src/game/audio.cpp
+    src/game/civ_voice.cpp
+    src/game/hurt_sound.cpp
     src/game/flow.cpp
     src/game/hud.cpp
+    src/game/hud_mods_draw.cpp
+    src/game/hud_mods_export.cpp
     src/game/players.cpp
     src/game/clear.cpp
     src/game/ending.cpp
@@ -81,30 +110,84 @@ set(HOTD_GAME_SOURCES
     src/game/files_check.cpp
     src/game/launcher.cpp
     src/game/installer.cpp
+    src/game/setup_window.cpp
     src/game/frontend.cpp
     src/game/gallery_remake.cpp
     src/game/gallery_re.cpp
     src/game/frontend_pcmode.cpp
+    src/game/frontend_charsel.cpp
     src/game/frontend_jukebox.cpp
     src/game/frontend_remake.cpp
     src/game/frontend_range.cpp
+    src/game/frontend_creator.cpp
+    src/game/frontend_pack.cpp
     src/game/frontend_remake_pages.cpp
+    src/game/frontend_mods.cpp
+    src/game/frontend_settings.cpp
     src/game/jukebox.cpp
     src/game/jukebox_measure.cpp
+    src/game/song_pick.cpp
+    src/game/song_pick_menu.cpp
     src/game/pcmode_scores.cpp
     src/game/bossmode.cpp
     src/game/survival.cpp
+    src/game/survival_check.cpp
+    src/game/survival_dogs.cpp
+    src/game/survival_room.cpp
+    src/game/survival_walkers.cpp
+    src/game/survival_looks.cpp
+    src/game/survival_fall.cpp
+    src/game/survival_custom.cpp
+    src/game/survival_scores.cpp
     src/game/engage.cpp
     src/game/weapons.cpp
+    src/game/stage_walls.cpp
     src/game/menu_pages.cpp
+    src/game/mod_rules.cpp
+    src/game/pack_blood.cpp
+    src/game/pack_cards.cpp
+    src/game/hud_cards.cpp
+    src/game/pack_page.cpp
+    src/game/pack_sweep.cpp
+    src/game/gallery_subject.cpp
+    src/game/pack_preview.cpp
+    src/game/pack_scene.cpp
+    src/game/effect_demo.cpp
+    src/game/effects_page.cpp
     src/game/ragdoll.cpp
+    src/game/rigswap.cpp
+    src/game/wound_stage.cpp
+    src/game/rig_audit.cpp
+    src/game/rig_gap.cpp
     src/game/cosmods.cpp
+    src/game/blood_marks.cpp
+    src/game/body_blood.cpp
+    src/game/blood_owner.cpp
+    src/game/addon_page.cpp
+    src/game/proto_page.cpp
+    src/game/addon_test.cpp
+    src/addon/hotd2/hotd1_engine.cpp
+    src/game/hotd2fx.cpp
+    src/game/draw_space.cpp
+    src/game/bodies_stay.cpp
+    src/game/gunflash.cpp
+    src/game/hotd2blood.cpp
+    src/game/hotd2hits.cpp
+    src/game/hotd2splash.cpp
+    src/game/held_weapon.cpp
+    src/game/hotd2nameentry.cpp
+    src/game/poolfloor.cpp
+    src/game/hotd2magician.cpp
+    src/game/typewriter.cpp
+    src/game/typewriter_look.cpp
     src/game/pause.cpp
     src/game/pads.cpp
     src/game/lightguns.cpp
+    src/game/gun_feedback.cpp
     src/game/wiimote_protocol.cpp
     src/game/wiimote.cpp
     src/game/pads_test.cpp
+    src/game/charsel_pads_test.cpp
     src/game/keybinds.cpp
     src/game/pad_prompts.cpp
     src/game/menu_cursor.cpp
@@ -114,6 +197,11 @@ set(HOTD_GAME_SOURCES
     src/game/typing_hud.cpp
     src/game/typing_packs.cpp
     src/game/scene_view.cpp
+    src/game/scene_script.cpp
+    src/game/scene_player.cpp
+    src/game/scene_standins.cpp
+    src/game/scene_cli.cpp
+    src/game/scene_backdrop.cpp
     src/game/free_cam.cpp
     src/game/photo_mode.cpp
     src/net/net_game.cpp
@@ -133,12 +221,27 @@ if(ANDROID)
     add_library(hotd SHARED src/main.cpp src/util/android_app.cpp)
     set_target_properties(hotd PROPERTIES OUTPUT_NAME main)
     target_link_libraries(hotd_flags INTERFACE android log EGL)
+    # mobile (2026-12-17, docs/mobile.md): the phone / tablet APK (tools/make_android_apk.ps1): touch controls, no VR, its own package
+    option(HOTD_PHONE "Android phone / tablet build (touch controls, no VR)" OFF)
+    if(HOTD_PHONE)
+        target_compile_definitions(hotd_flags INTERFACE HOTD_PHONE HOTD_ANDROID_PACKAGE="com.tawhid.hotdrewrithe.phone")
+    endif()
     target_link_options(hotd PRIVATE "-Wl,-z,max-page-size=16384")   # (16 KB pages: newer Android; the Quest's 4 KB too)
     target_compile_options(hotd_flags INTERFACE -Wno-error=format-security)   # (the NDK's default; the game's printf helpers)
 else()
     add_executable(hotd src/main.cpp)
 endif()
 target_link_libraries(hotd PRIVATE hotd_game_obj hotd_flags)
+# the menus' rows are built on the stack (menuCategoryRows alone: 730 KB; with main's frame 920 KB of Windows' 1 MB):
+# 8 MB, as Linux and macOS give a program's main thread
+if(MSVC)
+    target_link_options(hotd PRIVATE /STACK:8388608)
+endif()
+
+# the HOTD2 add-on's importer (src/addon/hotd2): the setup's add-on page builds the pack with it
+add_subdirectory(src/addon/hotd2)
+add_subdirectory(src/addon/hotdp)
+target_link_libraries(hotd_flags INTERFACE hotd2_import hotdp_import)
 
 # Netplay (docs/netplay.md): UDP + Monocypher 4.0.3 (src/third_party/monocypher, CC0 / BSD-2-Clause) on every system,
 # so every PC speaks the same protocol (cross-play); random bytes from the OS
@@ -287,7 +390,17 @@ add_library(hotd_engine STATIC
     src/assets/arcade_categories.cpp
     src/assets/creature_pose.cpp
     src/game/gallery.cpp
+    src/game/gallery_wounds.cpp  # (the damage steps on a HOTD2 rig)
+    src/game/gallery_clips.cpp   # (galanim: a HOTD2 rig's own clips in the Gallery: the list, the choice, the time)
+    src/game/h2idle.cpp
     src/game/pm_portraits.cpp
+    src/game/charmaker.cpp
+    src/game/modchars.cpp
+    src/game/charsel_tabs.cpp
+    src/game/charkind.cpp     # (fe2: a mod character's type and chapter: the HOTD2 tab's and Gallery section's order)
+    src/game/charmaker_audit.cpp
+    src/game/unlocks.cpp
+    src/game/touch_input.cpp
     src/game/gallery_cut.cpp
     src/assets/arcade_loader.cpp
     src/assets/arcade_palette_fx.cpp
@@ -297,7 +410,9 @@ add_library(hotd_engine STATIC
     src/game/event_script.cpp
     src/render/gl.cpp
     src/render/gl_backend.cpp
+    src/render/hair_strands.cpp
     src/render/renderer.cpp
+    src/render/shader_warm.cpp
     src/render/overlay.cpp
     src/render/ttf.cpp
     src/render/bidi.cpp
@@ -305,13 +420,27 @@ add_library(hotd_engine STATIC
     src/game/subtitles.cpp
     src/render/crt.cpp
     src/render/gamma.cpp
+    src/render/flicker.cpp
     src/util/png.cpp
     src/util/png_read.cpp
     src/util/jpeg_read.cpp
     src/util/recolour.cpp
+    src/assets/ground_patch.cpp
     src/assets/mods.cpp
+    src/assets/shared_pictures.cpp
+    src/assets/mod_audio.cpp
+    src/assets/mod_log.cpp
+    src/game/hud_mods.cpp   # (engine: mod_log lists a mod's HUD ids; content side only, no game state)
+    src/util/crash_asset.cpp
     src/assets/model_import.cpp
+    src/assets/rig.cpp
+    src/assets/rig_loose.cpp
+    src/assets/rig_mix.cpp
+    src/assets/clip_pose.cpp   # (galanim: a glTF clip sampled; the scene player, the rig swaps, the Gallery)
+    src/assets/rig_test.cpp
+    src/assets/rig_export.cpp
     src/game/sights.cpp
+    src/game/mod_sights.cpp   # (h2front: a mod's own crosshairs, its default one while it is On)
     src/game/sight_art.cpp
     src/game/preview_art.cpp
     src/util/pe_icon.cpp
@@ -434,10 +563,13 @@ option(HOTD_HORDE_MODE "Horde Mode (Experimental / Proof of Concept) with the ex
 set(HOTD_HORDE OFF)
 if(HOTD_EXPERIMENTAL_MODES OR HOTD_HORDE_MODE)
     set(HOTD_HORDE ON)
-    target_sources(hotd_game_obj PRIVATE src/game/horde.cpp)
+    target_sources(hotd_game_obj PRIVATE src/game/horde.cpp src/game/horde_mix.cpp)
 endif()
 target_compile_definitions(hotd_flags INTERFACE HOTD_HORDE=$<IF:$<BOOL:${HOTD_HORDE}>,1,0>)
 message(STATUS "Horde Mode: ${HOTD_HORDE}")
+# (hotd_engine too: pm_portraits.cpp there reads Frontend, whose members depend on it; without it the two saw
+# different class layouts)
+target_compile_definitions(hotd_engine PUBLIC HOTD_HORDE=$<IF:$<BOOL:${HOTD_HORDE}>,1,0>)
 # VR mode (docs/vr.md): the VR frame, the desktop preview and the aim (always built: nothing runs without --vr);
 # HOTD_OPENXR=ON adds the OpenXR backend (needs the Khronos OpenXR SDK's loader: find_package(OpenXR), Apache 2.0)
 target_sources(hotd_game_obj PRIVATE src/vr/vr.cpp src/vr/vr_aim.cpp src/vr/vr_check.cpp src/vr/vr_preview.cpp src/vr/vr_scene.cpp)

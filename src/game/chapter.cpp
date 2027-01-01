@@ -51,9 +51,9 @@ void Runtime::InitSetPlayerTask()
 
 // the PC's screen fade (Runtime::PcFade): 0x568730 sets the target and the time; 0x57CCE0 moves the level by
 // (target - level) x elapsed / time left each drawn frame, i.e. a straight line
-void Runtime::pcFadeStart(float from, float to, int ms)
+void Runtime::pcFadeStart(float from, float to, int ms, bool own)
 {
-    pcFade = PcFade{from, to, frameCount, std::max(1, ms * 60 / 1000)};
+    pcFade = PcFade{from, to, frameCount, std::max(1, ms * 60 / 1000), own};
 }
 
 float Runtime::pcFadeLevel() const
@@ -73,6 +73,10 @@ void Runtime::chapter_start(int chapter, int event, int players, int mode)
     mem.at<int8_t>(G::event_index) = int8_t(event);
     apply_settings();
     const int32_t lives = mem.at<uint8_t>(0x51F5B1);
+    // ours: player 1's CONTINUE? / GAME OVER three cells further left (the places' table 0xCA714: x 7). With both players
+    // out its digit (x + 0x16, three cells wide) covered the first letter of player 2's (x 29)
+    if (mem.at<int8_t>(0xCA714) == 7)
+        mem.at<int8_t>(0xCA714) = 4;
     // game_new (0x25C40), the game part: game_difficulty_set (0x26490: the dynamic difficulty's start value from
     // table 0xAB278 by the difficulty setting, 0x520714 / 0x520718 = 1, hits_counter 0), the route history
     // (scene_history 0x520720: 4 x 16 bytes of 0xFF), hostages_appeared -1, hostages_rescued 0
@@ -125,6 +129,10 @@ void Runtime::chapter_start(int chapter, int event, int players, int mode)
             pl.rounds = pm_full_rounds(p);
             pl.empty = 0;
             pl.continue_timer = 0;
+            // PlStartInit's torches past the lives start burnt out (0x2D, past the 42 frames of the burn-out): left 0,
+            // hud_lives_draw played that on them, and five lamps showed for a moment with three lives
+            for (uint32_t i = uint32_t(std::clamp(pl.lives, 0, 5)); i < 5; ++i)
+                mem.at<uint8_t>(0x51F5C0 + uint32_t(p) * 10 + i * 2 + 1) = 0x2D;
         } else {
             pl.state = 9;
         }
@@ -188,7 +196,8 @@ void Runtime::game_chapter_start()
     chapterChanged = chapter;
     retry_point_take();   // (#5)
     if (log)
-        log("chapter " + std::to_string(chapter + 1) + " starts (event " + std::to_string(int(mem.at<int8_t>(G::event_index))) + ")");
+        log("chapter " + std::to_string(chapter + 1) + " starts (event " + std::to_string(int(mem.at<int8_t>(G::event_index))) + ", rescued " +
+            std::to_string(retryPoint.rescued) + " of " + std::to_string(retryPoint.appeared) + ")");
 }
 
 // 0x25DA0 chapter_load: the port's (src/port/game_flow.cpp), with the runtime's set-up around it: the 2D RAMs and
@@ -310,6 +319,10 @@ void Runtime::shadow_update(uint32_t obj)
         shadow_projection(plane);
     }
     shadowFloor_ = mem.f32(0x51FE18);
+    // testing (GitHub #91, HOTD_SHADOW_TRACE=1): each Murrer's height over the floor its shadow is projected onto
+    if (static const bool shadowTrace = std::getenv("HOTD_SHADOW_TRACE") != nullptr; shadowTrace && mem.at<int16_t>(obj + 0xCC) == 6)
+        std::printf("MSHADOW %llu task %X pc %d pcworld %d creature y %.2f floor %.2f gap %.2f\n", (unsigned long long)frameCount, obj,
+                    int(pc_path()), int(pcFor(kMixWorld)), mem.f32(obj + 0x24), shadowFloor_, mem.f32(obj + 0x24) - shadowFloor_);
 }
 
 // 0x4B300 world_draw_task, the game-state part (the engine draws the world itself): the world's light from the zone's

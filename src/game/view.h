@@ -3,11 +3,15 @@
 // matrix), with the arcade's projection (focal length 496 on a 496 x 384 screen).
 #pragma once
 
+#include "game/blood_owner.h"
 #include "assets/arcade_anim.h"
 #include "assets/arcade_categories.h"
 #include "assets/arcade_loader.h"
 #include "assets/pc_loader.h"
+#include "game/blink_smooth.h"
 #include "game/ragdoll.h"
+#include "game/own_shadow.h"
+#include "game/rigswap.h"
 #include "game/runtime.h"
 #include "render/renderer.h"
 
@@ -46,6 +50,25 @@ public:
               const std::string& pcDir = {}, int blood = 0, ModelMix mix = {});
     // perf (2026-10-21): init in two parts: prepare (the files, the models, the decal layers; no GL, so on any thread:
     // the next chapter's view during the chapter clear) and finish (the GL part: shaders, upload; on the GL thread)
+    // what a worker needs to make the On mods' models and pictures for the next chapter (prepare), copied on the main
+    // thread (modsAhead, null: no mods); finish takes them only when the mods and the stage's models are still the same
+    struct ModsAhead {
+        std::vector<ModPack> on;
+        uint64_t at = 0;                       // TexturePacks::generation
+        RigSwap::StageSlots slots;
+        std::set<uint32_t> aliases;            // zombielooks::Config::models
+        // no view yet (the menu's first ones): prepare works the slots out from the packs and these picked characters (their
+        // place in modchars::list, how many mesh copies), as the view's rigs will have them; finish checks that they agree
+        bool slotsToMake = false;
+        std::vector<std::pair<int, int>> picked;
+    };
+    std::shared_ptr<const ModsAhead> modsAhead() const;
+    static std::shared_ptr<const ModsAhead> modsAheadOfFirst();   // the same before there is a view
+    struct ModsMade {
+        StageReplacements repl;
+        std::vector<uint32_t> keys;            // the stage's models they were made for (without the typewriter)
+        uint64_t at = 0;                       // (0: not made)
+    };
     struct Prepared {
         int chapter = 0, blood = 0;
         ModelMix mix;   // (mixmodels)
@@ -58,12 +81,16 @@ public:
         CreatureAnimations anim;
         std::map<int, ArcadeSource::Skin> skins;
         std::unique_ptr<StageData> stage, pcStage;
+        ModsMade mods, pcMods;                 // for stage, pcStage
+        // the engine's own models a stage gets before its upload (view.cpp addEffectModels), made by prepare, put in by finish
+        struct Effects { std::map<uint32_t, Model> models; std::set<uint32_t> ground; };
+        Effects effects, pcEffects;
         std::string pcErr;   // the PC stage could not be loaded (the arcade models are drawn)
-        uint64_t setupMs = 0, stageMs = 0, pcNs = 0, layersNs = 0;
+        uint64_t setupMs = 0, stageMs = 0, pcNs = 0, layersNs = 0, warmNs = 0;   // (menulag: warmNs the rig files read ahead)
     };
     static std::unique_ptr<Prepared> prepare(const std::string& regions, const std::string& dumps, const std::string& texsets,
                                              int chapter, const std::string& pcDir = {}, int blood = 0, bool background = false,
-                                             ModelMix mix = {});
+                                             ModelMix mix = {}, std::shared_ptr<const ModsAhead> mods = {});
     bool finish(std::unique_ptr<Prepared> p, std::string& err);
     // remakefix: a camera cut between two frames' Runtime::camera (the menu's live attract cross-fades there)
     static bool cameraCut(const float* a, const float* b);
@@ -71,6 +98,9 @@ public:
     // menus3: the custom blood colour (0xRRGGBB; -1 none) changed in place (the arcade models' palette entry 1023:
     // drawn so from the next frame; the PC models' blood pages keep the colour they were loaded with)
     void setBloodCustom(int rgb) { bloodCustom_ = rgb; }
+    // #103 (3): Video > PC Renderer: Direct3D: the PC pages loaded from now on in their 16-bit colours (PcConfig::direct;
+    // as the blood colour, the pages loaded keep their colours until the next load)
+    static void setPcDirectTextures(bool on);
 
     // the camera of the last frame (the runtime's view matrix)
     void updateCamera(const Runtime& rt);
@@ -108,6 +138,7 @@ public:
     // pieces wholly outside the game camera's view (any direction, behind it too) are added as DrawItem::around
     // (drawn by the eyes only), the strips' pieces as before. Draw-only; false (always outside VR): as before
     bool vrAround = false;
+    float holdWaterScroll = -1.0f;   // testing (HOTD_WATER_CHECK): >= 0: the scrolling water held at this many texels
     // vr: the game camera of a frame as camera -> world (row-major 3x3 rotation, columns right / up / forward of the
     // left-handed camera, then the eye's position): Runtime::camera inverted (the eye-independent aim reference)
     static void cameraToWorld(const float* coproCamera, float rot[9], float pos[3]);
@@ -124,6 +155,9 @@ private:
     // ipolish: the door-sized models the game draws (not world placements): their triangles in model space (9 floats
     // each); each frame the drawn ones are placed by their matrices into walls_ past its first staticWalls_ objects
     std::map<uint32_t, std::vector<float>> propWalls_;
+    std::map<uint32_t, std::vector<float>> propGround_;   // P41: the models the game draws itself with a floor to lie on (RagdollWalls::props), model space
+    // (model, task) -> the frame it was last drawn, for how many in a row: smoke and bursts change their model as they play, a floor stays
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint64_t, int>> propSeen_;
     size_t staticWalls_ = 0;
     std::unique_ptr<ArcadeSource> source_;
     std::unique_ptr<StageData> stage_;
@@ -141,6 +175,8 @@ private:
     std::unique_ptr<CreatureCategories> partCats_;   // (Mixed only: the part IDs' categories)
     mutable std::set<uint32_t> mixLogged_;            // HOTD_MIX_LOG: each model's row said once
     CreatureAnimations anim_;
+    PartShadows partShadows_;               // the parts mods replace: shadows of their own (game/own_shadow.h)
+    RigSwap rigs_;                          // rigswap (game/rigswap.h): the rig mods' characters (draw only)
     std::vector<DrawItem> world_;           // resolved once
     std::vector<Placement> placements_;     // this frame's creature / object placements (stable while drawing)
     std::set<uint32_t> missingModels_;
@@ -160,28 +196,44 @@ private:
     std::vector<DrawItem> extraWorld_;
     std::map<uint32_t, int> extraRomIndex_;
     bool ensureExtra(int stage, const Runtime& rt);
+    void bodyBlood(const Runtime& rt, DrawItem& d, const DrawModel& dm) const;   // game/body_blood.h: a body that bleeds its own color
+    int packBloodNow(const Runtime& rt, int rgb, uint32_t creature) const;       // bodyblood::kRainbow: its color this frame
+    BloodOwners bloodOwners_;                                                    // game/blood_owner.h (a pack's Creature Blood on)
+    StageData* charLookSet(int type, uint32_t model, const Runtime& rt, Renderer& renderer, int& set);   // creator
     // the viewer's actors with a texture area of their own (Runtime::actorAreas): the extra stage's sets given their
     // colour rows (the Gallery's look), for that loaded stage
     const StageData* actorRowsFor_ = nullptr;
     std::set<int> actorRowsSets_;
+    int actorLookSeen_ = 0;   // (Runtime::actorLookGen the rows were taken at)
     std::set<uint32_t> actorMissLogged_;   // pmfix: actor models drawn without their area's set (logged once)
     // attract2: started ahead (the prologue's first frame): the arcade stage now, the slow rest (extraWork: the PC
     // stage or the decal layers) on a worker thread; ensureExtra takes the result
     struct ExtraLoad {
         std::unique_ptr<StageData> a, p;   // the arcade stage, the PC one (model source PC)
         std::string err;
+        // the On mods' pictures and models for them, made on the worker (with the HOTD2 pack 0.5-1 s of a frame before);
+        // modsAt: the mods they were made with (TexturePacks::generation; 0: none made)
+        StageReplacements replA, replP;
+        uint64_t modsAt = 0;
     };
     // perf (2026-10-21): the whole load on the worker, with its own sources (arcadeCfg_ / pcCfg_: nothing shared with
     // the drawing); also the ending's staff roll (Chapters 3, 2, 1's worlds, each loaded ahead of the next; were
     // 1.3 s frames each with the arcade models)
-    void prefetchExtra(int stage, const Runtime& rt);
+    void prefetchExtra(int stage, const Runtime* rt);
+public:
+    // waits for that worker: for a view that outlives main (its worker uses statics that are destroyed first)
+    // set by the host before finish / init (Survival Mode: 3): this chapter's world too, on a worker while the view's own is
+    // sent to the graphics card (the cut creatures' and walkers' textures: was a frame of a second as the first round began)
+    int extraAhead = -1;
+    void waitAhead() const { if (prefetch_.valid()) prefetch_.wait(); }
+private:
     ArcadeConfig arcadeCfg_;
     std::unique_ptr<PcConfig> pcCfg_;   // (model source PC)
-    std::vector<uint32_t> extraIds(const Runtime& rt) const;   // the model IDs an extra stage loads
+    std::vector<uint32_t> extraIds(const Runtime* rt) const;   // the model IDs an extra stage loads
     std::vector<ArcadeSource::SkinRequest> extraSkins() const;   // rpolish: the skins (bellies) an extra stage builds too
     std::unique_ptr<StageData> loadExtraArcade(int stage, const Runtime& rt, std::string& err);
     ExtraLoad extraWork(int stage, std::unique_ptr<StageData> a);
-    bool finishExtra(int stage, std::unique_ptr<StageData> a, std::unique_ptr<StageData> p, const Runtime& rt, uint64_t t0);
+    bool finishExtra(int stage, ExtraLoad r, const Runtime& rt, uint64_t t0);
     int prefetchStage_ = -1;
     // declared after pcSource_: destroyed (waited for) before the worker's source goes
     std::future<ExtraLoad> prefetch_;
@@ -202,6 +254,15 @@ private:
     std::map<uint32_t, int> romIndexById_;  // arcade placement ID -> its table index (the PC world's objects by ID)
     std::map<uint32_t, const Placement*> arcadePlacementById_;   // the first arcade placement of each world ID (pcfix)
     std::set<uint32_t> pcRebased_;          // PC world objects the game drew (logged once)
+    // Video > Blink Smoothing (game/blink_smooth.h): which tasks blink, and each drawing task's models of the last frame
+    // it drew with that frame's camera (drawn again, at half, on its blink's off frames)
+    struct BlinkHeld {
+        std::vector<DrawModel> models;
+        float camera[12] = {};
+        uint64_t frame = 0;
+    };
+    BlinkTracker blink_;
+    std::map<uint32_t, BlinkHeld> blinkHeld_;
     std::multimap<uint32_t, int> romIndicesById_;   // every table index of an ID (the bonus room's 0x1920 stands at 5 and 9)
     // pcfix (GitHub #51): the table index of a PC world object by ID; an ID the table holds more than once (the Chapter 4
     // bonus room's room4_03a at indices 5 and 9) takes the one the draw zone lists, else the first
@@ -226,6 +287,7 @@ private:
     uint32_t colorRowsSerial_ = 0;          // Runtime::colorRowsSerial last applied (s1: color_row_set)
     uint32_t palAnimSerial_ = ~0u;          // Runtime::polyPaletteAnim.serial last sent (palanim)
     uint16_t bloodEntry_ = 0;             // polygon palette entry 1023 last sent (the blood colour, arcade models)
+    void charWounds(const Runtime& rt, DrawItem& d, int seat, uint32_t model) const;   // creator2: a custom creature's own blood
     int bloodCustom_ = -1;                // display: the custom blood colour 0xRRGGBB (experimental), else -1
     int xlatBlood_ = -1;                  // the custom colour last put into the blood rows' translation (-1 none)
 };

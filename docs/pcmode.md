@@ -539,6 +539,55 @@ logic, its car model, its small picture): only the **drawn body** differs.
   Remake tombstones (0xA4): near the mask's edge the PC backdrop's warm pixels (blue under red / green) are keyed out.
   Classic High Scores: the character column at 0x200 (was 0x1F0), its names never nearer than 0x20 to the score.
 
+## Zombie Characters (zombieplay, 2026-12-17; ours, not THOTD.EXE's; protocol 23)
+
+User: "add all zombie models (if they look like they have human bodies) including the magician as playable characters
+similar to the researchers, Sophie and Dr. Curien." Characters 20.. of the pick (the Extra Characters' last is 19),
+a **Zombie Characters** group (the plain human-bodied zombies) and a **Special Characters** group (The Magician, Syndy
+the cut character). The roster is one data table, `src/port/zombie_chars.h`; the reasons for every row and what was left
+out (monkeys, dogs, slugs, short zombies; the fat and buff ones are Character Creator builds) are in the worker's
+ROSTER.md (private notes).
+
+- **Rules / first person.** As the Extra Characters: each plays by one PC character's rules (`base`: hit points, rounds,
+  damage, reload, hit size, its body type in the game logic), so gameplay stays first person and the game state is the
+  base's exactly; only the drawn body differs (`Runtime::actor_pm_sync`, draws only).
+- **The body (game/zombieplay.cpp).** The players' bodies are the 20-joint human skeleton, the zombies' their own 17- /
+  15-part trees; both have the same part CLASSES (the part role table's byte 3: head 1, chest 8, hips 9, arms 2 / 4 / 6
+  and 3 / 5 / 7, legs 10 / 12 / 14 / 14 and 11 / 13 / 15 / 15). `zp::classMap` maps each human part model to the
+  creature's part of the same class (the human coat tails, a toe the creature has not: model 0, not drawn; a weapon hand
+  or an iron arm (classes 16 / 17): the next unused child of the parent's mate), `Runtime::coop4_part_map` falls back to
+  it when the trees differ, and `zp::retarget` places each part with the human's drawn joint TURNS on the creature's own
+  bone offsets (so its limbs keep their length and its joints meet), the roots on the body's axes, scaled by the
+  creature's body scale, the feet set where the human's were. Every cut-scene motion therefore plays, whatever it is
+  (the zombie has the same joints; no motion of its own is needed: a creature's own motions are 17-joint records that
+  the 20-joint players' scenes do not drive). Players 3 / 4's copies, the ending's bodies and PC Mode go through the
+  same `actor_dress`. The opening car keeps the car's own figures for these seats (its seats are built from 20-joint
+  bodies only). Syndy plays as the women do (`actorFemale`: the jump down's woman's version).
+- **Textures.** The creatures' arcade textures are in the chapters' areas: `actor_areas_update` gives their parts the
+  area (and colour rows) where the game draws them (the Gallery's look), as it does for Dr. Curien.
+- **Voices.** The cut-scene voices are always the original lines (Rogan, Rogan and G, or G, as each scene has them).
+  The player's hurt cry (`Game::voice_cue`, the hit cries 0xA01455-0xA0145A) is the character's own where it has one:
+  each zombie's hit voice (the enemies' voice table 0xC6880, its type's set), the Magician's boss cry 0xA0145C, the
+  researchers' scream (the table 0xC6860 / 0xC6870, the first entry: no random draw, so the game state stays the base's).
+  The PC's six and every default stay as they were. The roster row's `hurtType` / `hurtCue` is the one field to change.
+- **Unlock.** Any Chapter 4 finish (the ending over, Arcade or PC Mode, any difficulty, continues allowed) unlocks them,
+  kept in the settings folder's `unlocks.ini` (`[unlocks] game_cleared = 1`, game/unlocks.h, shared with the Character
+  Maker's Creature group). Locked, the pick screens are exactly as before (the arrows stop at 19). Testing: HOTD_UNLOCK_ALL=1
+  (nothing written); the CLI picks (`--char`, `--pc-char`) ignore the lock.
+- **Online (protocol 23).** Characters 1-31 in the settings, CONFIRM, ROSTER and an input's character bits; the roster ends
+  at `net::kPmCharMax` and anything past it is refused as before (no crash, the packet is dropped). A peer's pick is
+  accepted if it is a valid roster id whatever this PC has unlocked (the body is drawn from the id alone: no model
+  data is sent).
+- **TotD 0 typewriter.** It sits on the chest part of every body, each with its own placement (`zp::typewriterPlace`: scale,
+  offset, tilt; the roster row's `tw`), Rogan's and G's values being the default.
+- **Checks.** Default characters bit-identical (Ch1 arcade 16350, PC 16427, Ch4 ending 34967, Horde 23132, 4P 22283, Survival
+  16330 / 17750 / 19820 / 18080, input test 2649 / 0 failed); unit suite `zombieplay`; HOTD_ZP_DUMP=1 prints every type's part
+  tree, HOTD_ZP_CAST="sam,magician,-,-" (with `--scene-view`) puts them in the roles, HOTD_ACTOR_CHECK=1 checks the draws.
+
+**Every HOTD1 creature** (roster3, 2026-12-28): the little ones (numbers 40-45) and Bourbon, Ebitan A, Harris, Burner,
+Taalu, Bentley, Samson, Gilmore and the cut Disiprin, MrG, Neozom, Debu (46-57, `port/zombie_chars.h` kMore). Online
+(protocol 25) each goes as itself.
+
 ## Checks (2026-10-20, after `git merge main`)
 
 Arcade unchanged (PM off): `--input-test` 1478 / 1478 (after merging boss mode, padfeel, firstrun); `--frames 40000 --autofire --mute --lives-kept 1` chapter 1

@@ -416,6 +416,9 @@ OFF / ON; the 0-2 setting (0x51F791) is the **region**: JAPAN, USA, EXPORT. The 
   frame_counter % 1024 + ((p0 & 0x1FFFFFF) >> 5), word 1 = (p1 & 0x1FFFFFF) >> 5 (0x8A4: word 0 unscrolled, word 1
   + 0x3FF - frame % 1024). Table 0x1B290 keeps each placement's pair together (0x1C: indices 2 / 3, 0x1D: 4 / 5,
   0x1E: 6 / 7).
+- **Drawing the scrolled water (#59, 2026-12-25):** the scrolled points leave the texture's rectangle, so they repeat.
+  The renderer had set INSIDERECT (clamp to the edge texels) from the still points: long streaks whenever the scroll
+  was not near 0. A scrolled model now drops that flag (module.canal_water).
 
 ### Palette RAM bank 2 and the grey look (arcfix2, 2026-10-27)
 

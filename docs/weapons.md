@@ -21,7 +21,7 @@ none of it runs (the input test, the chapters' end frames unchanged).
 
 Damage is part_hit's own (the part's damage table, the difficulty bonus) times the percent, per seat
 (`Game::weapon_damage`, after the 4P scaling). A weapon whose magazine and reserve are empty is gone: back to the best
-weapon held (the handgun at last); the Magician's Hand (`keep_empty = 1`) stays held, empty. The light guns' auto best (`auto_rank`): the Hand 6, the rifle 5, the SMG 4, the shotgun 3, the double pistols 2. Survival's perks: Quick Reload halves every reload, Big Mag makes every magazine
+weapon held (the handgun at last); the Magician's Hand (`keep_empty = 1`) stays held, empty. The light guns' auto best (`auto_rank`): the Hand 6, the rifle 5, the SMG 4, the shotgun 3, the double pistols 2. Survival's perks: Quick Reload halves every reload (the shotgun: 2 shells a step, 3 with Big Mag), Big Mag makes every magazine
 x 1.5.
 
 **How the shot works.** The game's own shot stays: the input's trigger fires `player_shoot` (one round, the ray, the
@@ -32,9 +32,11 @@ tested again (no scene quads), the nearest within range hit as `shot_hit_nearest
 points as any shot); the double pistols' second gun also gets `shot_effect` at its aim. The Magician's Hand (survfix, user 2026-11-04: "it shoots the Magician's own projectiles" that explode on impact):
 `projectile = 1` (`WeaponShot::projectile`) makes the shot hit nothing itself; `shot_resolve` takes what its aim ray
 meets first as the target (`weapon_aim_target`, survfix3): the nearer of the shot test's nearest hit (creatures, props,
-scene items) and **the stage** (`weapon_world_ray` -> `Weapons::worldRay`: the view's triangles drawn this frame, the
-ragdolls' walls and ground; headless: the floor height of the creature nearest the ray); neither within 300 units:
-there. (survfix3, user 2026-11-05: the Hand did no damage: the shot test holds no walls or ground, so every
+scene items) and **the stage** (`weapon_world_ray` -> `Weapons::worldRay`: the arcade world's walls and ground of the
+draw zone the game RAM names, built by the game from the arcade files, `src/game/stage_walls.h`; without them: the floor
+height of the creature nearest the ray); neither within 300 units: there. (hordedet, 2026-12-20: it was the view's
+drawn triangles, so a drawn run, a headless one and Models: PC went different ways: Horde Chapter 1 ended at 22575
+headless, 22746 drawn. Now the same in every run; `HOTD_HASH_LOG=<file>` writes each frame's state hash to diff two runs.) (survfix3, user 2026-11-05: the Hand did no damage: the shot test holds no walls or ground, so every
 shot that missed a creature's small spheres, and every shot at the ground or a wall near one, flew 300 units on and
 burst out of everyone's reach.) The target, and `weapon_extra_shots` launches a bolt
 (`Game::WeaponBolt`, world space) from 30 units ahead of the camera along the aim to it, 24 units a frame (`kWeaponBoltSpeed`, at most 12 frames). In flight
@@ -68,7 +70,8 @@ the dropped pickups are the guns without the hand (`kGunOnlyKey` 0xF1000719: 0x7
 skin and cuff: pc_loader.cpp), the Hand the Magician's right hand 0x1C6C `boss4_ter01` (the weapon is his hand; survfix3: turned about its middle,
 its origin is the wrist, and half round so its fingertips point where the guns' muzzles point at every moment), its
 textures in his room's area 12 (drawn from Chapter 4's stage by the view's `actorAreas`). Every floating model (the
-shop's nine, the dropped pickups) turns on one clock: the same angle and bob at the same frame (`Weapons::overlay`).
+shop's nine, the dropped pickups) moves on one clock (`Weapons::overlay`): the shop's nine turn and bob like the pickups (user
+2026-12-27: as in v1.4.1; the turn starts with the guns on their side, the life cross and coin face to the screen).
 `model =` in weapons.ini is kept for the files but not drawn.
 
 ## Switching
@@ -76,7 +79,7 @@ shop's nine, the dropped pickups) turns on one clock: the same angle and bob at 
 - The mouse wheel (that mouse's player), the number keys 1-6 (player 1; a key bound to a player's action keeps it).
 - A pad's shoulder buttons L1 / R1 and the d-pad's left / right: previous / next (in these modes only; the triggers
   keep firing / reloading).
-- Light guns: `auto_best_light_gun = 1` in `data/weapons.ini` ([options]): at each pull the best weapon with ammo
+- Light guns: `auto_best_light_gun = 1` in `data/weapons.ini` ([options]; an update replaces that file: keep your own copy as `weapons\weapons.ini` of a mod, e.g. `mods\weapons\my-weapons\weapons\weapons.ini`, which is read instead): at each pull the best weapon with ammo
   (`auto_rank`).
 - In co-op each seat has its own weapons, magazines and reserves.
 - No delay: the weapon's own magazine comes into the hand (the one left in the old gun stays there).
@@ -86,10 +89,11 @@ shop's nine, the dropped pickups) turns on one clock: the same angle and bob at 
 - Weapons are **kept after a round** (the user's answer 2026-11-04); Max Ammo (after a special round) fills every
   weapon held; AMMO in the shop fills the reserves.
 - **The shop:** nine items in three rows (SMG, Assault Rifle, Double Pistols / Shotgun, Magician's Hand, Ammo / Life,
-  Quick Reload, Big Mag), each name and price in the game's font and **an in-game model turning over it**: the guns
+  Quick Reload, Big Mag), each name and price in the game's font and **an in-game model over it** (still, in profile / facing the screen): the guns
   the players' handgun without the hand (`kGunOnlyKey`), the Hand the Magician's hand, Ammo and Quick Reload the
   game's gold coin 0x3B5 `kinka` (the props' hidden bonus), Life the game's life item 0x312 `item_life` (the props'
   drop), Big Mag the gun. A shot at the name or the model buys it.
+- **The weapon icon and bullets** (weaponhud, user 2026-12-17, Horde / Survival only; the arcade / PC HUD is untouched): each seat shows its weapon as an icon: the weapon's own model (`Weapons::iconModel`: the handgun without the hand for every gun, since the game has only that one gun model; the Magician's hand for the Hand; the double pistols two) held still, the muzzle / fingertips to the top right, in the view's overlay (`Hud::weaponIcon`, placed by the HUD's layout, so it follows the corners in 4:3 / 16:9 / ultrawide). Beside it a bullet per round in the magazine, the arcade's own bullet sprite 0x10 (the PC's with PC models) leaning, packed tighter for bigger magazines (`ammoBullets`), the reserve a small `+N` at its end; the game's own bullet row is off there (`hud_ammo_draw`: `weaponHooks`). Players 3 / 4: in their band, smaller. The shop's gun signs use the same icons at 56 units.
 - **The HUD** (survfix, user 2026-11-04: the sprite letters were "horrible and unreadable"; "the same font as the
   debug score"): every line in the font of the game's score line (Gameplay > Score Display, `SCORE:00000`:
   hud_lives_draw's text through text_printf, the debug font sprite_init puts in character slot 0: the arcade's font ROM
@@ -157,3 +161,7 @@ The weapons' second mode (Horde Mode: docs/horde.md "Weapons"):
 - Players 3 / 4 (4P): their weapons work; their HUD shows the game's bullets only (no name / "x N" line yet).
 - No rifle / shotgun model exists in the game: they are drawn as the handgun; a user's model could come later.
 - VR dual pistols: see the weapons worker's STATUS.md (what can be reused).
+
+## Reload times (hordefix, 2026-12-17)
+
+Horde and Survival only (this module is not run in Arcade, PC Mode or Typing of the Dead 0). Frames at about 57.5 a second, before -> after: handgun 36 -> 22 (Horde: the handgun still reloads at once), double pistols 60 -> 34, SMG 72 -> 42, rifle 84 -> 48, shotgun 90 -> 54 for six shells (`reload_frames = 9` a shell with `reload_per_round = 1`), Magician's Hand 75 -> 56. A shotgun reload loads one shell a step; a shot on the screen stops it and fires the shells loaded so far. Quick Reload (the speed upgrade, already in Survival's shop and Horde's upgrade drops) halves the step time and loads 2 shells a step, with Big Mag too 3. `tests/unit/test_rollback.cpp` (`weapons.shotgun_shell_by_shell`) checks the steps.

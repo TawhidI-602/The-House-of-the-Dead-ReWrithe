@@ -8,7 +8,7 @@ playable and to show how it works. It is not affiliated with or endorsed by SEGA
 THE ORIGINAL GAME
 -----------------
 The House of the Dead
-  SEGA AM1 - arcade (Sega Model 2), 1996
+  SEGA AM1 - arcade (Sega Model 2), 1997
   PC port, 1998
 Everyone who made it: thank you for the game this whole project is built around.
 
@@ -16,7 +16,7 @@ Everyone who made it: thank you for the game this whole project is built around.
 THIS PROJECT
 ------------
 Project author, testing, direction ... Tawhid
-Translations ......................... machine-made (Korean, Japanese, Arabic, Hebrew):
+Translations ......................... machine-made (32 languages; French see below):
                                        corrections/additions are welcomed and highly encouraged
 
 AI disclaimer: ReWrithe was made with AI assistance: AI tools helped reverse engineer the
@@ -56,6 +56,11 @@ Tenome ............................... The Typing of the Dead EX - Modern Commun
 zedhqx4 .............................. Native Wii Remote support (GitHub PR #85), MIT;
                                        protocol / calibration adapted from GitFist/hotd2-re
                                        (MIT)
+vdlex0 ............................... RS3 Reaper light gun feedback (GitHub issue #115), MIT;
+                                       tried on two guns by mindcycle11
+PhobosAnomaly666 ..................... French, checked by a native speaker (GitHub PR #130)
+GitFist .............................. HOTD2RE (github.com/GitFist/hotd2-re, MIT): the NAOMI
+                                       cartridge's layout and tables, used by the HOTD2 add-on
 Friends and testers .................. for playing early builds
 Everyone who reports a bug ........... you make it better
 
@@ -79,6 +84,8 @@ Input Prompts by Kenney - kenney.nl (CC0)
 Special Elite font by Astigmatic (Apache 2.0), used to make the "ReWrithe" wordmark
 "Typewriter, bell #2" by Joseph SARDIN, BigSoundBank.com (sound 2845; CC0),
   The Typing of the Dead 0's bell
+"Low Poly Typewriter" by Jerd, OpenGameArt.org (CC0; modified: monitor and its neck removed, recolored),
+  the typewriter on the players' backs in The Typing of the Dead 0's cut-scenes, and the Gallery
 OpenXR loader by The Khronos Group (Apache 2.0), for VR headsets (Windows)
 Microsoft Visual C++ runtime (redistributable files)
 

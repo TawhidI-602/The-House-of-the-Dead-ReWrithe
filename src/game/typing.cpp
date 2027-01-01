@@ -1,5 +1,6 @@
 // The Typing of the Dead 0 (typing.h): prompts, lock-on, the letters' shots, the attack window, the stats, the
 // scripted typist.
+#include "util/save_file.h"
 #include "game/typing.h"
 
 #include "game/audio.h"
@@ -7,6 +8,7 @@
 #include "game/typing_packs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -183,6 +185,8 @@ bool Typing::load(const std::vector<std::string>& dataDirs, std::string& err, co
             else if (k == "attack_gap") perDifficulty(v, cfg_.attackGap, flt);
             else if (k == "offscreen_hold") cfg_.offscreenHold = std::max(0.0f, flt(v));   // (totdrec)
             else if (k == "strike_seen") perDifficulty(v, cfg_.strikeSeen, flt);
+            else if (k == "typing_hold") cfg_.typingHold = std::max(0.0f, flt(v));   // (totdsync)
+            else if (k == "hide_occluded") cfg_.hideOccluded = int(flt(v));   // (totd2)
             else if (k == "attack_queue") perDifficulty(v, cfg_.attackQueue, flt);
             else if (k == "hit_reset") perDifficulty(v, cfg_.hitReset, flt);
             else if (k == "rescue_wait") perDifficulty(v, cfg_.rescueWait, flt);
@@ -197,8 +201,7 @@ bool Typing::load(const std::vector<std::string>& dataDirs, std::string& err, co
             else if (k == "small_queue") perDifficulty(v, cfg_.smallQueue, flt);
             else if (k == "ball_speed") perDifficulty(v, cfg_.ballSpeed, flt);
             else if (k == "barrage_words") perDifficulty(v, cfg_.barrageWords, [](const std::string& s) { return std::max(0, std::atoi(s.c_str())); });
-            else if (k == "boss_shots") cfg_.bossShots = std::max(1, i);
-            else if (k == "boss_shot_gap") cfg_.bossShotGap = std::max(1, i);
+            else if (k == "boss_hit_gap") cfg_.bossHitGap = std::max(1, i);
             else if (k == "boss_strike_seconds") cfg_.bossStrikeSeconds = std::max(0.5f, flt(v));
             else if (k == "boss_strike_gap") perDifficulty(v, cfg_.bossStrikeGap, flt);
             else if (k == "boss_block_warn") perDifficulty(v, cfg_.bossBlockWarn, flt);
@@ -332,6 +335,13 @@ bool Typing::load(const std::vector<std::string>& dataDirs, std::string& err, co
     return true;
 }
 
+uint64_t Typing::freshSeed()
+{
+    std::random_device rd;
+    uint64_t s = (uint64_t(rd()) << 32) ^ uint64_t(rd()) ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    return s ? s : 1;
+}
+
 void Typing::start(int difficulty, uint64_t seed)
 {
     difficulty_ = std::clamp(difficulty, 0, 4);
@@ -426,7 +436,15 @@ bool Typing::inPlay(Runtime& rt)
 
 bool Typing::skippable(char c) const
 {
-    return cfg_.autoSkipPunct && c != ' ' && !std::isalnum(static_cast<unsigned char>(c));
+    if (c == ' ') return !typeSpaces;   // user 2026-12-17: the space is no key (the TotD games never spell it out)
+    return cfg_.autoSkipPunct && !std::isalnum(static_cast<unsigned char>(c));
+}
+size_t Typing::keyCount(const std::string& s, size_t from) const
+{
+    size_t n = 0;
+    for (size_t i = from; i < s.size(); ++i)
+        n += (s[i] == ' ' && !typeSpaces) ? 0 : 1;
+    return n;
 }
 void Typing::skipPunct(Target& t) const
 {
@@ -840,8 +858,7 @@ bool TypingRecord::load(const std::string& path)
 
 bool TypingRecord::save(const std::string& path) const
 {
-    std::ofstream f(path, std::ios::trunc);
-    if (!f) return false;
+    std::ostringstream f;
     f << "# The Typing of the Dead 0: your typing over all games (Options > Gameplay > Typing of the Dead 0 > Statistics)\n";
     f << "games=" << games << "\nletters=" << letters << "\nmisses=" << misses << "\nwords=" << words << "\ntyping_ms="
       << uint64_t(typingMs) << "\n";
@@ -854,7 +871,7 @@ bool TypingRecord::save(const std::string& path) const
     for (size_t i = 0; i < w.size() && i < 200; ++i)
         if (w[i].second.find('\t') == std::string::npos && w[i].second.find('\n') == std::string::npos)
             f << "word\t" << w[i].second << "\t" << w[i].first << "\n";
-    return bool(f);
+    return util::writeSaveFile(path, f.str());
 }
 
 std::string TypingRecord::topKeys(int n) const
@@ -883,6 +900,12 @@ std::string TypingRecord::topWords(int n) const
 void Typing::finished(Runtime& rt, Target& t)
 {
     const double ms = t.startMs >= 0 ? nowMs_ - t.startMs : 0;
+    if (t.kind == 0) ++wordsDone, wordsDoneOccluded += t.occluded ? 1 : 0;   // (totd2: the count of words typed while covered)
+    if (t.kind == 0 && t.occluded && std::getenv("HOTD_TOTD_OCCLOG")) {
+        const Runtime::ShotProbe pr = rt.probeShot(t.x, t.y);
+        std::printf("frame %llu: TOTD finished while covered %X %s \"%s\" by %s %X (%s) z %.0f vs %.0f, covered %d ticks, give-up %d\n", (unsigned long long)frame_, t.obj,
+                    nameOf(rt, rt.mem.u32(t.obj)).c_str(), t.text.c_str(), pr.stage ? "stage" : "object", pr.obj, pr.obj ? nameOf(rt, rt.mem.u32(pr.obj)).c_str() : "", pr.z, rt.mem.f32(t.obj + 0x40), t.occFrames, int(t.occGiveUp));
+    }
     for (TypingStats* s : {&game, &chapter}) {
         ++s->words;
         if (t.kind == 2) ++s->bossPrompts;
@@ -920,8 +943,11 @@ void Typing::finished(Runtime& rt, Target& t)
         // costs (v slower than a, digits and symbols slow), short words a little stricter, long ones easier; a tough
         // one's earlier prompts count by their letters
         if (cfg_.keyCostGrade && !t.quick && t.lettersAll > 0) {
-            const float e = keyEffort(t.text, caseSensitive(), factor);
-            n = std::max(n - float(t.text.size()) + e, t.kind == 1 || t.small ? 3.0f : 1.0f);
+            // (user 2026-12-17: Type Spaces off: the skipped spaces cost no key and no time: their key cost is left out)
+            std::string keys = t.text;
+            if (!typeSpaces) keys.erase(std::remove(keys.begin(), keys.end(), ' '), keys.end());
+            const float e = keyEffort(keys, caseSensitive(), factor);
+            n = std::max(n - float(keys.size()) + e, t.kind == 1 || t.small ? 3.0f : 1.0f);
         }
         const float wpm = n / 5.0f / float(gms / 60000.0) * factor;
         g = killGrade(acc, wpm);
@@ -963,7 +989,6 @@ void Typing::finished(Runtime& rt, Target& t)
             const int dmg = (int(hpMax) + n - 1) / n;
             t.bossGoal = std::max(0, int(hp) - dmg - (int(hp) - dmg < dmg / 3 ? dmg : 0));   // (a sliver left: this one kills)
             rt.mem.at<int16_t>(t.obj + 0x70) = int16_t(std::max(1, t.bossGoal));
-            t.bossShotsLeft += t.bossGoal > 0 ? 1 : cfg_.bossShots;
             if (trace_)
                 std::printf("frame %llu: TOTD boss %X sentence: hp %d -> %d (of %d, %d sentences)\n", (unsigned long long)frame_, t.obj, hp, t.bossGoal, hpMax, n);
         } else {
@@ -986,17 +1011,18 @@ void Typing::finished(Runtime& rt, Target& t)
                 rt.mem.at<int16_t>(alt + 0x70) = int16_t(std::max(1, goal));
                 altGoal_[alt] = goal;
                 t.bossAlt = alt, t.bossAltSerial = int32_t(rt.mem.u32(alt + 8));
-                t.bossShotsLeft += goal > 0 ? 1 : cfg_.bossShots;
                 t.bossGoal = goal > 0 ? -1 : 0;   // (0: the killing shots go on until they land, below)
                 if (trace_)
                     std::printf("frame %llu: TOTD boss %X sentence on %X: hp %d -> %d (of %d, %d sentences)\n", (unsigned long long)frame_, t.obj,
                                 alt, ahp, goal, amax, n);
-            } else
-                t.bossShotsLeft += cfg_.bossShots;
+            }
         }
-        // totd1: an attack whose shots did no damage (the boss turning away, in its own attack or hit reaction: the
-        // Chariot took 25 sentences instead of 7) goes on, a shot every boss_shot_gap, until one does (3 s at most)
+        // totd1: an attack whose shot did no damage (the boss turning away, in its own attack or hit reaction: the
+        // Chariot took 25 sentences instead of 7) goes on until it does (3 s at most). totdonce (user 2027-01-01: "you
+        // type the phrase and it spam fires ... just shoot the boss once preferably in its weak spot"): one shot a
+        // sentence; what it did not do is given as a hit without a shot (bossHit), up to 30 shots a sentence before
         bossLanded_ = false;
+        t.bossShot = true, t.bossFired = 0;
         // (totd8: a missed window's strike stays owed until the boss strikes: its strike now waits for the miss
         // (holdsBoss) and may begin only seconds later, after this sentence; up to totd7 typing this one forgave it)
         lastBossFinish_ = frame_;
@@ -1044,6 +1070,7 @@ void Typing::finished(Runtime& rt, Target& t)
     // breaks: some take a few, totd2). totd5: the creatures' and thrown things' one shot, then direct hits (strike)
     // until they go: 1.5 s for a small one / a thrown thing, 3 s for the others (behind something, the camera moving)
     t.finishing = t.kind == 3 ? 12 : t.kind == 1 || t.small ? 90 : 180;
+    timingLog("fin", rt, t);
     finishMembers(rt, t);
 }
 
@@ -1120,6 +1147,21 @@ void Typing::strike(Runtime& rt, Target& t)
                     body ? "body part" : "flags", t.strikes, mem.at<int16_t>(t.obj + 0x70));
 }
 
+// totd2: is the shot at (x, y) (for target obj) covered: by the game's own shot test the nearest thing along the ray is the
+// stage (a wall, a pillar) or another creature (a standard enemy, a boss part); a thrown ball, a hit box, a prop is not a cover
+bool Typing::coverAt(Runtime& rt, uint32_t obj, float x, float y)
+{
+    const Runtime::ShotProbe pr = rt.probeShot(x, y);
+    if (!pr.any)
+        return false;
+    if (pr.stage)
+        return true;
+    if (pr.obj == obj)
+        return false;
+    const int k = classify_->targetKind(rt, pr.obj);
+    return k == 0 || k == 2;
+}
+
 // player 1's shot at the target this tick; false: not now (off the screen, a hostage in the way, gone)
 bool Typing::fire(Runtime& rt, const Shot& s)
 {
@@ -1130,9 +1172,10 @@ bool Typing::fire(Runtime& rt, const Shot& s)
     const auto it = targets_.find(s.obj);
     // where: the centre (the bots' aim); a killing shot that did not land yet: round the body parts that take damage
     // (an enemy whose centre lies between its hit spheres)
+    const int bossKind = classify_->targetKind(rt, s.obj);
     const int tries = it != targets_.end() && it->second.finishing > 0 ? it->second.finishShots : 0;
     if (!(tries > 0 && it->second.kind == 0 && partAim(rt, s.obj, uint32_t(tries - 1), x, y)) &&
-        !aimPoint(rt, s.obj, uint32_t(frame_ / 7), x, y))
+        !(bossKind == 2 || bossKind == 4 ? bossAim(rt, s.obj, x, y) : aimPoint(rt, s.obj, uint32_t(frame_ / 7), x, y)))
         return false;
     // totd2 (user 2026-11-03: "the grabbed researchers can't be saved"): a researcher in front of the aim point (a
     // zombie holding or biting one) stopped every shot, so the killing shot never fired and the prompt was given up
@@ -1144,6 +1187,19 @@ bool Typing::fire(Runtime& rt, const Shot& s)
             clear = partAim(rt, s.obj, pick, x, y) && !classify_->hostageCovers(rt, s.obj, x, y);
         if (!clear)
             return false;
+    }
+    // totd2 (user 2026-12-17: "the typing shoots through walls, pillars and other zombies"): a shot is fired only where the
+    // game's own shot test lets it reach the creature (the body parts are tried for a clear one, as for a hostage); covered
+    // all over, no shot goes and no direct hit is given (strike) while it is: the word waits, or is given up after its tries
+    if (it != targets_.end() && it->second.kind == 0 && cfg_.hideOccluded == 1 && !noOcc_ && coverAt(rt, s.obj, x, y)) {
+        bool clear = false;
+        for (uint32_t pick = 0; pick < 8 && !clear; ++pick)
+            clear = partAim(rt, s.obj, pick, x, y) && !coverAt(rt, s.obj, x, y);
+        if (!clear) {
+            ++shotsBlocked;
+            it->second.coverBlocked = frame_;
+            return false;
+        }
     }
     const int kind = it != targets_.end() ? it->second.kind : 0;
     const int16_t hp = mem.at<int16_t>(s.obj + 0x70), hpMax = mem.at<int16_t>(s.obj + 0x72);
@@ -1169,6 +1225,8 @@ bool Typing::fire(Runtime& rt, const Shot& s)
     if (it != targets_.end() && it->second.finishing > 0 && !s.hold)
         ++it->second.finishShots;
     g.onScreen = g.trigger = true;
+    if (it != targets_.end() && it->second.kind == 0)   // (totd2: after(): what this shot hit)
+        shotObj_ = s.obj, shotHits_ = rt.stat_hits[0];
     g.x = x;
     g.y = y;
     if (trace_)
@@ -1182,6 +1240,26 @@ bool Typing::fire(Runtime& rt, const Shot& s)
 // attack_per_letter x its prompt's letters after it arrived) and attack_gap after the last attack on player 1. Asked
 // from inside the tick (port::gAttackHold): the standard enemies' attack choice, pick_target_player (bats, the agile
 // ones, frogs, scene zombies). Bosses, projectiles and people: their own rules (false)
+// developer (HOTD_TOTD_TIMING=1): one line per event of a creature's word: word (shown, its grace), fin (its last
+// letter), began (its attack chosen), hit (its hit landed): frame, routine name, letters, grace left, depth
+void Typing::timingLog(const char* ev, Runtime& rt, const Target& t) const
+{
+    if (!timing_ || t.kind != 0 || t.small)
+        return;
+    std::printf("TIMING %s frame %llu obj %X serial %d %s letters %zu ready %lld dl %lld z %.0f\n", ev, (unsigned long long)rt.frameCount, t.obj,
+                t.serial, nameOf(rt, rt.mem.u32(t.obj)).c_str(), t.text.size(),
+                t.readyAt ? (long long)t.readyAt - (long long)rt.frameCount : -1LL, t.graceEnd ? (long long)t.graceEnd - (long long)rt.frameCount : -99999LL, rt.mem.f32(t.obj + 0x40));
+    if (std::strcmp(ev, "began") == 0 || std::strcmp(ev, "hit") == 0) {
+        auto& m = rt.mem;
+        const uint32_t row = m.u32(G::enemy_attacks + uint32_t(int32_t(m.at<int16_t>(t.obj + 0xCC))) * 4);
+        const uint32_t rec = m.u32(row + uint32_t(int32_t(m.at<int16_t>(t.obj + 0x64))) * 4) + uint32_t(int32_t(m.at<int8_t>(t.obj + 0x2E5))) * 24;
+        std::printf("TIMING   %s: type %d action %d attack %d state %d motion %X frame %d anim %d | rec motion %X lunge %X speed %.2f reach %.1f hitframe %d\n",
+                    ev, int(m.at<int16_t>(t.obj + 0xCC)), int(m.at<int16_t>(t.obj + 0x64)), int(m.at<int8_t>(t.obj + 0x2E5)),
+                    int(m.at<int16_t>(t.obj + 0x5C)), unsigned(m.at<int16_t>(t.obj + 0xD0)), int(m.at<int16_t>(t.obj + 0xF4)),
+                    int(m.at<int32_t>(t.obj + 0xF8)), m.u32(rec), m.u32(rec + 4), m.f32(rec + 8), m.f32(rec + 0xC), int(m.u32(rec + 0x10)));
+    }
+}
+
 bool Typing::holds(uint32_t obj)
 {
     if (!rt_)
@@ -1220,13 +1298,20 @@ bool Typing::holds(uint32_t obj)
             return true;
         }
     }
-    if (cfg_.attackHold == 2)
-        return t.finishing > 0 || t.readyAt == 0 || frame_ < t.readyAt ||
+    if (cfg_.attackHold == 2) {
+        // totdsync (the user's recording 2026-11-05, "rainy day" 12:30 / "zip it up" 20:28: the swing began and the hit
+        // landed with one letter left): a word being typed (a letter within typing_hold seconds, not done) keeps its
+        // creature from beginning an attack; once begun, the wind-up and its hit stay as they were
+        const bool typing = cfg_.typingHold > 0.0f && lastHitObj == it->first && t.typed > 0 && t.typed < t.text.size() &&
+                            frame_ < lastHitFrame + ticks(cfg_.typingHold);
+        return t.finishing > 0 || t.readyAt == 0 || frame_ < t.readyAt || typing ||
                (lastAttack_ && frame_ < lastAttack_ + ticks(cfg_.attackGap[difficulty_]));
+    }
     if (lastAttack_ && frame_ < lastAttack_ + ticks(cfg_.attackGap[difficulty_]))
         return true;
     return t.finishing > 0 || t.readyAt == 0 || frame_ < t.readyAt;
 }
+
 
 // totdrec: frames in a row a target's box has been on the screen up to this tick (0: not up now). The boxes of a tick
 // are made in before(); the attack / hit hooks ask during the tick, so a box up now was last drawn at frame_
@@ -1347,6 +1432,16 @@ bool Typing::holdsBoss(uint32_t obj)
     bossStriker_ = obj;
     bossStrikeUntil_ = frame_ + ticks(cfg_.bossStrikeSeconds);
     ++bossStrikes;
+    if (timing_) {   // (developer: a boss strike begins: its sentences' age against their window, the strike's kind)
+        std::printf("TIMING boss strike frame %llu obj %X %s free %d", (unsigned long long)frame_, obj, nameOf(*rt_, rt_->mem.u32(obj)).c_str(),
+                    int(blockObj_ == obj));
+        for (const auto& [o2, u] : targets_)
+            if (u.kind == 2 && !u.text.empty())
+                std::printf(" | %X age %llu window %llu typed %zu/%zu", o2, (unsigned long long)(frame_ - u.born),
+                            (unsigned long long)(std::max(1.0f, cfg_.bossWindowSeconds[difficulty_] + cfg_.bossWindowPerLetter[difficulty_] * float(u.text.size())) * 60.0f),
+                            u.typed, u.text.size());
+        std::printf("\n");
+    }
     if (trace_)
         std::printf("frame %llu: TOTD boss strike let go %X %s\n", (unsigned long long)frame_, obj, nameOf(*rt_, rt_->mem.u32(obj)).c_str());
     return false;
@@ -1435,6 +1530,17 @@ bool Typing::graceHolds(const char* via) const
             // in a row: one that leapt in from outside the picture (its box new, or gone) bites for nothing (HOTD_TOTD_OLDFRESH:
             // before)
             static const bool oldFresh = std::getenv("HOTD_TOTD_OLDFRESH") != nullptr;
+            // totd2 (user 2026-12-17: "they only attack when you don't type in time"): an attack begins once its word's time
+            // is up (holds()); one already under way when its word came (Chapter 3's first zombie spawns mid-swing) hits no
+            // sooner than that
+            static const bool oldEarly = std::getenv("HOTD_TOTD_OLDEARLY") != nullptr;
+            if (!oldEarly && !t.small && t.graceEnd && frame_ < t.graceEnd) {
+                ++heldEarly;
+                if (trace_)
+                    std::printf("frame %llu: TOTD held early hit %X %s (%lld frames before its time is up)\n", (unsigned long long)frame_, task,
+                                nameOf(*rt_, rt_->mem.u32(task)).c_str(), (long long)t.graceEnd - (long long)frame_);
+                return true;
+            }
             if (!oldFresh && !t.small && boxUpFor(it->first) < ticks(cfg_.strikeSeen[difficulty_])) {
                 ++heldFresh;
                 if (trace_)
@@ -1783,7 +1889,33 @@ void Typing::before(Runtime& rt, double tickMs)
             it = targets_.emplace(obj, t).first;
         }
         Target& t = it->second;
-        t.seen = true;
+        // totd2 (user 2026-12-17: "the typing shoots through walls, pillars and other zombies"): by the game's own shot test
+        // (Runtime::probeShot: the nearest of the objects and the scene's quads along the ray) a creature none of whose
+        // sample points (its aim point, a little above and below) would take a shot is covered by the stage or by another
+        // creature: its word is not on the screen (not shown, not lockable) until it shows again. Debounced (20 ticks
+        // covered to hide, 40 uncovered to show) so a creature passing a pillar's edge does not blink
+        if (kind == 0 && cfg_.hideOccluded >= 0) {
+            const bool wasOcc = t.occluded;
+            bool vis = false;
+            for (const float dy : {0.0f, 28.0f, -28.0f})
+                if (!coverAt(rt, obj, x, y + dy)) {
+                    vis = true;
+                    break;
+                }
+            // a word begun (a letter typed, or locked) stays up, and one hidden over 5 s shows again: nothing can stall the fight
+            if (t.occluded && t.occFrames >= 300) t.occGiveUp = true;
+            if (t.typed > 0 || lock_ == obj || t.occGiveUp) vis = true;
+            if (vis) { t.occFrames = 0; if (t.occluded && ++t.visFrames >= 40) t.occluded = false; }
+            else { t.visFrames = 0; if (++t.occFrames >= 20) t.occluded = true; }
+            if (t.occluded) ++occTicks;
+            if (static const bool say = std::getenv("HOTD_TOTD_OCCLOG") != nullptr; say && (t.occluded != wasOcc)) {
+                const Runtime::ShotProbe pr = rt.probeShot(x, y);
+                std::printf("frame %llu: TOTD %s %X %s \"%s\" typed %zu z %.0f at %.0f %.0f: nearest %s %X (%s) z %.0f\n", (unsigned long long)frame_,
+                            t.occluded ? "COVERED" : "uncovered", obj, nameOf(rt, mem.u32(obj)).c_str(), t.text.c_str(), t.typed, mem.f32(obj + 0x40), x, y,
+                            pr.stage ? "stage" : "object", pr.obj, pr.obj ? nameOf(rt, mem.u32(pr.obj)).c_str() : "", pr.z);
+            }
+        }
+        t.seen = !(t.occluded && cfg_.hideOccluded == 1 && !noOcc_);
         t.routine = mem.u32(obj);
         t.x = x, t.y = y, t.threat = th;
         // its prompt: at once for the near ones, bosses, items, projectiles, small ones; the others after a few frames
@@ -1866,7 +1998,7 @@ void Typing::before(Runtime& rt, double tickMs)
             t.left = kind == 0 && !t.small && hpMax >= cfg_.twoPromptsHp && t.band > 0 ? 1 : 0;
             t.text = newPrompt(rt, t);
             t.bornMs = nowMs_;
-            t.preyReadyAt = frame_ + std::max<uint64_t>(1, ticks(cfg_.rescueWait[d] + cfg_.attackPerLetter[d] * float(t.text.size() * (t.left + 1))));
+            t.preyReadyAt = frame_ + std::max<uint64_t>(1, ticks((cfg_.rescueWait[d] + cfg_.attackPerLetter[d] * float(keyCount(t.text) * (t.left + 1))) * wordTime));
             skipPunct(t);
             if (kind == 1)   // a throw: an attack (the next one waits attack_gap)
                 lastAttack_ = frame_;
@@ -1944,7 +2076,7 @@ void Typing::before(Runtime& rt, double tickMs)
         if (t.seen) t.lastSeen = frame_;
         bool drop = dead;
         // not on the screen as a target: kept a while (it ducked, the camera moves on a little), then let go
-        if (!t.seen && !dead && t.bossShotsLeft == 0 && t.finishing == 0 && lock_ != t.obj && t.kind != 2 &&
+        if (!t.seen && !dead && !t.bossShot && t.finishing == 0 && lock_ != t.obj && t.kind != 2 &&
             frame_ > t.lastSeen + kKeepUnseen)
             drop = true;
         if (t.kind == 1 && !t.seen && t.finishing == 0 && lock_ != t.obj && frame_ > t.lastSeen + 2)
@@ -2002,10 +2134,10 @@ void Typing::before(Runtime& rt, double tickMs)
         if (cfg_.attackHold == 1 && !(t.seen && (engaged || close || t.small)) && frame_ < t.born + ticks(cfg_.attackWait[d]))
             continue;
         t.arrive = frame_;
-        size_t letters = t.text.size() - t.typed;
+        size_t letters = keyCount(t.text, t.typed);   // (user 2026-12-17: spaces skipped by themselves take no time)
         if (t.left > 0) letters *= 2;
         const float wait = t.small ? cfg_.smallWait[d] : cfg_.attackWait[d];   // (totd6: small_wait; totd5 half attack_wait)
-        t.readyAt = frame_ + std::max<uint64_t>(1, ticks(wait + cfg_.attackPerLetter[d] * float(letters)));
+        t.readyAt = frame_ + std::max<uint64_t>(1, ticks((wait + cfg_.attackPerLetter[d] * float(letters)) * wordTime));
         // totd6 (user 2026-11-05: "at 40 WPM Normal ended in GAME OVER in Chapters 2-4"; the measure: three tough ones
         // at once, "you", "fresh air", "cup of tea", each with its own grace from the same moment: the third struck
         // while the first two were typed): the graces queue as a typist types them, one after another. A creature's
@@ -2018,7 +2150,7 @@ void Typing::before(Runtime& rt, double tickMs)
                 if (o2 != o && u.kind == 0 && !u.small && !u.text.empty() && u.finishing == 0 && u.readyAt > frame_)
                     end = std::max(end, u.readyAt);
             if (end)
-                t.readyAt = std::max(t.readyAt, end + ticks(cfg_.attackQueue[d] + cfg_.attackPerLetter[d] * float(letters)));
+                t.readyAt = std::max(t.readyAt, end + ticks((cfg_.attackQueue[d] + cfg_.attackPerLetter[d] * float(letters)) * wordTime));
         }
         // totd8 (round 7's table: Normal at 55 WPM ended in a game over in Chapter 2; the measure: the Hangedman's
         // swarm, four bats keyed at once, each with small_wait from the same moment: a 60 WPM typist took them 20
@@ -2029,8 +2161,10 @@ void Typing::before(Runtime& rt, double tickMs)
                 if (o2 != o && u.kind == 0 && u.small && !u.text.empty() && u.finishing == 0 && u.readyAt > frame_)
                     end = std::max(end, u.readyAt);
             if (end)
-                t.readyAt = std::max(t.readyAt, end + ticks(cfg_.smallQueue[d]));
+                t.readyAt = std::max(t.readyAt, end + ticks(cfg_.smallQueue[d] * wordTime));
         }
+        t.graceEnd = t.readyAt;
+        timingLog("word", rt, t);
     }
     // totd2 (user 2026-11-03: "bosses don't work"): one boss sentence at a time. A boss of several parts (the Chariot's
     // armour and body, two at once) had a sentence each, both drawn in the one boss panel over each other: unreadable.
@@ -2068,15 +2202,14 @@ void Typing::before(Runtime& rt, double tickMs)
     if (staggerAt_ && frame_ >= staggerAt_) {
         staggerAt_ = 0;
         if (auto it = targets_.find(bossPrimary_); it != targets_.end()) {
-            it->second.bossShotsLeft += 1;
-            it->second.nextBossShot = frame_;
+            it->second.bossShot = true, it->second.bossPendingUntil = frame_ + 60;
             blockShotFrom_ = frame_, blockShotUntil_ = frame_ + 30;
         }
     }
     // a boss sentence's window: not finished in time, a new one (the attack window missed)
     // (the window's length: a base and a time per letter, in the game's ticks: Sonic Mode's faster ticks shorten it)
     const auto windowOf = [&](const Target& t) {
-        return uint64_t(std::max(1.0f, cfg_.bossWindowSeconds[difficulty_] + cfg_.bossWindowPerLetter[difficulty_] * float(t.text.size())) * 60.0f);
+        return uint64_t(std::max(1.0f, cfg_.bossWindowSeconds[difficulty_] + cfg_.bossWindowPerLetter[difficulty_] * float(keyCount(t.text))) * wordTime * 60.0f);
     };
     for (auto& [o, t] : targets_)
         if (t.kind == 2 && t.finishing == 0 && !t.text.empty() && frame_ > t.born + windowOf(t)) {
@@ -2120,6 +2253,7 @@ void Typing::before(Runtime& rt, double tickMs)
     for (uint32_t key : queue_) {
         prevShift = lastShifted_;
         lastShifted_ = isShifted(key);
+        if (ignoredKey(key)) continue;   // user 2026-12-17: the space bar with Type Spaces off: no key, no miss, no streak reset
         // totd7 (user 2026-11-05: "typing during cut-scenes or when no word is up ruins the PERFECT streak"): a key with
         // nothing up to type (no box: an empty screen, between waves; cut-scenes never queue keys) is ignored entirely:
         // no miss, no streak reset, no shot
@@ -2244,17 +2378,24 @@ void Typing::before(Runtime& rt, double tickMs)
     // this tick's shot (one a tick): a boss attack's next round (its moment counts), else a queued letter, else a
     // killing shot
     bool shot = false;
-    for (auto& [o, t] : targets_)
-        if ((t.bossShotsLeft > 0 || (!bossLanded_ && frame_ < t.bossPendingUntil)) && frame_ >= t.nextBossShot &&
-            fire(rt, t.bossAlt && mem.u32(t.bossAlt) && int32_t(mem.u32(t.bossAlt + 8)) == t.bossAltSerial ? Shot{t.bossAlt, t.bossAltSerial, false}
-                                                                                                         : Shot{t.obj, t.serial, false})) {
-            if (t.bossShotsLeft == 0) ++t.bossShotsLeft;   // (an extra round of a pending attack)
-            --t.bossShotsLeft;
-            t.nextBossShot = frame_ + uint64_t(std::max(1, cfg_.bossShotGap));
+    for (auto& [o, t] : targets_) {
+        const Shot at = t.bossAlt && mem.u32(t.bossAlt) && int32_t(mem.u32(t.bossAlt + 8)) == t.bossAltSerial ? Shot{t.bossAlt, t.bossAltSerial, false}
+                                                                                                               : Shot{t.obj, t.serial, false};
+        if (t.bossShot && t.bossGoal > 0 && frame_ >= t.bossPendingUntil) t.bossShot = false;   // (its damage is done: no shot long after the sentence)
+        if (t.bossShot && !shot && fire(rt, at)) {
+            t.bossShot = false, shot = true;
+            bossShotsMost = std::max(bossShotsMost, uint32_t(++t.bossFired));
+            t.nextBossHit = frame_ + 10;
             bossDamageUntil_ = frame_ + 8;   // (the hit lands a frame or two later)
-            shot = true;
-            break;
+        } else if (!t.bossShot && !bossLanded_ && frame_ < t.bossPendingUntil && frame_ >= t.nextBossHit && mem.u32(at.obj) != 0 &&
+                   int32_t(mem.u32(at.obj + 8)) == at.serial && bossHit(rt, at.obj)) {
+            ++bossHitsGiven;
+            t.nextBossHit = frame_ + uint64_t(cfg_.bossHitGap);
+            bossDamageUntil_ = frame_ + 8;
+            if (trace_)
+                std::printf("frame %llu: TOTD boss hit given %X\n", (unsigned long long)frame_, at.obj);
         }
+    }
     while (!shots_.empty() && !shot) {
         const Shot s = shots_.front();
         shots_.erase(shots_.begin());
@@ -2267,9 +2408,9 @@ void Typing::before(Runtime& rt, double tickMs)
             if (t.finishing > 0 && (pass == 1) != (t.kind == 1 || t.small)) {
                 const bool smallOne = t.kind == 1 || t.small;
                 if (t.kind == 3) {   // an item / a prop / a lock: a shot every 6 frames until it breaks (some take a few)
-                    if ((t.finishShots > 0 || t.strikes > 0) && frame_ < t.nextBossShot)
+                    if ((t.finishShots > 0 || t.strikes > 0) && frame_ < t.nextItemShot)
                         continue;
-                    t.nextBossShot = frame_ + 6;
+                    t.nextItemShot = frame_ + 6;
                     --t.finishing;
                     // (totd7: one key breaks it: a crate with hit points left takes this shot as its last)
                     if (mem.at<int16_t>(o + 0x72) > 0 && mem.at<int16_t>(o + 0x70) > 1)
@@ -2304,7 +2445,7 @@ void Typing::before(Runtime& rt, double tickMs)
                     }
                 } else if (t.finishShots == 0 && t.nextStrike == 0)
                     t.nextStrike = frame_;   // (no shot possible now: off the screen, a researcher in the way)
-                if (!fired && t.nextStrike && frame_ >= t.nextStrike && !(smallOne && t.landedAt)) {
+                if (!fired && t.nextStrike && frame_ >= t.nextStrike && !(smallOne && t.landedAt) && t.coverBlocked != frame_) {
                     strike(rt, t);
                     if (smallOne)
                         t.landedAt = frame_;   // (its hit given: it falls / breaks; harmless anyway, neutral_)
@@ -2388,13 +2529,13 @@ void Typing::before(Runtime& rt, double tickMs)
         if (static const bool why = std::getenv("HOTD_TOTD_FLICKER") != nullptr; why) {   // (the flicker check: why a box shown last tick goes)
             const auto sh = shown_.find(o);
             if (sh != shown_.end() && sh->second.last + 1 == frame_ &&
-                ((!seenNow && !(t.kind == 2 && o == bossPrimary_)) || t.finishing || t.text.empty() || (t.kind == 2 && (o != bossPrimary_ || bossRest))))
+                ((!seenNow && !(t.kind == 2 && o == bossPrimary_)) || t.finishing || t.text.empty() || (t.kind == 2 && (o != bossPrimary_ || frame_ < bossRestUntil_))))
                 std::printf("frame %llu: TOTD box %X goes: seen %d last seen %llu finishing %d text \"%s\" kind %d boss %d rest %d\n",
                             (unsigned long long)frame_, o, int(t.seen), (unsigned long long)t.lastSeen, t.finishing, t.text.c_str(),
                             t.kind, int(o == bossPrimary_), int(bossRest));
         }
         const bool hide = (!seenNow && !(t.kind == 2 && o == bossPrimary_)) || t.finishing || t.text.empty() ||
-                          (t.kind == 2 && (o != bossPrimary_ || bossRest));
+                          (t.kind == 2 && (o != bossPrimary_ || frame_ < bossRestUntil_));
         // (a box that goes stays gone a second: back before that would be a blink; a typed word's box never comes back
         // on that target with the same word)
         if (!noLatch_ && hide && !t.finishing) {
@@ -2446,11 +2587,28 @@ void Typing::before(Runtime& rt, double tickMs)
             l.danger = true;
         else if (t.kind == 2)
             l.danger = l.window < 0.4f;
+        // totd2 (user 2026-12-17, HOTD2's TotD: "when you take too long the box flashes red and yellow, the creature is in its
+        // attack animation"): a creature whose attack is under way (a standard one in its lunge / swing, any other with its
+        // target taken after its time ran out) or a boss whose strike was let go: the box flashes (8 ticks a colour); not
+        // once its word is done (it is going down)
+        {
+            bool atk = false;
+            if (t.finishing == 0 && !t.small) {
+                if (t.kind == 0) {
+                    const int16_t st = mem.at<int16_t>(o + 0x5C);
+                    atk = nameOf(rt, mem.u32(o)) == "enemy_main" ? (st == 7 || st == 8)
+                                                                 : (mem.at<int8_t>(o + 0x2E8) == 0 && t.graceEnd && frame_ >= t.graceEnd);
+                } else if (t.kind == 2)
+                    atk = bossStriker_ && frame_ < bossStrikeUntil_ && !strikeBlocked_;
+            }
+            l.attacking = atk ? 1 + int((frame_ / 8) & 1) : 0;
+        }
         l.hitAge = lastHitObj == o ? int(frame_ - lastHitFrame) : 1000;
         l.lockAge = l.locked ? int(std::min<uint64_t>(1000, frame_ - lockFrame_)) : 1000;
         l.z = mem.f32(o + 0x40);
         if (float ax, ay; t.kind != 2 && aimPoint(rt, o, 0, ax, ay))   // (totd6: its step over the tick, after())
             labelAt_[o] = {ax, ay};
+        l.skipSpaces = !typeSpaces;
         labels.push_back(l);
     }
     std::stable_sort(labels.begin(), labels.end(), [&](const Label& a, const Label& b) {
@@ -2499,6 +2657,11 @@ void Typing::before(Runtime& rt, double tickMs)
 void Typing::after(Runtime& rt)
 {
     auto& mem = rt.mem;
+    if (shotObj_) {   // totd2: the game's own result of the shot fired at a creature's word this tick: on it, on another object (the stage is no object)
+        ++shotsFired;
+        if (rt.stat_hits[0] > shotHits_) ++(rt.stat_last_hit[0] == shotObj_ ? shotsOnTarget : shotsOnOther);
+        shotObj_ = 0;
+    }
     // totd8 (the coordinator 2026-11-05: a thrown axe in the package with no G / H): every thrown thing the game lets
     // be shot gets its prompt within prompt_check frames (20) of its first frame on the screen; the report counts the
     // late ones and the ones that never got one (TOTD PROMPT CHECK)
@@ -2579,6 +2742,36 @@ void Typing::after(Runtime& rt)
         // attack_wait again (TotD: the zombie steps back, its timer starts over)
         const bool began = targetedWas_ == 0 && mem.at<uint8_t>(G::player_targeted) != 0;
         const bool hit = invulnWas_ <= 0 && int32_t(mem.u32(G::player_invulnerable)) > 0;
+        if (timing_) {   // (developer, HOTD_TOTD_TIMING: each creature's word / finish / attack begun / hit frames)
+            for (auto& [o, t] : targets_)
+                if (t.kind == 0 && !t.small && t.timingBegan != uint64_t(t.serial) + 1 && (nameOf(rt, mem.u32(o)) == "enemy_main" ? (mem.at<int16_t>(o + 0x5C) == 7 || mem.at<int16_t>(o + 0x5C) == 8) : mem.at<int8_t>(o + 0x2E8) == 0)) {
+                    t.timingBegan = uint64_t(t.serial) + 1;
+                    timingLog("began", rt, t);
+                }
+            if (static const bool states = std::getenv("HOTD_TOTD_TIMING_STATES") != nullptr; states)
+                for (auto& [o, t] : targets_)
+                    if (t.kind == 0 && !t.small && t.seen) {
+                        const uint32_t key = uint32_t(uint16_t(mem.at<int16_t>(o + 0x5C))) << 16 | uint16_t(mem.at<int16_t>(o + 0x60));
+                        const uint32_t mo = mem.at<uint16_t>(o + 0xD0);
+                        static std::map<uint32_t, uint64_t> last;
+                        if (last[o] != (uint64_t(key) << 16 | mo) + 1) {
+                            last[o] = (uint64_t(key) << 16 | mo) + 1;
+                            std::printf("TIMING st frame %llu obj %X serial %d state %d step %d motion %X z %.0f tgt %d\n",
+                                        (unsigned long long)rt.frameCount, o, t.serial, int(mem.at<int16_t>(o + 0x5C)),
+                                        int(mem.at<int16_t>(o + 0x60)), mo, mem.f32(o + 0x40), int(mem.at<int8_t>(o + 0x2E8)));
+                        }
+                    }
+            for (auto& [o, t] : targets_)   // (the moment its time is up: where it stands, what it waits for)
+                if (t.kind == 0 && !t.small && t.graceEnd == frame_) {
+                    timingLog("due", rt, t);
+                    std::printf("TIMING   due: state %d step %d typed %zu/%zu last attack %lld ago box up %llu\n", int(mem.at<int16_t>(o + 0x5C)),
+                                int(mem.at<int16_t>(o + 0x60)), t.typed, t.text.size(),
+                                lastAttack_ ? (long long)frame_ - (long long)lastAttack_ : -1LL, (unsigned long long)boxUpFor(o));
+                }
+            if (hit)
+                if (auto ht = targets_.find(tickHitObj_); ht != targets_.end())
+                    timingLog("hit", rt, ht->second);
+        }
         if (trace_ && targetedWas_ != mem.at<uint8_t>(G::player_targeted))
             std::printf("frame %llu: TOTD player 1 targeted %d -> %d\n", (unsigned long long)rt.frameCount, int(targetedWas_),
                         int(mem.at<uint8_t>(G::player_targeted)));
@@ -2861,7 +3054,7 @@ void Typing::drillTick(Audio* audio, double tickMs)
         int lane = int(rng_() % 7);
         for (int k = 0; k < 7 && used[lane]; ++k) lane = (lane + 1) % 7;
         t.x = fromLeft ? -kOut : kOut, t.y = 110.0f - 36.0f * float(lane);
-        const float seconds = cfg_.drillSeconds[d] + cfg_.drillPerLetter[d] * float(s.size());
+        const float seconds = cfg_.drillSeconds[d] + cfg_.drillPerLetter[d] * float(keyCount(s));
         drillSpeed_[id] = (fromLeft ? 1.0f : -1.0f) * 2.0f * kOut / std::max(1.0f, seconds * 60.0f);
         t.born = frame_, t.bornMs = nowMs_;
         ++drillShown;
@@ -2880,6 +3073,7 @@ void Typing::drillTick(Audio* audio, double tickMs)
     for (uint32_t key : queue_) {
         const bool prevShift = lastShifted_;
         lastShifted_ = isShifted(key);
+        if (ignoredKey(key)) continue;   // user 2026-12-17
         if (targets_.empty()) { ++ignoredKeys; continue; }
         Target* t = nullptr;
         if (lock_)
@@ -2963,6 +3157,7 @@ void Typing::drillTick(Audio* audio, double tickMs)
         l.lockAge = l.locked ? int(frame_ - lockFrame_) : 1000;
         l.hitAge = lastHitObj == o ? int(frame_ - lastHitFrame) : 1000;
         l.z = 50.0f;
+        l.skipSpaces = !typeSpaces;
         labels.push_back(l);
     }
     std::stable_sort(labels.begin(), labels.end(), [](const Label& a, const Label& b) { return a.locked > b.locked; });

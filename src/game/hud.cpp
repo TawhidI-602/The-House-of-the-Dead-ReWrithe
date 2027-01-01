@@ -6,6 +6,9 @@
 #include "assets/sprites_pc.h"
 #include "game/cosmods.h"
 #include "game/lang.h"
+#include "game/hud_mods.h"
+#include "game/hud_priv_layer.h"
+#include "game/pack_blood.h"
 #include "game/player_colours.h"
 #include "game/sights.h"
 #include "game/subtitles.h"
@@ -49,7 +52,10 @@ uniform vec4 uTint;   // rainbow2: a > 0.5: the brightest channel times rgb (the
 uniform float uFaint;   // vr141: the alpha times 1 - uFaint (Cut-scene Crosshairs: Subtle; 0: as drawn)
 void main() {
     oColor = texture(uTex, vUV);
-    if (uTint.a > 0.5) oColor.rgb = max(oColor.r, max(oColor.g, oColor.b)) * uTint.rgb;
+    if (uTint.a > 1.5) {   // h2hud (hud.ini recolor = blood, hudmods::bloodRecolor's twin): the red share laid on rgb
+        float m = max(oColor.g, oColor.b), share = oColor.r - m;
+        if (share > 0.0) oColor.rgb = clamp(vec3(m, oColor.g, oColor.b) + share * uTint.rgb, 0.0, 1.0);
+    } else if (uTint.a > 0.5) oColor.rgb = max(oColor.r, max(oColor.g, oColor.b)) * uTint.rgb;
     oColor.a *= 1.0 - uFaint;
 }
 )";
@@ -71,6 +77,7 @@ gl::GLuint compile(gl::GLenum type, const char* src, std::string& err)
     return s;
 }
 
+constexpr uint32_t kDateSprites = 0xA9AB0;   // the attract's date card: its pictures (attract.cpp sprite_scroll: 0xA9AB0, 0xA9AD0)
 constexpr uint32_t kTileRam = 0x1000000, kCharRam = 0x1080000, kPalShadow = 0x515CA0;
 #include "assets/sprite_map_pc.inc"
 
@@ -91,7 +98,7 @@ bool placedAt(const Runtime& rt, uint32_t layer, int x, int y, uint32_t sprite)
 }
 
 // (defined below, with the 4P HUD's helpers)
-SeatImg spriteImg(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_t sprite);
+SeatImg spriteImg(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_t sprite, int fine = 1);
 
 } // namespace
 
@@ -194,12 +201,12 @@ bool Hud::drawArcadePass(const Runtime& rt, int ww, int wh, bool high, bool comp
     const uint8_t* tiles = !(clean || noText || subHide_) ? mem.ptr(kTileRam) : composed ? tilesCopy_.data() : filteredTiles(rt);   // (composed: drawUnder filtered it)
     if (!composed)
         tiles = withoutP2Notice(rt, tiles);
-    tiles = codenameTiles(rt, spanishCut(rt, tiles));   // (spanish3: the Spanish PC pictures' sprites out, composeEs draws them; Boss Names)
-    if (wide == kWideCard || wide == kWidePicture) {
+    tiles = codenameTiles(rt, spanishCut(rt, modCut(rt, tiles)));   // (spanish3: the Spanish PC pictures' sprites out, composeEs draws them; Boss Names)
+    if (wide == kWideCard || wide == kWidePicture || wide == kWideDate) {
         // wide2d (wideScreen): bottom to top as the layers' order (3, 2, 1, 0): layers 3 / 2 (the card, the picture)
         // extended to wideW; a card's layer 1 (the film's scratches) stretched across it; the rest as it is
         const bool card = wide == kWideCard;
-        const struct { unsigned layers; int mode; } parts[3] = {{0xCu, 2}, {card ? 0x2u : 0u, 1}, {card ? 0x1u : 0x3u, 0}};
+        const struct { unsigned layers; int mode; } parts[3] = {{0xCu, wide == kWideDate ? 4 : 2}, {card ? 0x2u : 0u, 1}, {card ? 0x1u : 0x3u, 0}};
         bool any = false;
         for (const auto& part : parts) {
             if (!part.layers || !composeEs(rt, tiles, high, part.layers, rgba_))
@@ -253,17 +260,18 @@ bool Hud::drawArcadePass(const Runtime& rt, int ww, int wh, bool high, bool comp
 void Hud::rainbow2D(const Runtime& rt, const uint8_t* tiles, bool high, std::vector<uint8_t>* const* pics, int n)
 {
     const RainbowBloodSettings& s = rainbowBloodSettings();
-    if (!s.on || !tiles || rt.greyPalette.on)   // (the grey look: grey, as the 3D blood)
+    const packblood::Pick& pb = packblood::player();   // packblood: the pack's Player Blood takes the marks
+    if ((!s.on && !pb.on) || !tiles || rt.greyPalette.on)   // (the grey look: grey, as the 3D blood)
         return;
     bool marks = false, hud = false;
     for (uint8_t k : rt.cellHud)
-        marks = marks || k == 2, hud = hud || (k == 1 && s.hud >= 2);
+        marks = marks || (k == 2 && (s.blood() || pb.on)), hud = hud || (k == 1 && s.on && s.hud >= 2);
     const int W = assets::Arcade2D::kWidth, H = assets::Arcade2D::kHeight;
     port::Mem& mem = rt.mem;
     // the score lines (Score Display: hud_lives_draw's SCORE:%05d, layer 0 text at row 0x24 of each player's corner,
     // as drawPc2D reads them) count as the HUD too
     cellsHud_ = rt.cellHud;
-    if (s.hud >= 2 && mem.mapped(kTileRam) && mem.u32(0x51F42C) == 7)
+    if (s.on && s.hud >= 2 && mem.mapped(kTileRam) && mem.u32(0x51F42C) == 7)
         for (int p = 0; p < 2; ++p) {
             constexpr int kLen = 11, row = 0x24;
             const int nx = p == 0 ? 2 : 0x3D - kLen;
@@ -288,7 +296,7 @@ void Hud::rainbow2D(const Runtime& rt, const uint8_t* tiles, bool high, std::vec
         if (want == 2) {
             wave.resize(size_t((W + H) / 8 + 1));
             for (size_t d = 0; d < wave.size(); ++d)
-                rainbowColour(rt, float(d * 8) / float(W + H) * 0.5f, wave[d].data());
+                rainbowColour(rt, float(d * 8) / float(W + H) * 0.5f, wave[d].data(), false, pb.on);
         } else {
             rainbowColour(rt, 0.0f, col[0], true);
             rainbowColour(rt, 0.5f, col[1], true);
@@ -297,6 +305,18 @@ void Hud::rainbow2D(const Runtime& rt, const uint8_t* tiles, bool high, std::vec
             std::vector<uint8_t>& px = *pics[k];
             if (px.size() < size_t(W) * H * 4 || hudMask_.size() < size_t(W) * H * 4)
                 continue;
+            if (want == 2 && pb.on && !pb.rainbow) {   // packblood: one color, the marks' shading kept
+                std::vector<uint8_t> own;
+                std::vector<size_t> at;
+                for (size_t o = 0; o < size_t(W) * H * 4; o += 4)
+                    if (hudMask_[o + 3] && px[o + 3] && std::memcmp(&px[o], &hudMask_[o], 3) == 0) {
+                        at.push_back(o);
+                        own.insert(own.end(), px.begin() + ptrdiff_t(o), px.begin() + ptrdiff_t(o + 4));
+                    }
+                hudmods::bloodPaint(own.data(), at.size(), pb.rgb);
+                for (size_t i = 0; i < at.size(); ++i) std::memcpy(&px[at[i]], &own[i * 4], 4);
+                continue;
+            }
             for (int y = 0; y < H; ++y)
                 for (int x = 0; x < W; ++x) {
                     const size_t o = (size_t(y) * W + size_t(x)) * 4;
@@ -425,6 +445,23 @@ uint32_t Hud::coverShown(const Runtime& rt)
     return c != 0 && at(31, 24) == c && at(61, 47) == c ? spr & 0xFFFFu : 0;
 }
 
+bool Hud::pcD3dLook(const Runtime& rt)
+{
+    return rt.pcModels && rt.pcD3d;
+}
+
+// pcgfx3: THOTD.EXE's drivers both step the fade (0x57CCE0 software, 0x583210 Direct3D) only while level != target and
+// then mark the frame (0xC68050 = the time). Software: the scaled palette stays uploaded (a held black / white stays).
+// Direct3D: its present draws the fade quad only on a marked frame (0x582C90: 0xC68050 != 0xC6804C; the only other
+// marker, driver +0x28 0x582C70, is never called), so a fade that reached black or white shows the picture again on
+// the next frame. ReWrithe's own fade (PcFade::own: polish28's fade back from the Magician's white) is not THOTD.EXE's
+float Hud::pcFadeShown(const Runtime& rt)
+{
+    if (!pcD3dLook(rt))
+        return rt.pcFadeLevel();
+    return !rt.pcFade.own && rt.pcFadeMoving() ? rt.pcFadeLevel() : 1.0f;
+}
+
 // vrfade (hud.h ScreenFade): the same levels draw() uses for its white fade, the cover and the PC fade
 Hud::ScreenFade Hud::screenFade(const Runtime& rt)
 {
@@ -436,7 +473,9 @@ Hud::ScreenFade Hud::screenFade(const Runtime& rt)
     if (const uint32_t cover = coverShown(rt))
         f.cover = cover == 0x8D && !noWhite ? 2 : 1;
     if (rt.pcModels)
-        f.pcLevel = rt.pcFadeLevel();
+        f.pcLevel = pcFadeShown(rt);
+    if (pcD3dLook(rt) && rt.greyPalette.on && !std::getenv("HOTD_NO_GREY"))
+        f.d3dGrey = float(kD3dGrey[3]) / 255.0f;
     return f;
 }
 
@@ -444,7 +483,48 @@ Hud::ScreenFade Hud::screenFade(const Runtime& rt)
 // Rogan's red, G's blue in either seat)
 bool Hud::blueNotice(const Runtime& rt, int p)
 {
-    return rt.coop4_on() && rt.look_seat(p) == 1;
+    Recolour own;
+    return (rt.coop4_on() && rt.look_seat(p) == 1) || ownNotice(rt, p, own) || redNotice(rt, p);
+}
+
+// (user 2026-12-31: with the HOTD2 pack and 3-4 players "p1 damage sprite should be the red blood color") the pack's Player
+// Blood, when one is picked, and Rainbow Blood's marks stay as they are
+bool Hud::redNotice(const Runtime& rt, int p)
+{
+    return rt.coop4_on() && rt.look_seat(p) == 0 && !(packblood::player().on && (packblood::player().choice != packblood::kDefault || packblood::player().rainbow)) && !rainbowBloodSettings().blood() && !rt.greyPalette.on &&
+           modNotices(rt);
+}
+
+// whether a HUD mod draws the hit notices (its pictures marked recolor = blood)
+bool Hud::modNotices(const Runtime& rt)
+{
+    const hudmods::Element* el = hudmods::registry().find(rt.hudPc() ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(0x28));
+    return el && el->image && !el->style.hide && el->style.recolor == 3;
+}
+
+// ... whose colors run darker than the game's own art: brought up before a player's ramp takes their level
+static void liftNotice(std::vector<uint8_t>& px, int percent = 125)
+{
+    for (size_t i = 0; i + 3 < px.size(); i += 4)
+        for (size_t c = 0; c < 3; ++c)
+            px[i + c] = uint8_t(std::min(255, int(px[i + c]) * percent / 100));
+}
+
+// creator2 (user 12-23: a creature's own blood, "the blood the character loses"): the hit notice of a seat whose custom creature has a
+// Blood color of its own: the red art through a ramp of it. Before the Blood Color, a pack's Player Blood and Rainbow Blood; not in the
+// grey look; the Magician's scar is his only blood
+bool Hud::ownNotice(const Runtime& rt, int seat, Recolour& r)
+{
+    const charmaker::Preset* p = seat >= 0 && seat < 4 ? rt.actorCustom[seat] : nullptr;
+    if (!p || p->special != charmaker::kNoSpecial || p->blood() < 0 || rt.greyPalette.on) return false;
+    const int c = charmaker::bloodNow(p->blood(), double(rt.frameCount) / 60.0);
+    r.op = Recolour::Ramp;
+    r.select = Recolour::RedDominant;
+    for (int k = 0; k < 3; ++k) {
+        const float v = float(c >> (16 - 8 * k) & 255) / 255.0f, st[5] = {0.10f * v, 0.45f * v, v, v + (1 - v) * 0.40f, v + (1 - v) * 0.85f};
+        for (int i = 0; i < 5; ++i) r.ramp[i][k] = uint8_t(std::clamp(st[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+    return true;
 }
 
 bool Hud::p2Notice(const Runtime& rt, int p, uint32_t& sprite, int& x, int& y)
@@ -902,14 +982,16 @@ bool Hud::drawUnder(const Runtime& rt, int ww, int wh, const float clear[3])
         gl::Viewport(0, 0, ww, wh);
         gl::ClearColor(clear[0], clear[1], clear[2], 1.0f);
         gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+        modsPrepare(rt);
         drawPc2D(rt, ww, wh);
         pcUnderFrame_ = (long long)rt.frameCount;
         return true;
     }
     if (pc2D(rt) || !mem.mapped(kTileRam) || !mem.mapped(kCharRam))
         return false;   // PC: Runtime::pcCells carries no priority (all over the 3D)
+    modsPrepare(rt);   // (hudmods: the sprites a mod replaces, cut from the layer by modCut below)
     subHide_ = pauseSelection < 0 && subPlan(rt).hide;   // (lang, subs: as draw() will)
-    const bool composed = composeEs(rt, codenameTiles(rt, spanishCut(rt, withoutP2Notice(rt, clean || noText || subHide_ ? filteredTiles(rt) : mem.ptr(kTileRam)))),
+    const bool composed = composeEs(rt, codenameTiles(rt, spanishCut(rt, modCut(rt, withoutP2Notice(rt, clean || noText || subHide_ ? filteredTiles(rt) : mem.ptr(kTileRam))))),
                                     false, 0xFu, rgba_);   // (spanish3)
     subHide_ = false;
     if (!composed)
@@ -924,7 +1006,8 @@ bool Hud::drawUnder(const Runtime& rt, int ww, int wh, const float clear[3])
 // one RGBA picture of the screen over the 3D view: the view fits the screen's height (GameView::fromArcade), centred.
 // wide2d: wide 1 stretches it across wideW window pixels (centred); wide 2 keeps its scale and extends it to wideW by
 // repeating its left / right columns (the texture's clamp: a row whose edge pixel is see-through stays see-through);
-// wide 3 shows the middle wideW pixels of a picture wider than that (tileExtend)
+// wide 3 shows the middle wideW pixels of a picture wider than that (tileExtend); wide 4 makes it larger as a whole until
+// it is wideW wide (its top and bottom past the window)
 void Hud::upload(const std::vector<uint8_t>& rgba, int W, int H, int ww, int wh, float dx, bool fit, int wide, int wideW)
 {
     gl::BindTexture(gl::TEXTURE_2D, texture_);
@@ -941,7 +1024,13 @@ void Hud::upload(const std::vector<uint8_t>& rgba, int W, int H, int ww, int wh,
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE);
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE);
     float pw = float(W) * s, x0 = float(ww) / 2.0f - pw / 2.0f + dx;
-    const float ph = float(H) * s, y0 = (float(wh) - ph) / 2.0f;   // (fit: letterboxed; else 0)
+    float ph = float(H) * s, y0 = (float(wh) - ph) / 2.0f;   // (fit: letterboxed; else 0)
+    if (menuPic_ && menuView.zoom != 1.0f) {   // mobile: the menu's zoom and pan (the rect the pointer's hit test uses too)
+        float ms;
+        menuView.rect(W, H, float(ww), float(wh), ms, x0, y0);
+        pw = float(W) * ms, ph = float(H) * ms;
+        y0 = float(wh) - y0 - ph;   // (rect: y from the top; the quad below: from the bottom)
+    }
     float u0 = 0.0f, u1 = 1.0f;
     const bool widened = wide == 3 ? float(wideW) < pw - 0.5f : wide != 0 && float(wideW) > pw + 0.5f;
     if (widened) {
@@ -952,6 +1041,11 @@ void Hud::upload(const std::vector<uint8_t>& rgba, int W, int H, int ww, int wh,
             const float e = (float(wideW) - pw) / 2.0f / pw;
             u0 = -e, u1 = 1.0f + e;
         }
+        if (wide == 4)
+            ph *= float(wideW) / pw, y0 = (float(wh) - ph) / 2.0f;
+        static const bool trace = std::getenv("HOTD_DATE_TRACE") != nullptr;   // (testing: module.date_card)
+        if (trace && wide == 4)
+            std::printf("date card: %d x %.0f in %d x %d, from %.0f\n", wideW, ph, ww, wh, y0);
         pw = float(wideW);
         x0 = float(ww) / 2.0f - pw / 2.0f + dx;
     }
@@ -985,6 +1079,9 @@ void Hud::upload(const std::vector<uint8_t>& rgba, int W, int H, int ww, int wh,
 //     sub-mode 5 and the ending's last card) and the game over's route map (0x243 / 0x244, black, under the 3D walker)
 //   kWideWall: the chapter clear's results (Runtime::clear, 3D: a wall of steel plates made exactly as wide as the 4:3
 //     screen, the stage's set beside it): the sides tiled with its own plates (tileExtend)
+//   kWideDate: the attract's "1998, 12, 18" card (user 2027-01-01: as in his clean video of HOTD2's intro, whose card is the
+//     same): layer 2 made larger as a whole until it is wideW wide, its top and bottom past the screen (the date is in its
+//     middle; nothing stretched); the prompts over it as they are
 // The PC models draw the same cells with the PC's pictures (drawPc2D): the same layers are widened.
 int Hud::wideScreen(const Runtime& rt, int ww, int wh, int& wideW) const
 {
@@ -999,6 +1096,8 @@ int Hud::wideScreen(const Runtime& rt, int ww, int wh, int& wideW) const
         return kWideCard;
     if (rt.clear.active)
         return kWideWall;
+    if (dateCard(rt))
+        return kWideDate;
     const int16_t mode = mem.at<int16_t>(G::game_mode);
     if (mode == 4 || mode == 5) {
         const uint32_t* l2 = &rt.pcCells[size_t(2 * Runtime::kPcRows) * 64];
@@ -1009,6 +1108,21 @@ int Hud::wideScreen(const Runtime& rt, int ww, int wh, int& wideW) const
         }
     }
     return kWideNone;
+}
+
+bool Hud::dateCard(const Runtime& rt)
+{
+    port::Mem& mem = rt.mem;
+    const int16_t mode = mem.at<int16_t>(G::game_mode);
+    if (mode == 4 || mode == 5 || !mem.mapped(kDateSprites))
+        return false;
+    const uint32_t* l2 = &rt.pcCells[size_t(2 * Runtime::kPcRows) * 64];
+    for (const int row : {0, 0x18})   // (the arcade draws its halves by turns: either's first cell)
+        if (const uint32_t id = l2[row * 64] & 0xFFFF; id != 0)
+            for (uint32_t i = 0; i < 2 * 8; ++i)   // (two tables of five pictures, 8 words apart)
+                if (i % 8 < 5 && mem.u32(kDateSprites + 4 * i) == id)
+                    return true;
+    return false;
 }
 
 bool Hud::vrScreen2D(const Runtime& rt)
@@ -1050,6 +1164,8 @@ bool Hud::vrAttract2D(const Runtime& rt) const
     const int16_t mode = mem.at<int16_t>(G::game_mode);
     if (mode == 4 || mode == 5)
         return false;
+    if (dateCard(rt))
+        return true;
     if (mode == 2 && mem.u32(0x512294) > 0xB3)
         return true;   // (the title's logo: attract.cpp title_run, the title group's frame counter past 0xB3)
     if (mode == 6)
@@ -1211,21 +1327,31 @@ void Hud::fillRect(const uint8_t rgb[3], int ww, int wh, int y0, int y1)
 // the PC's screen fade (Runtime::PcFade) over the whole window, the 3D and the 2D: the picture times the level (below
 // 1: black over it with alpha 1 - level; above 1: the picture added to itself times level - 1, clamped, as the PC's
 // colour scale saturates)
-void Hud::pcFadeDraw(float level, int ww, int wh)
+// pcgfx3: d3d (PC Renderer Direct3D): THOTD.EXE's Direct3D driver has no palette to scale; its present (0x582C90, while
+// the level moved this frame: Hud::pcFadeShown) draws one untextured quad over the whole frame under SRCALPHA /
+// INVSRCALPHA, level s = 0x1329440 / 0x10000: s <= 1 colour 0x010101 at alpha 255 - round(s x 255), else white at
+// alpha 255 - round((2 - s) x 255)
+void Hud::pcFadeDraw(float level, int ww, int wh, bool d3d)
 {
     if (level > 0.998f && level < 1.002f)
         return;
     const bool up = level > 1.0f;
     const float v = up ? std::min(level - 1.0f, 1.0f) : 1.0f - std::max(level, 0.0f);
-    const uint8_t px[4] = {uint8_t(up ? v * 255.0f + 0.5f : 0), uint8_t(up ? v * 255.0f + 0.5f : 0),
-                           uint8_t(up ? v * 255.0f + 0.5f : 0), uint8_t(up ? 255 : v * 255.0f + 0.5f)};
+    uint8_t px[4] = {uint8_t(up ? v * 255.0f + 0.5f : 0), uint8_t(up ? v * 255.0f + 0.5f : 0),
+                     uint8_t(up ? v * 255.0f + 0.5f : 0), uint8_t(up ? 255 : v * 255.0f + 0.5f)};
+    if (d3d) {
+        const float s = std::clamp(level, 0.0f, 2.0f);
+        const int a = 255 - int(std::lround((up ? 2.0f - s : s) * 255.0f));
+        px[0] = px[1] = px[2] = up ? 255 : 1;
+        px[3] = uint8_t(std::clamp(a, 0, 255));
+    }
     gl::BindTexture(gl::TEXTURE_2D, texture_);
     gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
     gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8, 1, 1, 0, gl::RGBA, gl::UNSIGNED_BYTE, px);
     gl::Viewport(0, 0, ww, wh);
     gl::Disable(gl::DEPTH_TEST);
     gl::Enable(gl::BLEND);
-    if (up)
+    if (up && !d3d)
         gl::BlendFunc(gl::DST_COLOR, gl::ONE);   // dst + dst x (level - 1)
     else
         gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
@@ -1247,7 +1373,8 @@ void Hud::pcFadeDraw(float level, int ww, int wh)
 // centred where the arcade centres its line)
 void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
 {
-    pcSprites_.setBrown(rt.greyPalette.on);   // the PC's grey look: the 2D through BROWN.PAL too (Hud::draw resets it)
+    // the PC's grey look: the 2D through BROWN.PAL too (Hud::draw resets it); not with Direct3D (pcD3dLook: no palette)
+    pcSprites_.setBrown(rt.greyPalette.on && !pcD3dLook(rt));
     const int W = assets::PcSprites::kWidth, H = assets::PcSprites::kHeight;
     rgba_.assign(size_t(W) * H * 4, 0);
     // rainbow2 (Rainbow Blood): every sprite's blood texels (the GAME OVER screen's blood) in the rainbow; the hit marks
@@ -1255,13 +1382,15 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
     // across the screen with Each Splash; with HUD & Crosshair: HUD / Both the player HUD by its brightest channel in
     // players 1 / 2's phases (the screen's halves), as the arcade layer (rainbow2D)
     const bool rbOn = rainbowBloodSettings().on && !rt.greyPalette.on, rbHud = rbOn && rainbowBloodSettings().hud >= 2;
+    const packblood::Pick& pb = packblood::player();   // packblood: the pack's Player Blood takes the hit marks
+    const bool paintMarks = pb.on && !rt.greyPalette.on;
     {
         float c[3];
-        pcSprites_.setBloodTexelTint(rbOn && rainbowColour(rt, 0.0f, c) ? c : nullptr);
+        pcSprites_.setBloodTexelTint(rbOn && rainbowBloodSettings().blood() && rainbowColour(rt, 0.0f, c) ? c : nullptr);
     }
     auto rbTint = [&](int kind, int ax, int ay) {   // (ax, ay: the arcade screen pixel)
         float c[3];
-        if (kind == 2 ? rainbowColour(rt, float(ax + ay) / 880.0f * 0.5f, c) : rainbowColour(rt, ax < 248 ? 0.0f : 0.5f, c, true))
+        if (kind == 2 ? (paintMarks || rainbowBloodSettings().blood()) && rainbowColour(rt, float(ax + ay) / 880.0f * 0.5f, c, false, paintMarks) : rainbowColour(rt, ax < 248 ? 0.0f : 0.5f, c, true))
             pcSprites_.setTint(kind == 2 ? 1 : 2, c);
     };
     port::Mem& mem = rt.mem;
@@ -1280,7 +1409,7 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
     int wideW = 0;
     const int wideKind = wideScreen(rt, ww, wh, wideW);
     const bool wallPc = wideKind == kWideWall && rt.pcModels;
-    const bool wide = wideKind == kWideCard || wideKind == kWidePicture || wallPc;
+    const bool wide = wideKind == kWideCard || wideKind == kWidePicture || wideKind == kWideDate || wallPc;
     bool anyBg = false, anyTop = false;
     if (wide) {
         wideBg_.assign(size_t(W) * H * 4, 0);
@@ -1328,7 +1457,7 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
                 if (inGame && mem.mapped(0xCA700) && (v & 0xFFFF) == mem.u32(0xCA700 + rt.text_region() * 4))
                     continue;
                 const int id = kArcadeToPcSprite[v & 0xFFFF];
-                if (!id)
+                if (!id || (!modCell_.empty() && modCell_[ci]))   // (hudmods: a mod draws it: drawMods)
                     continue;
                 // display2: a corner's sprite goes to its side canvas, moved to the window's edge below
                 const int side = anchorEdges && !rt.clear.active && !wide ? rt.cellSide[ci] : 0;
@@ -1338,7 +1467,7 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
                 std::vector<uint8_t>& canvas = side ? sideRgba_[side - 1] : wl == 1 ? wideBg_ : wl == 2 ? wideTop_ : rgba_;
                 (side ? sideAny[side - 1] : wl == 1 ? anyBg : wl == 2 ? anyTop : any) = true;
                 const int px = sx * 10 / 8, py = sy * 10 / 8;
-                if (rbOn && (rt.cellHud[ci] == 2 || (rt.cellHud[ci] == 1 && rbHud)))   // rainbow2
+                if (paintMarks && rt.cellHud[ci] == 2 ? pb.rainbow : rbOn && (rt.cellHud[ci] == 2 || (rt.cellHud[ci] == 1 && rbHud)))   // rainbow2
                     rbTint(rt.cellHud[ci], sx, sy);
                 const int code = bossCodenames ? bossCodenameCell(v & 0xFFFF) : 0;
                 if (code && !(!hotd::pcSpanishTextures().empty() && pcSprites_.onPage(id, hotd::pcSpanishTextPage))) {
@@ -1357,16 +1486,30 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
                     // 28 x 29 cells, where the rest is drawn 1.25 times larger) skips 8 of its pixels a cell
                     const int u = pcSprites_.height(id) == (skipT + ch) * 8 && pcSprites_.width(id) == (skipL + cw) * 8 ? 8 : 10;
                     pcSprites_.draw(canvas, id, px - skipL * u, py - skipT * u, px, py, px + cw * u, py + ch * u);
-                } else if (translucentMarks && rt.cellHud[ci] == 2) {
+                } else if ((translucentMarks || (paintMarks && !pb.rainbow)) && rt.cellHud[ci] == 2) {
                     // bugs1 (#35, Hit Marks: See-through): the PC's hit mark (0x47E..0x483, a whole picture) at half
                     // alpha over what is drawn, as its Direct3D mode shows them (the blend level not read: 1/2)
                     const int sw = pcSprites_.width(id), sh = pcSprites_.height(id);
                     markLayer_.assign(size_t(W) * H * 4, 0);
                     pcSprites_.draw(markLayer_, id, px, py);
+                    if (paintMarks && !pb.rainbow) {   // (packblood)
+                        std::vector<uint8_t> own;
+                        for (int y = std::max(0, py); y < std::min(H, py + sh); ++y)
+                            for (int x = std::max(0, px); x < std::min(W, px + sw); ++x) {
+                                const size_t o = (size_t(y) * W + size_t(x)) * 4;
+                                own.insert(own.end(), markLayer_.begin() + ptrdiff_t(o), markLayer_.begin() + ptrdiff_t(o + 4));
+                            }
+                        hudmods::bloodPaint(own.data(), own.size() / 4, pb.rgb);
+                        size_t i = 0;
+                        for (int y = std::max(0, py); y < std::min(H, py + sh); ++y)
+                            for (int x = std::max(0, px); x < std::min(W, px + sw); ++x, i += 4)
+                                std::copy_n(own.begin() + ptrdiff_t(i), 4, markLayer_.begin() + ptrdiff_t((size_t(y) * W + size_t(x)) * 4));
+                    }
+                    const float through = translucentMarks ? 510.0f : 255.0f;   // (See-through: at half alpha)
                     for (int y = std::max(0, py); y < std::min(H, py + sh); ++y)
                         for (int x = std::max(0, px); x < std::min(W, px + sw); ++x) {
                             const size_t o = (size_t(y) * W + size_t(x)) * 4;
-                            const float a = float(markLayer_[o + 3]) / 510.0f, da = float(canvas[o + 3]) / 255.0f;
+                            const float a = float(markLayer_[o + 3]) / through, da = float(canvas[o + 3]) / 255.0f;
                             if (a <= 0.0f)
                                 continue;
                             const float oa = a + da * (1.0f - a);
@@ -1599,7 +1742,7 @@ void Hud::drawPc2D(const Runtime& rt, int ww, int wh)
     }
     pcSprites_.setBloodTexelTint(nullptr);   // (rainbow2)
     if (anyBg)   // (wide2d)
-        upload(wideBg_, W, H, ww, wh, 0.0f, false, 2, wideW);
+        upload(wideBg_, W, H, ww, wh, 0.0f, false, wideKind == kWideDate ? 4 : 2, wideW);
     if (anyTop)
         upload(wideTop_, W, H, ww, wh, 0.0f, false, 1, wideW);
     if (any)
@@ -1686,10 +1829,11 @@ void Hud::drawPlaceholder(const Runtime& rt, int ww, int wh, int scale)
 void Hud::loadPcSprites()
 {
     pcTried_ = true;
+    modPcVersion_ = ~0ull;   // (hudmods: the p<hex> pictures are put under their sprites again)
     pcEs_ = hotd::pcSpanishTextures();   // (spanish3)
     esLoaded_ = "-";
     std::string err;
-    if (pcDir_.empty() || !pcSprites_.load(pcDir_, err, 1, blood_)) {
+    if (pcDir_.empty() || !pcSprites_.load(pcDir_, err, 1, blood_, "", pcDirect_)) {
         label_.setText({"PC HUD sprites: " + (pcDir_.empty() ? std::string("no PC folder") : err) + " (placeholder)"}, 1);
         return;
     }
@@ -1726,7 +1870,7 @@ bool Hud::buildSeatSight(int seat, bool pcModels, int wh, int look)
     const int artWh = sprite ? assets::PcSprites::kHeight : wh;
     const std::string key = std::to_string(style) + "|" + s.custom + "|" + std::to_string(s.size) + "|" + std::to_string(s.thick) + "|" +
                             std::to_string(s.colour) + "|" + std::to_string(artWh) + "|" + (pcModels ? "pc" : "arc") + "|c" + std::to_string(col) + "|" +
-                            (pcSprites_.loaded() ? "s" + pcDir_ : std::string("-"));
+                            (pcSprites_.loaded() ? "s" + pcDir_ + (pcDirect_ ? "|d3d" : "") : std::string("-"));
     if (key == seatKey_[seat])
         return seatOk_[seat];
     seatKey_[seat] = key;
@@ -1898,6 +2042,27 @@ std::vector<std::string> Hud::subLines(const Runtime& rt)
     return out;
 }
 
+// civvoices: the captions shown, a mod voice's text in place of its message's (empty: no such message is shown)
+std::vector<std::string> Hud::civLines(const Runtime& rt)
+{
+    std::vector<std::pair<int, std::string>> byY;
+    bool civ = false;
+    for (const auto& [pos, v] : rt.pcTextIds) {
+        const int e = v.first / 2, l = v.first % 2 + 1;
+        const auto t = rt.pcTexts.find(pos);
+        const std::string* c = l == 1 ? rt.civCaption(e) : nullptr;
+        const std::string* tr = lang::subtitle(e, l);
+        civ = civ || c;
+        if (c) byY.push_back({pos.second, lang::tr(*c)});
+        else if (t != rt.pcTexts.end()) byY.push_back({pos.second, tr ? *tr : t->second});
+    }
+    std::vector<std::string> out;
+    if (!civ) return out;
+    std::sort(byY.begin(), byY.end());
+    for (const auto& l : byY) out.push_back(l.second);
+    return out;
+}
+
 // subs: the game's own text of a caption (the subtitle table's line, as subLines reads it)
 static std::string subGameLine(const Runtime& rt, int e, int l)
 {
@@ -1964,7 +2129,9 @@ Hud::SubPlan Hud::subPlan(const Runtime& rt)
     auto original = [&]() {
         SubPlan o;
         std::vector<std::string> lines = subLines(rt);   // (a language's translations)
-        if (lines.empty() && size != 100) {
+        if (std::vector<std::string> civ = civLines(rt); !civ.empty())
+            lines = std::move(civ);
+        if (lines.empty() && (size != 100 || subs::modFontOn())) {   // (subfont: a mod's subtitle font draws the game's own lines too)
             std::vector<std::pair<int, std::string>> byY;
             for (const auto& [pos, v] : rt.pcTextIds)
                 if (auto t = rt.pcTexts.find(pos); t != rt.pcTexts.end()) byY.push_back({pos.second, t->second});
@@ -2005,12 +2172,19 @@ Hud::SubPlan Hud::subPlan(const Runtime& rt)
                 from = a;
             }
             const std::string* tr = lang::subtitle(e, l);   // (the language's translation: the line's own text then)
-            if (en && (en->hide || !en->neutral(tr ? *tr : game))) custom = true;
+            const std::string own = tr ? *tr : game;
+            if (en && (en->hide || !en->neutral(own))) custom = true;
+            // civvoices: a mod voice's caption is the line's own text; the file's copy of the game's line is no change
+            // (data/subtitles/<code>.txt lists them all), a text the player wrote stays
+            std::string said;
+            if (const std::string* c = l == 1 ? rt.civCaption(e) : nullptr)
+                said = lang::tr(*c), tr = &said;
+            const bool written = en && en->hasText && (said.empty() || (en->text != own && en->text != game));
             if (!vis || (en && en->hide)) {
                 custom = custom || (showing && en);
                 continue;
             }
-            const std::string text = en && en->hasText ? en->text : tr ? *tr : game;
+            const std::string text = written ? en->text : tr ? *tr : game;
             out.push_back({{from, l}, SubDraw{text, en ? size * en->size / 100 : size, en ? int(en->place) : 0, en ? en->y : 0.0f}});
         }
     if (!custom && size == 100)
@@ -2028,6 +2202,7 @@ void Hud::drawSubtitles(const std::vector<SubDraw>& lines, int ww, int wh)
     for (const SubDraw& l : lines) all += l.text;
     const render::TtfText* tf = lang::fontFor(all);
     if (!tf) tf = lang::anyFont();   // (an ASCII / Latin-1 translation: a font from data/fonts all the same)
+    tf = subs::fontChain(tf);        // (subfont: a mod's subtitle font first, those for what it lacks)
     if (!tf) return;
     if (lines != subShown_ || subRgba_.size() != size_t(W) * H * 4) {
         subShown_ = lines;
@@ -2072,6 +2247,7 @@ void Hud::drawSubtitles(const std::vector<SubDraw>& lines, int ww, int wh)
             if (rows.empty()) continue;
             const float h = height(rows);
             float top = place == subs::kPlaceTop ? 0.08f * H : place == subs::kPlaceBottom ? 0.95f * H - h : 0.75f * H;
+            if (place == subs::kPlaceDefault && subs::modFontOn()) top = 0.85f * H - h / 2.0f;   // (subfont: where the game's own line sits)
             top = std::max(0.0f, std::min(top, float(H) - h));   // (a big size: kept on the screen)
             drawRows(rows, top);
         }
@@ -2081,8 +2257,13 @@ void Hud::drawSubtitles(const std::vector<SubDraw>& lines, int ww, int wh)
                 const float h = height(rows);
                 drawRows(rows, std::max(0.0f, std::min(l.y / 100.0f * H - h / 2.0f, float(H) - h)));
             }
-        for (int y = 2; y < H - 2; ++y)   // white letters with a dark edge (2 pixels), as the game's own lines
-            for (int x = 2; x < W - 2; ++x) {
+        // perf: only the box the letters are in, and the edge round it (all 1.2 million pixels before, 25 looks each)
+        int x0 = W, y0 = H, x1 = -1, y1 = -1;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (cov[size_t(y) * W + size_t(x)] > 0.0f) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        for (int y = std::max(2, y0 - 2); y < std::min(H - 2, y1 + 3); ++y)   // white letters with a dark edge (2 pixels), as the game's own lines
+            for (int x = std::max(2, x0 - 2); x < std::min(W - 2, x1 + 3); ++x) {
                 float edge = 0;
                 for (int dy = -2; dy <= 2; ++dy)
                     for (int dx = -2; dx <= 2; ++dx) edge = std::max(edge, cov[size_t(y + dy) * W + size_t(x + dx)]);
@@ -2124,18 +2305,38 @@ void Hud::drawPause(int selection, int ww, int wh)
     const bool own = pauseLines.size() >= 2;   // (#5 / fxux: Settings, Retry Chapter, the game over's menu)
     const std::vector<std::string> L = own ? pauseLines : std::vector<std::string>{"PAUSED", "Continue", "Exit"};
     const int items = int(L.size()) - 1;
+    // mobile: the phone's pause: the items laid out below are shown larger (their rows a touch size, MenuView::zoomForRows),
+    // centred on them; the plain 640 x 480 view otherwise. The picture goes through menuView (upload: menuPic_) for this
+    // call only; pauseUnits (the pointer) reads pauseView_ the same way
+    pauseView_ = MenuView{};
+    if (pauseZoom) {
+        const float pitch = own ? 28.0f : 26.0f, top = own ? 196.0f : 200.0f, bottom = own ? 248.0f + 28.0f * float(items) : 296.0f;
+        const float z = std::min(MenuView::zoomForRows(true, wh, int(pitch)), 0.9f * 480.0f / (bottom - top + 24.0f));
+        if (z > 1.0f) {
+            pauseView_.zoom = z;
+            pauseView_.centreOn(Frontend::kWidth, Frontend::kHeight, float(ww), float(wh), 320.0f, (top + bottom) / 2.0f);
+        }
+    }
+    struct ViewGuard {   // (menuView is the menu's; the pause's for this draw)
+        Hud& h;
+        MenuView saved;
+        ViewGuard(Hud& hud) : h(hud), saved(menuView) { menuView = h.pauseView_, h.menuPic_ = h.pauseView_.zoom != 1.0f; }
+        ~ViewGuard() { menuView = saved, h.menuPic_ = false; }
+    } viewGuard(*this);
     if (!pcSprites_.loaded() || lang::active()) {   // no PC sprites (or a language: its words): the lines as text
         std::vector<std::string> t = {L[0], ""};
         for (int i = 0; i < items; ++i)
             t.push_back(i == selection ? "> " + lang::tr(L[size_t(i) + 1]) + " <" : L[size_t(i) + 1]);
-        const int S = wh >= 720 && ww >= 1280 ? 3 : 2;
+        int S = wh >= 720 && ww >= 1280 ? 3 : 2;
+        if (pauseZoom)   // mobile: the text lines big enough to tap (11 S a line = about 110 px of 1080), no view zoom (the rects below are plain)
+            S = std::max(S, int(std::lround(float(wh) / 108.0f))), pauseView_ = MenuView{}, menuView = pauseView_, menuPic_ = false;
         pause_.setText(t, S);
         pause_.drawAt(ww, wh, ww * 0.5f, wh * 0.5f);
         // (Overlay's 8 x 8 lines: 6 S padding, 11 S a line, centred on the window; in 640 x 480 units of its height)
         const float s = float(wh) / 480.0f, top = float(wh) * 0.5f - float(int(t.size()) * 11 - 3 + 12) * float(S) * 0.5f;
         for (int i = 0; i < items; ++i) {
             const float y0 = top + float(6 + (i + 2) * 11) * float(S) - 1.5f * float(S);
-            pauseRects_.push_back({210.0f, y0 / s, 430.0f, (y0 + 11.0f * float(S)) / s});
+            pauseRects_.push_back({pauseZoom ? 100.0f : 210.0f, y0 / s, pauseZoom ? 540.0f : 430.0f, (y0 + 11.0f * float(S)) / s});
         }
         return;
     }
@@ -2229,62 +2430,8 @@ void Hud::drawPause(int selection, int ww, int wh)
     }
     upload(rgba_, W, H, ww, wh);
 }
-
 namespace {
 
-// the 4P HUD's private 2D layer (drawSeatHud): sprites "loaded" into a character RAM / palette of its own straight
-// from the sheets (as sprite_bank_tiles_load / _palette_load copy them), so any sprite can be drawn without touching
-// the game's banks, slots or palettes (no game state changes: the 2D layer is the game's)
-struct PrivLayer {
-    std::vector<uint8_t> tiles, chars, pal;
-    int slot = 1;
-    void reset()
-    {
-        tiles.assign(0x10000, 0);
-        chars.assign(0x80000, 0);
-        pal.assign(0x2000, 0);
-        slot = 1;
-        for (int l = 1; l < 4; ++l)
-            tiles[size_t(0xA008 + 2 * l + 1)] = 0x80;   // the y scroll's bit 15: layers 1-3 off
-    }
-    bool put(port::Mem& mem, uint32_t sprite, int x, int y)
-    {
-        constexpr uint32_t kSheets = 0xA6590;
-        const uint32_t sheet = kSheets + sprite * 12;
-        uint32_t t = mem.u32(sheet), src = mem.u32(sheet + 4);
-        if (t == 0 || !mem.mapped(t))
-            return false;
-        const int first = slot;
-        do {
-            const uint32_t c = mem.u32(t);
-            const int n = int((c + 0x7F) / 0x80);
-            if (slot + n > 0x80)
-                return false;
-            for (uint32_t i = 0; i < c * 32; ++i)
-                chars[size_t(slot) * 0x1000 + i] = mem.at<uint8_t>(t + 4 + i);
-            for (int k = 0; k < n; ++k)
-                for (uint32_t i = 0; i < 0x20; ++i)
-                    pal[size_t(slot + k) * 0x20 + i] = mem.at<uint8_t>(src + i);
-            slot += n;
-            t += 4 + c * 32;
-            src += 0x20;
-        } while (mem.u32(t) != 0);
-        const uint32_t lay = mem.u32(sheet + 8);
-        const int w = mem.at<uint16_t>(lay), h = mem.at<uint16_t>(lay + 2);
-        const uint16_t base = uint16_t(int16_t(first) * 0x80 - 0x8000);
-        uint32_t s = lay + 4;
-        for (int r = 0; r < h; ++r)
-            for (int k = 0; k < w; ++k, s += 2) {
-                const int cx = x + k, cy = y + r;
-                if (cx < 0 || cx >= 64 || cy < 0 || cy >= 64)
-                    continue;
-                const uint16_t v = uint16_t(base + mem.at<uint16_t>(s));
-                tiles[size_t(cy * 0x80 + cx * 2)] = uint8_t(v);
-                tiles[size_t(cy * 0x80 + cx * 2 + 1)] = uint8_t(v >> 8);
-            }
-        return true;
-    }
-};
 
 // an RGBA picture's part with alpha (x0, y0, w, h); false: empty
 bool alphaBox(const std::vector<uint8_t>& px, int W, int H, int& x0, int& y0, int& w, int& h)
@@ -2334,7 +2481,7 @@ void paste(std::vector<uint8_t>& dst, int W, int H, const SeatImg& s, int x, int
 
 // a sprite as a cropped RGBA picture in the model source's own art (arcade: its sheet through a private layer; PC: the
 // matching PC sprite)
-SeatImg spriteImg(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_t sprite)
+SeatImg spriteImgGame(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_t sprite)
 {
     if (pc) {
         SeatImg o;
@@ -2356,7 +2503,156 @@ SeatImg spriteImg(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_
     return crop(rgba, assets::Arcade2D::kWidth, assets::Arcade2D::kHeight);
 }
 
+// hudmods: the same, with the active mods' picture / style for the sprite (game/hud_mods.h): the 4P seats' labels, the
+// Horde / Survival bullets and the like are cut from these. A mod's PNG is fitted to the sprite's whole box, then cropped
+// (`fine` times the sprite's size: a mod's picture keeps what it has more than the game's pixels)
+SeatImg spriteImg(port::Mem& mem, bool pc, const assets::PcSprites& pcs, uint32_t sprite, int fine)
+{
+    SeatImg o = spriteImgGame(mem, pc, pcs, sprite);
+    if (fine > 1 && !o.px.empty()) {
+        hudmods::Image small;
+        small.w = o.w, small.h = o.h, small.rgba = o.px;
+        o.px = hudmods::resample(small, o.w * fine, o.h * fine);
+        o.w *= fine, o.h *= fine;
+    }
+    const hudmods::Element* el = sprite < 0x276 ? hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(sprite)) : nullptr;
+    if (!el)
+        return o;
+    if (el->style.hide)
+        return {};
+    if (el->image) {
+        int bw = 0, bh = 0;
+        if (pc) {
+            const int id = kArcadeToPcSprite[sprite];
+            bw = pcs.width(id), bh = pcs.height(id);
+        } else if (const uint32_t lay = mem.u32(0xA6590 + sprite * 12 + 8); lay != 0 && mem.mapped(lay)) {
+            bw = mem.at<uint16_t>(lay) * 8, bh = mem.at<uint16_t>(lay + 2) * 8;
+        }
+        std::vector<uint8_t> px = hudmods::resample(*el->image, bw * fine, bh * fine);
+        if (px.empty())
+            return o;
+        hudmods::tintRgba(px, el->style);
+        return crop(px, bw * fine, bh * fine);
+    }
+    hudmods::tintRgba(o.px, el->style);
+    return o;
+}
+
+// weaponhud (user 2026-12-17, Horde / Survival: "bullets stacked close together like the modern HOTD games and the
+// Remake"; the arcade / PC HUD keeps its own six bullets): the weapon rows of a seat on the 64 x 48 cell grid. The
+// weapon's icon (3D: Hud::weaponIcon) above the "1P" label, the bullets right of it, the texts above them. Players
+// 1 / 2 (bottom corners) with the bullet row R at 0x26; players 3 / 4 (their bands: R = 0x26 + dy, the band's own
+// offset from the busy cells) a smaller icon and no text rows
+struct AmmoLayout {
+    float iconX, iconY, iconSize;   // cells (the icon's middle, its length)
+    float bulletX, bulletY;         // cells: where the bullet row starts (the right seats: its right end), its top
+    float textEdge;                 // cells: the bottom seats' text rows start / end here (beside the icon)
+};
+AmmoLayout ammoLayout(bool left, bool top, int dy)
+{
+    const float R = float(0x26 + dy);
+    AmmoLayout a;
+    a.iconX = left ? 4.6f : 56.9f;
+    a.iconY = top ? R + 1.4f : R + 0.9f;
+    a.iconSize = top ? 5.0f : 7.5f;
+    a.bulletX = left ? 8.4f : 54.6f;
+    a.bulletY = R;
+    a.textEdge = a.bulletX;
+    return a;
+}
+
+// n of the bullet picture b side by side, each leaning (the top to the right), tight: the pitch in pixels from the
+// count; from x (px) to the right, or to the left; returns the x where the row ends (px)
+struct AmmoRow {
+    std::vector<float> x;   // each bullet's left edge, in the order they are drawn
+    float end = 0;
+};
+// (the leaning bullet w pixels wide; positions in the canvas' pixels)
+AmmoRow ammoRow(int n, float w, float x, bool toRight, float u)
+{
+    AmmoRow row;
+    row.end = x;
+    // (a magazine of 6 or less: a loose row; 30: tight; the width of the whole row stays in about 15 cells)
+    const float pitch = (n <= 8 ? 1.0f : n <= 16 ? 0.7f : 0.55f) * 8.0f * u;
+    // (user 2026-12-22: where they overlap, each bullet lies on the one to its right: drawn from the right to the left)
+    for (int k = 0; k < n; ++k) {
+        const int i = toRight ? n - 1 - k : k;
+        const float px = toRight ? x + float(i) * pitch : x - float(i) * pitch - w;
+        row.x.push_back(px);
+        row.end = toRight ? std::max(row.end, px + w) : px;
+    }
+    return row;
+}
+SeatImg leaning(const SeatImg& b)
+{
+    const float slant = 0.45f;
+    SeatImg lean;
+    lean.w = b.w + int(float(b.h - 1) * slant + 0.5f);
+    lean.h = b.h;
+    lean.px.assign(size_t(lean.w) * lean.h * 4, 0);
+    for (int j = 0; j < b.h; ++j) {
+        const int off = int(float(b.h - 1 - j) * slant + 0.5f);
+        std::copy_n(&b.px[size_t(j) * b.w * 4], size_t(b.w) * 4, &lean.px[(size_t(j) * lean.w + size_t(off)) * 4]);
+    }
+    return lean;
+}
+
 } // namespace
+
+// n leaning bullets from x (px): the game's pasted into the canvas, a mod's as quads over it at its own resolution (user
+// 2026-12-31: blocky beside the sharp lamps). Returns the x where the row ends
+float Hud::ammoBullets(const Runtime& rt, bool pc, std::vector<uint8_t>& canvas, int W, int H, int n, float x, float y, bool toRight, float u,
+                       std::vector<SeatQuad>& quads)
+{
+    static SeatImg pic[2];
+    static int fineOf[2] = {1, 1};
+    static uint64_t version = ~0ull;   // (hudmods: a mod's bullet picture)
+    if (version != hudmods::registry().version()) {
+        version = hudmods::registry().version();
+        pic[0] = pic[1] = SeatImg();
+    }
+    SeatImg& lean = pic[pc ? 1 : 0];
+    int& fine = fineOf[pc ? 1 : 0];
+    if (lean.px.empty()) {
+        const hudmods::Element* el = hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(0x10));
+        fine = el && el->image ? 4 : 1;
+        if (const SeatImg b = spriteImg(rt.mem, pc, pcSprites_, 0x10, fine); !b.px.empty())
+            lean = leaning(b);
+    }
+    if (n <= 0 || lean.px.empty())
+        return x;
+    const AmmoRow row = ammoRow(n, float(lean.w) / float(fine), x, toRight, u);
+    const ModTex* tex = fine > 1 ? seatTexture(pc ? "leanp" : "leana", lean.w, lean.h, lean.px, [](std::vector<uint8_t>&) {}) : nullptr;
+    for (const float px : row.x) {
+        if (tex)
+            quads.push_back({tex, px, y, float(lean.w) / float(fine), float(lean.h) / float(fine)});
+        else
+            paste(canvas, W, H, lean, int(px + 0.5f), int(y));
+    }
+    return row.end;
+}
+
+void Hud::newGame()
+{
+    for (WeaponIcon& w : weaponIcon)
+        w = WeaponIcon();
+}
+
+void Hud::appendWeaponIcons(const Runtime& rt, std::vector<DrawModel>& out) const
+{
+    for (int p = 0; p < 4; ++p) {
+        const WeaponIcon& w = weaponIcon[p];
+        if (!weaponIconFresh(w, rt.frameCount))
+            continue;
+        if (const hudmods::Element* mod = hudmods::registry().find(pc2D(rt) ? hudmods::kPc : hudmods::kArcade, hudmods::weaponId(w.weapon));
+            mod && (mod->image || mod->style.hide))
+            continue;   // hudmods: the mod's picture (drawModWeaponIcons) or none
+        out.push_back(Weapons::iconModel(w.weapon, w.x, w.y, w.size, 0));
+        if (w.weapon == kDual)
+            out.push_back(Weapons::iconModel(w.weapon, w.x, w.y, w.size, 1));
+    }
+}
+
 
 // The 4P mode (docs/coop4.md): players 3 / 4's HUD. The original draws only two corners (hud_lives_draw / hud_ammo_draw:
 // player 1 bottom left, player 2 bottom right); seats 3 / 4 get the same pieces at the top corners (P3 left, P4 right,
@@ -2380,16 +2676,20 @@ void Hud::drawLivesCount(const Runtime& rt, int ww, int wh)
         return;
     if (mem.at<uint8_t>(G::scene_state) != 2 && !rt.clear.active)
         return;
+    for (int p = 0; p < 2; ++p)
+        if (const Player& pl = mem.at<Player>(G::players, uint32_t(p)); pl.state == 5 && pl.lives > 5)
+            drawLivesCountAt(rt, pl.lives, p == 0, 0x2A, ww, wh);
+}
+
+void Hud::drawLivesCountAt(const Runtime& rt, int lives, bool left, int row, int ww, int wh)
+{
+    port::Mem& mem = rt.mem;
     const bool pc = rt.hudPc() && pcSprites_.loaded();
     if (!pc && rt.hudPc())
         return;
     const int W = pc ? assets::PcSprites::kWidth : assets::Arcade2D::kWidth;
     const int H = pc ? assets::PcSprites::kHeight : assets::Arcade2D::kHeight;
-    for (int p = 0; p < 2; ++p) {
-        const Player& pl = mem.at<Player>(G::players, uint32_t(p));
-        if (pl.state != 5 || pl.lives <= 5)
-            continue;
-        const bool left = p == 0;
+    {
         // qa2 (GitHub #25: "the X is a little bigger than I expected": the name entry's X over two rows, grey, taller
         // and wider than the digit): the digit where it was; the X shrunk to a multiplier sign beside it (about 75 % of
         // the digit's height, bottom-aligned with it, at most 80 % of its width) in the digit's own white, as HOTD 3 / 4
@@ -2401,12 +2701,12 @@ void Hud::drawLivesCount(const Runtime& rt, int ww, int wh)
                 const int id = kArcadeToPcSprite[spr];
                 if (!id)
                     return false;
-                pcSprites_.draw(out, id, cx * unit, 0x2A * unit);
+                pcSprites_.draw(out, id, cx * unit, row * unit);
                 return true;
             }
             static PrivLayer l;
             l.reset();
-            return l.put(mem, spr, cx, 0x2A) && assets::Arcade2D::compose(l.tiles.data(), l.chars.data(), l.pal.data(), true, out);
+            return l.put(mem, spr, cx, row) && assets::Arcade2D::compose(l.tiles.data(), l.chars.data(), l.pal.data(), true, out);
         };
         auto box = [&](const std::vector<uint8_t>& img, int b[4]) {   // (x0, y0, x1, y1 exclusive of the opaque pixels)
             b[0] = W, b[1] = H, b[2] = 0, b[3] = 0;
@@ -2418,8 +2718,8 @@ void Hud::drawLivesCount(const Runtime& rt, int ww, int wh)
         };
         static std::vector<uint8_t> xImg;
         int db[4], xb[4];
-        if (!piece(0x181u + uint32_t(std::min<int32_t>(pl.lives, 9)), left ? 12 : 0x31, seatRgba_) || !box(seatRgba_, db))
-            continue;
+        if (!piece(0x181u + uint32_t(std::min(lives, 9)), left ? 12 : 0x31, seatRgba_) || !box(seatRgba_, db))
+            return;
         if (piece(0x1ACu, left ? 10 : 0x2F, xImg) && box(xImg, xb)) {
             // the digit's white (its brightest pixel), the X's brightness relative to its own brightest
             uint8_t tint[3] = {255, 255, 255};
@@ -2894,11 +3194,11 @@ void Hud::drawSurvival(const Runtime& rt, int ww, int wh, int scale)
                     std::vector<uint8_t> img(size_t(W) * H * 4, 0);
                     const float edge = left ? 2.0f * cell : 0x3D * cell;
                     const int align = left ? 0 : 2;
-                    const float topY = 7.9f * cell;
+                    const float topY = seatLinesTop(pc) * cell;
                     text(img, lang::tr("BACK NEXT ROUND"), edge, top ? topY : base - lh, 1, align, kSeat[p]);
                     char b[32];
                     std::snprintf(b, sizeof b, "%s:%05d", lang::tr("PTS").c_str(), std::min(h.seat[p].points, 99999));
-                    text(img, b, edge, top ? topY + 1.1f * cell : base, 1, align, kGold);
+                    text(img, b, edge, top ? topY + seatLinesApart(pc) * cell : base, 1, align, kGold);
                     upload(img, W, H, ww, wh, left ? -x0 : x0);
                 }
                 continue;
@@ -2906,20 +3206,23 @@ void Hud::drawSurvival(const Runtime& rt, int ww, int wh, int scale)
             const Weapons::Seat& s = wp.seat[p];
             const bool left = p == 0 || p == 2, top = p >= 2;
             std::vector<uint8_t> img(size_t(W) * H * 4, 0);
-            const float edge = left ? 2.0f * cell : 0x3D * cell;   // (cell 2 / the right edge's 0x3D, as the bullets)
+            std::vector<SeatQuad> quads;
+            // weaponhud: players 1 / 2's rows start beside the weapon's icon (bullets of their own, not the game's)
+            const AmmoLayout al = ammoLayout(left, top, 0);
+            const float edge = top ? (left ? 2.0f * cell : 0x3D * cell) : al.textEdge * cell;
             const int align = left ? 0 : 2;
             // survfix2: players 3 / 4's lines from row 7.9, right under their band (its 3P / 4P ends in row 7.5), the points
             // 1.1 cells lower: both clear of their RELOAD prompt (its frame from row 10.3; at rows 8 / 9.5 the points
             // sat on its frame). In the shop the points on the weapon's row (the signs' top row starts under it). Their
             // notice takes the weapon's line while it shows (under the points it covered the RELOAD prompt)
-            const float topY = 7.9f * cell;
+            const float topY = seatLinesTop(pc) * cell;
             bool noticeOn = rt.frameCount < wp.noticeUntil[p] && !wp.notice[p].empty() && !shop;
             // qa1: a new weapon's notice is its name, the weapon line's own name right under it ("DOUBLE PISTOLS" over
             // "DOUBLE PISTOLS 16/80"): no second line; the weapon line's name in the seat's colour meanwhile
             const bool newWeapon = noticeOn && wp.notice[p] == wp.def(s.cur).name;
             if (newWeapon)
                 noticeOn = false;
-            const float yPoints = top ? topY + (shop ? 0.0f : 1.1f * cell) : base, yWeapon = top ? topY : base - lh,
+            const float yPoints = top ? topY + (shop ? 0.0f : seatLinesApart(pc) * cell) : base, yWeapon = top ? topY : base - lh,
                         yNotice = top ? topY : base - 2.0f * lh;
             if (!shop && !(top && noticeOn)) {
                 // the weapon's name and its magazine / reserve (the handgun: its name alone, it never runs dry); the
@@ -2933,9 +3236,8 @@ void Hud::drawSurvival(const Runtime& rt, int ww, int wh, int scale)
                 // qa2 (QA: "16/80" here and "X16" on the bullet row showed the magazine twice): players 1 / 2 the
                 // reserve alone (the magazine is the bullet row's, as the arcade's: its bullets, past 6 "X N"); players
                 // 3 / 4 (no count on their bullet row) the magazine / reserve
-                else if (s.cur != kPistol && !top)
-                    ammo = lang::tr("RESERVE") + " " + std::to_string(s.reserve[s.cur]);
-                else if (s.cur != kPistol)
+                // (weaponhud: players 1 / 2: the reserve is a small number at the end of their bullet row, below)
+                else if (s.cur != kPistol && top)
                     ammo = std::to_string(int(pl.rounds)) + "/" + std::to_string(s.reserve[s.cur]);
                 const float nw = scoreText(rt, img, W, H, name, 0, 0, 1, 0, kWhite, true);
                 const float aw = scoreText(rt, img, W, H, ammo, 0, 0, 1, 0, kWhite, true);
@@ -2959,11 +3261,26 @@ void Hud::drawSurvival(const Runtime& rt, int ww, int wh, int scale)
                 if (noticeOn)
                     text(img, lang::tr(wp.notice[p]), edge, yNotice, 1, align, kSeat[p]);
             }
-            // past 6 rounds: "x N" beside the one bullet (cells 4.. / ..0x39, the bullet row 0x26; players 1 / 2)
-            if (pl.rounds > 6 && !top)   // (qa2: red when a quarter or less is left, as the weapon line's count was)
-                text(img, "X" + std::to_string(int(pl.rounds)), left ? 4.0f * cell : 0x3A * cell, 0x27 * cell, 1, align,
-                     pl.rounds * 4 <= wp.magazine(p, s.cur) ? kRed : kWhite);
+            // weaponhud (user 2026-12-17, Horde / Survival): players 1 / 2's weapon: its icon (3D, the overlay: placed here),
+            // a bullet for every round of the magazine side by side, leaning, as the modern games / the Remake show
+            // them, and the reserve a small number at the row's end. (Players 3 / 4's: drawSeatHud, in their band)
+            if (!top) {
+                const int n = rt.mem.u32(G::ammo_enabled) != 0 && s.reload <= 0 ? std::min<int>(pl.rounds, 99) : 0;
+                const float bx = al.bulletX * cell;
+                const float end = ammoBullets(rt, pc, img, W, H, n, bx, al.bulletY * cell, left, u, quads);
+                if (n > 0 && s.cur != kPistol) {
+                    const std::string r = "+" + std::to_string(s.reserve[s.cur]);
+                    text(img, r, left ? end + 0.8f * cell : end - 0.8f * cell, (al.bulletY + 0.5f) * cell, 1, align,
+                         s.reserve[s.cur] == 0 ? kRed : kWhite);
+                }
+                // the icon's place: the window's pixels of the anchored corner to arcade units
+                const float shiftUnits = (left ? -x0 : x0) * float(H) / (float(wh) * u);
+                WeaponIcon& wi = weaponIcon[p];
+                wi.on = true, wi.weapon = s.cur, wi.frame = rt.frameCount;
+                wi.x = al.iconX * 8.0f - 248.0f + shiftUnits, wi.y = 192.0f - al.iconY * 8.0f, wi.size = al.iconSize * 8.0f;
+            }
             upload(img, W, H, ww, wh, left ? -x0 : x0);
+            drawSeatQuads(quads, W, H, ww, wh, left ? -x0 : x0);
         }
     }
 }
@@ -3109,6 +3426,116 @@ static Recolour seatHudRecolour(const Runtime& rt, int seat)
     return r;
 }
 
+// a picture in a seat's color as a texture of its own size, made again only when its color changes
+const Hud::ModTex* Hud::seatTexture(const std::string& key, int w, int h, const std::vector<uint8_t>& px, const SeatColour& colour)
+{
+    if (w <= 0 || h <= 0 || px.size() < size_t(w) * size_t(h) * 4) return nullptr;
+    std::vector<uint8_t> probe;   // (what the color does to shades of red, blue and grey: its signature)
+    for (int k = 0; k < 16; ++k) {
+        const uint8_t v = uint8_t(k * 17), lo = uint8_t(v / 4);
+        for (const uint8_t c : {v, lo, lo, uint8_t(255), lo, lo, v, uint8_t(255), v, v, v, uint8_t(255)}) probe.push_back(c);
+    }
+    colour(probe);
+    uint64_t sig = 1469598103934665603ull;
+    for (const uint8_t c : probe) sig = (sig ^ c) * 1099511628211ull;
+    ModTex& t = modTex_[key];
+    if (t.tex && t.w == w && t.h == h && seatTexColour_[key] == sig) return &t;
+    std::vector<uint8_t> out(px.begin(), px.begin() + ptrdiff_t(size_t(w) * size_t(h) * 4));
+    colour(out);
+    if (!t.tex) gl::GenTextures(1, &t.tex);
+    gl::BindTexture(gl::TEXTURE_2D, t.tex);
+    gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+    gl::texTag("hud seat picture");
+    gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8, w, h, 0, gl::RGBA, gl::UNSIGNED_BYTE, out.data());
+    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR);
+    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR);
+    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE);
+    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE);
+    gl::GenerateMipmap(gl::TEXTURE_2D);
+    t.w = w, t.h = h;
+    seatTexColour_[key] = sig;
+    return &t;
+}
+
+// h2hud: a HUD mod's picture for sprite spr (game/hud_mods.h) on the model source's 2D canvas (the 4P seats' bands, player
+// 2's blue notice), as drawMods places players 1 / 2's: fitted to the sprite's box at cell (x, y), scaled about its middle,
+// offset by hud.ini x / y plus sdx (spacing, arcade pixels); mirror: x taken the other way (a piece of the other side's
+// player drawn on this side: players 3 / 4 use player 2's / 1's torches). At its own resolution, as players 1 / 2's: it was
+// pasted into the canvas, a pixel a pixel (user 2026-12-31: "low quality compared to p1 and p2"). false: no picture
+bool Hud::seatModPiece(const Runtime& rt, bool pc, uint32_t spr, int x, int y, float sdx, bool mirror, int seat, const SeatColour& colour,
+                       std::vector<SeatQuad>& out)
+{
+    port::Mem& mem = rt.mem;
+    const hudmods::Element* el = spr < 0x276 ? hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(spr)) : nullptr;
+    if (!el || !el->image || el->style.hide)
+        return false;
+    const int unit = pc ? 10 : 8;
+    int bw = 0, bh = 0;
+    if (pc) {
+        const int id = kArcadeToPcSprite[spr];
+        bw = pcSprites_.width(id), bh = pcSprites_.height(id);
+    } else if (const uint32_t lay = mem.u32(0xA6590 + spr * 12 + 8); lay != 0 && mem.mapped(lay)) {
+        bw = mem.at<uint16_t>(lay) * 8, bh = mem.at<uint16_t>(lay + 2) * 8;
+    }
+    if (bw <= 0 || bh <= 0)
+        return false;
+    const hudmods::Style& st = el->style;
+    const bool brown = pc && pcSprites_.brown();   // (the PC's grey look, as drawMods)
+    const std::string key = "q" + std::to_string(seat) + (pc ? "p" : "a") + (brown ? "b" : "") + std::to_string(spr);
+    const ModTex* tex = seatTexture(key, el->image->w, el->image->h, el->image->rgba, [&](std::vector<uint8_t>& px) {
+        hudmods::tintRgba(px, st);
+        if (brown)
+            pcSprites_.brownRgba(px.data(), px.size() / 4);
+        colour(px);
+    });
+    if (!tex)
+        return false;
+    const float k = pc ? 1.25f : 1.0f, sc = hudmods::scaleOf(st, spr);
+    const float mx = float(x * unit) + float(bw) / 2.0f + ((mirror ? -st.dx : st.dx) + sdx) * k, my = float(y * unit) + float(bh) / 2.0f + st.dy * k;
+    out.push_back({tex, mx - float(bw) * sc / 2.0f, my - float(bh) * sc / 2.0f, float(bw) * sc, float(bh) * sc});
+    return true;
+}
+
+// the quads over the canvas just uploaded (W x H, moved by dx window pixels)
+void Hud::drawSeatQuads(const std::vector<SeatQuad>& quads, int W, int H, int ww, int wh, float dx)
+{
+    if (quads.empty())
+        return;
+    const float s = float(wh) / float(H), left = float(ww) / 2.0f - float(W) * s / 2.0f + dx;
+    gl::Viewport(0, 0, ww, wh);
+    gl::Disable(gl::DEPTH_TEST);
+    gl::Enable(gl::BLEND);
+    gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+    gl::UseProgram(program_);
+    gl::ActiveTexture(gl::TEXTURE0);
+    gl::BindVertexArray(vao_);
+    gl::Uniform4f(uUV_, 0.0f, 1.0f, 1.0f, 0.0f);   // (u0, u1, v at the bottom, v at the top)
+    for (const SeatQuad& q : quads) {
+        gl::Uniform4f(uRect_, -1.0f + 2.0f * (left + q.x * s) / float(ww), 1.0f - 2.0f * (q.y + q.h) * s / float(wh), 2.0f * q.w * s / float(ww),
+                      2.0f * q.h * s / float(wh));
+        gl::BindTexture(gl::TEXTURE_2D, q.tex->tex);
+        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+    }
+}
+
+// how far (arcade pixels) a mod's bullets start above the game's own at the same cell: both by their first drawn line
+float Hud::modBandDown(bool pc)
+{
+    const hudmods::Element* el = hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(0x10));
+    if (!el || !el->image || el->style.hide || el->image->h <= 0) return 0.0f;
+    constexpr float kBox = 32.0f, kGameFirst = 4.0f;   // (0x10: two cells by four, its first four lines empty)
+    const hudmods::Image& im = *el->image;
+    int first = 0;
+    for (; first < im.h; ++first) {
+        bool any = false;
+        for (int x = 0; x < im.w && !any; ++x) any = im.rgba[(size_t(first) * size_t(im.w) + size_t(x)) * 4 + 3] > 0x40;
+        if (any) break;
+    }
+    const float size = kBox * hudmods::scaleOf(el->style, 0x10);
+    const float top = kBox / 2.0f + el->style.dy - size / 2.0f + size * float(first) / float(im.h);
+    return std::clamp(kGameFirst - top, 0.0f, 32.0f);
+}
+
 void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
 {
     port::Mem& mem = rt.mem;
@@ -3231,7 +3658,7 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                 pieces.push_back({hx, 0, 0x107, 0});
         } else if (hudOn) {
             label = true;
-            if (mem.u32(G::ammo_enabled) != 0)
+            if (mem.u32(G::ammo_enabled) != 0 && !(rt.weaponHooks && rt.weapons.live))   // (weaponhud: Horde / Survival draw their own row below)
                 for (int i = 0; i < int(pl.rounds) && i < (rt.pm_on() ? 12 : 6); ++i)   // PC Mode: up to 12 (0x50B7E4)
                     pieces.push_back({left ? 2 + 2 * i : 0x3B - 2 * i, 0x26 + dy, 0x10, 0});
             // (GitHub #25: more than 5 lives: one torch and "x N" as players 1 / 2's, drawLivesCount)
@@ -3290,6 +3717,33 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                                   int32_t(mem.u32(0x94368 + k * 16 + 20)), spr, 2});
         }
         seatRgba_.assign(size_t(W) * H * 4, 0);
+        std::vector<SeatQuad> quads;   // (the HUD mods' pieces: over the canvas, at their own resolution)
+        // the band's top is the game's own bullets': a mod's that stand higher (HOTD2's: taller, and its rows are further up) bring
+        // their whole row down to there (user 2026-12-31: 6 pixels from the window's edge, the game's own 34)
+        const float down = label && !(rt.weaponHooks && rt.weapons.live) && !rt.survival.active() ? modBandDown(pc) : 0.0f;   // (those have lines right under it)
+        // h2look (user 12-22: every pack piece honours the 4P HUD): a piece a HUD mod replaces (game/hud_mods.h: the
+        // bullets, the torches, the prompts) is the mod's picture here too, fitted to the sprite's box and placed with
+        // its hud.ini scale / offset as players 1 / 2's are (drawMods); a hidden one is left out. The seat's recolouring
+        // below takes it as it takes the game's art (the flames: their blue texels through the seat's ramp)
+        auto modOf = [&](uint32_t spr) -> const hudmods::Element* {
+            const hudmods::Element* el = spr < 0x276 ? hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(spr)) : nullptr;
+            return el && (el->style.hide || el->image) ? el : nullptr;
+        };
+        // h2hud: hud.ini spacing = as players 1 / 2's (drawMods): the seat's repeated pieces (lamps, bullets) re-spaced
+        // from the copy nearest the screen edge (in arcade pixels; the seat's side by its own x, so player 3 spaces
+        // rightward as player 1, player 4 leftward as player 2). Their lamps kept HOTD1's 31-pixel steps
+        std::vector<float> seatSpace(pieces.size(), 0.0f);
+        {
+            std::vector<hudmods::SpacedCopy> sc(pieces.size());
+            bool anySp = false;
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                const hudmods::Element* el = modOf(pieces[i].sprite);
+                sc[i] = {float(pieces[i].x * 8), float(pieces[i].y * 8), el && !el->style.hide ? el->style.spacing : 0.0f};
+                anySp = anySp || sc[i].spacing > 0;
+            }
+            if (anySp)
+                seatSpace = hudmods::spacingShifts(sc);
+        }
         for (int kind = 0; kind < 3; ++kind) {
             SeatImg all;
             all.w = W;
@@ -3298,7 +3752,7 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
             bool any = false;
             if (pc) {
                 for (const Piece& c : pieces)
-                    if (c.kind == kind && c.sprite < 0x276)
+                    if (c.kind == kind && c.sprite < 0x276 && !modOf(c.sprite))
                         if (const int id = kArcadeToPcSprite[c.sprite]) {
                             pcSprites_.draw(all.px, id, c.x * 10, c.y * 10);
                             any = true;
@@ -3307,11 +3761,13 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                 static PrivLayer l;
                 l.reset();
                 for (const Piece& c : pieces)
-                    if (c.kind == kind)
+                    if (c.kind == kind && !modOf(c.sprite))
                         any = l.put(mem, c.sprite, c.x, c.y) || any;
                 if (any)
                     any = assets::Arcade2D::compose(l.tiles.data(), l.chars.data(), l.pal.data(), true, all.px);
             }
+            for (const Piece& c : pieces)
+                any = any || (c.kind == kind && modOf(c.sprite) && !modOf(c.sprite)->style.hide);
             if (!any)
                 continue;
             // the hit notice (kind 2) with the PC models: the PC's splash / claw marks are solid pictures, the arcade's
@@ -3322,27 +3778,50 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                 for (int y = 0; y < H; ++y)
                     for (int x = (y & 1); x < W; x += 2)
                         all.px[(size_t(y) * W + x) * 4 + 3] = 0;
-            if (own && kind == 2 && look == 1) {   // (charsel4: G's notice in player 2's blue, as p2Notice's)
-                Recolour r;
-                r.op = Recolour::Ramp;
-                r.select = Recolour::RedDominant;
-                for (int k = 0; k < 5; ++k)
-                    for (int c = 0; c < 3; ++c)
-                        r.ramp[k][c] = kPlayer2BloodRamp[k][c];
-                recolourRgba(all.px.data(), all.px.size() / 4, r);
-            } else if (kind > 0 && !own) {
-                Recolour r = seatHudRecolour(rt, seat);
-                if (kind == 2)
-                    r.select = Recolour::All;
-                recolourRgba(all.px.data(), all.px.size() / 4, r);
-            }
+            const SeatColour colour = [&](std::vector<uint8_t>& px) {
+                Recolour mine;
+                const bool ownBlood = kind == 2 && ownNotice(rt, seat, mine);
+                if (kind == 2 && !ownBlood && modNotices(rt))
+                    liftNotice(px, seat == 3 && !own ? 165 : 125);   // (player 4's: to a clear yellow)
+                if (ownBlood) {   // (creator2)
+                    const Recolour& r = mine;
+                    recolourRgba(px.data(), px.size() / 4, r);
+                } else if (own && kind == 2 && (look == 1 || redNotice(rt, seat))) {   // (charsel4: G's notice in player 2's blue, as p2Notice's; Rogan's over a mod's: red)
+                    Recolour r;
+                    r.op = Recolour::Ramp;
+                    r.select = Recolour::RedDominant;
+                    for (int k = 0; k < 5; ++k)
+                        for (int c = 0; c < 3; ++c)
+                            r.ramp[k][c] = look == 1 ? kPlayer2BloodRamp[k][c] : kPlayer1BloodRamp[k][c];
+                    recolourRgba(px.data(), px.size() / 4, r);
+                } else if (kind > 0 && !own) {
+                    Recolour r = seatHudRecolour(rt, seat);
+                    if (kind == 2)
+                        r.select = Recolour::All;
+                    recolourRgba(px.data(), px.size() / 4, r);
+                }
+            };
+            colour(all.px);
+            // (h2hud: a mod's picture after the PC's checkerboard: drawn whole, as players 1 / 2's quads)
+            // (h2hud: player 2's torches (0xA8..0xB6) on player 3's left side, player 1's (0xB7..0xC5, Rogan's look) on player
+            // 4's right side: their hud.ini x mirrored, as each side's own; player 3's lamps sat 2 x 9 pixels right of player 1's)
+            for (const Piece& c : pieces)
+                if (c.kind == kind && modOf(c.sprite)) {
+                    const bool p2Art = c.sprite >= 0xA8 && c.sprite <= 0xB6, p1Art = c.sprite >= 0xB7 && c.sprite <= 0xC5;
+                    const size_t at = quads.size();
+                    seatModPiece(rt, pc, c.sprite, c.x, c.y, seatSpace[size_t(&c - pieces.data())], left ? p2Art : p1Art, seat, colour, quads);
+                    if (quads.size() > at && (c.sprite == 0x10 || p1Art || p2Art))   // (the bullets, the lamps; the label below)
+                        quads[at].y += down * float(unit) / 8.0f;
+                }
             paste(seatRgba_, W, H, all, 0, 0);
         }
         if (label) {   // "3P" / "4P" where players 1 / 2's "1P" / "2P" are (0xCA6D0: x 2 / 0x39)
             SeatImg& lab = seatLabel_[seat - 2][pc ? 1 : 0][own && look == 0 ? 1 : 0];   // (charsel4: Rogan's from "1P")
+            const uint32_t from = own && look == 0 ? 0xE : 0xF;
+            const int fine = modOf(from) && modOf(from)->image ? 4 : 1;   // (a mod's label: four times as fine, drawn as its pieces are)
             if (lab.px.empty()) {
-                const SeatImg p2 = spriteImg(mem, pc, pcSprites_, own && look == 0 ? 0xE : 0xF);   // player 2's "2P" (charsel4: Rogan player 1's "1P")
-                const SeatImg dg = spriteImg(mem, pc, pcSprites_, uint32_t(mem.at<int16_t>(0xCA720 + uint32_t(seat + 1) * 2)));
+                const SeatImg p2 = spriteImg(mem, pc, pcSprites_, from, fine);   // player 2's "2P" (charsel4: Rogan player 1's "1P")
+                const SeatImg dg = spriteImg(mem, pc, pcSprites_, uint32_t(mem.at<int16_t>(0xCA720 + uint32_t(seat + 1) * 2)), fine);
                 if (!p2.px.empty() && !dg.px.empty()) {
                     // the "P": player 2's label right of the first empty column in its middle third
                     int cut = p2.w / 2;
@@ -3363,18 +3842,40 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                         std::copy_n(&p2.px[(size_t(y) * p2.w + cut) * 4], size_t(pp.w) * 4, &pp.px[size_t(y) * pp.w * 4]);
                     // the countdown's digit (3 / 4) scaled to the label's height (nearest), then the "P"
                     const int dh = p2.h, dw = std::max(1, dg.w * dh / std::max(1, dg.h));
-                    lab.w = dw + 1 + pp.w;
+                    lab.w = dw + fine + pp.w;
                     lab.h = dh;
                     lab.px.assign(size_t(lab.w) * lab.h * 4, 0);
                     for (int y = 0; y < dh; ++y)
                         for (int x = 0; x < dw; ++x)
                             std::copy_n(&dg.px[(size_t(y * dg.h / dh) * dg.w + size_t(x * dg.w / dw)) * 4], 4,
                                         &lab.px[(size_t(y) * lab.w + x) * 4]);
+                    // HOTD2's labels are flat with a black line around: a mod's digit so too (the countdown's is shaded from the
+                    // top: user 2026-12-31, "that black shadow on the number")
+                    if (fine > 1) {
+                        uint32_t sum[3] = {}, n = 0;
+                        for (size_t i = 0; i + 3 < p2.px.size(); i += 4)
+                            if (const uint8_t* c = &p2.px[i]; c[3] > 0x80 && std::max({c[0], c[1], c[2]}) > 0x90) {
+                                for (int k = 0; k < 3; ++k) sum[k] += c[k];
+                                ++n;
+                            }
+                        const int line = fine * 3 / 4;
+                        const auto in = [&](int x, int y) { return x >= 0 && y >= 0 && x < dw && y < dh && lab.px[(size_t(y) * lab.w + x) * 4 + 3] > 0x80; };
+                        std::vector<uint8_t> edge(size_t(dw) * dh, 0);
+                        for (int y = 0; y < dh; ++y)
+                            for (int x = 0; x < dw; ++x)
+                                for (int v = -line; v <= line && !edge[size_t(y) * dw + x]; ++v)
+                                    for (int u = -line; u <= line; ++u)
+                                        if (u * u + v * v <= line * line && !in(x + u, y + v)) edge[size_t(y) * dw + x] = 1;
+                        for (int y = 0; y < dh; ++y)
+                            for (int x = 0; x < dw; ++x)
+                                for (int k = 0; k < 3; ++k)
+                                    lab.px[(size_t(y) * lab.w + x) * 4 + k] = edge[size_t(y) * dw + x] || !n ? 0 : uint8_t(sum[k] / n);
+                    }
                     // the digit's shades from player 2's own "2": the countdown's digit art is pale (nearly white), so
                     // it came out white-green / white-yellow next to a coloured "P" (user 2026-10-20: "colors wrong,
                     // like the number 3 and 4"). Each of its texels takes the colour of the "2"'s texel of the same
                     // brightness rank (dark outline .. bright core), then all of it goes through the seat's ramp as the "P"
-                    {
+                    else {
                         auto level = [](const uint8_t* c) { return c[0] * 299 + c[1] * 587 + c[2] * 114; };
                         std::vector<const uint8_t*> ref;
                         for (int y = 0; y < p2.h; ++y)
@@ -3393,26 +3894,63 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                                 std::copy_n(ref[i * ref.size() / mine.size()], 3, mine[i]);
                         }
                     }
-                    paste(lab.px, lab.w, lab.h, pp, dw + 1, 0);
+                    paste(lab.px, lab.w, lab.h, pp, dw + fine, 0);
                 }
             }
             if (!lab.px.empty()) {
                 // the seat's ramp each frame on a copy (smallfix 2026-11-09: the cached label was recoloured once, so
                 // with Rainbow Blood's HUD option 3P / 4P kept one colour while their flames cycled)
-                SeatImg tinted = lab;
-                if (!own) {   // (charsel4: Rogan / G's label as their art is)
+                const SeatColour colour = [&](std::vector<uint8_t>& px) {
+                    if (own) return;   // (charsel4: Rogan / G's label as their art is)
                     Recolour r = seatHudRecolour(rt, seat);
                     r.select = Recolour::All;
-                    recolourRgba(tinted.px.data(), tinted.px.size() / 4, r);
+                    recolourRgba(px.data(), px.size() / 4, r);
+                };
+                // (a mod's: its size and height from hud.ini, as players 1 / 2's; their box is 24 high)
+                const hudmods::Style* ls = fine > 1 ? &modOf(from)->style : nullptr;
+                const float size = ls ? hudmods::scaleOf(*ls, from) : 1.0f, lw = float(lab.w) / float(fine) * size, lh = float(lab.h) / float(fine) * size;
+                const float x = left ? float(2 * unit) : float((0x39 + 4) * unit) - lw;   // its right edge about where "2P"'s is
+                if (fine > 1) {
+                    if (const ModTex* t = seatTexture("l" + std::to_string(seat) + (pc ? "p" : "a") + (own && look == 0 ? "r" : ""), lab.w, lab.h, lab.px, colour))
+                        quads.push_back({t, x, (float((0x2A + dy) * 8) + 12.0f + ls->dy + down) * float(unit) / 8.0f - lh / 2.0f, lw, lh});
+                } else {
+                    SeatImg tinted = lab;
+                    colour(tinted.px);
+                    paste(seatRgba_, W, H, tinted, int(x), (0x2A + dy) * unit);
                 }
-                const int x = left ? 2 * unit : (0x39 + 4) * unit - lab.w;   // its right edge about where "2P"'s is
-                paste(seatRgba_, W, H, tinted, x, (0x2A + dy) * unit);
             }
         }
         // widescreen with the corners at the window's edges (display2): players 3 / 4 go with players 1 / 2's sides
         const float x0 = anchorEdges ? leftEdge(W, H, ww, wh) : 0.0f;
+        weaponIcon[seat].on = false;
+        if (label && rt.weaponHooks && rt.weapons.live) {
+            // weaponhud (user 2026-12-17, Horde / Survival): the weapon's icon (3D: the overlay) and a bullet a round, side
+            // by side and leaning, in the band (drawSurvival's players 1 / 2's rows; the band's own offset dy)
+            const Weapons::Seat& ws = rt.weapons.seat[seat];
+            const AmmoLayout al = ammoLayout(left, true, dy);
+            const int n = mem.u32(G::ammo_enabled) != 0 && ws.reload <= 0 ? std::min<int>(pl.rounds, 99) : 0;
+            const float u = float(unit) / 8.0f;
+            ammoBullets(rt, pc, seatRgba_, W, H, n, al.bulletX * float(unit), al.bulletY * float(unit), left, u, quads);
+            const float shiftUnits = (left ? -x0 : x0) * float(H) / (float(wh) * u);
+            WeaponIcon& wi = weaponIcon[seat];
+            wi.on = true, wi.weapon = ws.cur, wi.frame = rt.frameCount;
+            wi.x = al.iconX * 8.0f - 248.0f + shiftUnits, wi.y = 192.0f - al.iconY * 8.0f, wi.size = al.iconSize * 8.0f;
+        }
         upload(seatRgba_, W, H, ww, wh, left ? -x0 : x0);
+        drawSeatQuads(quads, W, H, ww, wh, left ? -x0 : x0);
+        if (pl.state == 5 && hudOn && pl.lives > 5)   // (as players 1 / 2's: one torch and "x N")
+            drawLivesCountAt(rt, pl.lives, left, 0x2A + dy + int(std::lround(down / 8.0f)), ww, wh);
     }
+}
+
+// the hit notices drawn in a color of their own over the red ones (creator2: apart from drawSeatHud: a custom creature's with 1-2 players too)
+void Hud::drawOwnNotices(const Runtime& rt, int ww, int wh)
+{
+    port::Mem& mem = rt.mem;
+    const bool pc = rt.hudPc() && pcSprites_.loaded();
+    if (mem.at<int16_t>(G::game_mode) != 4 || (!pc && (rt.hudPc() || !mem.mapped(kTileRam) || !mem.mapped(0x2000000))))
+        return;
+    const int W = pc ? assets::PcSprites::kWidth : assets::Arcade2D::kWidth, H = pc ? assets::PcSprites::kHeight : assets::Arcade2D::kHeight;
     // player 2's hit notice (hud_player_notice_show: the blood splash / claw marks of kPopups 0x51F480, on the game's
     // layer 2) in player 2's colour, as players 3 / 4's are in theirs: the same sprite at the same cells drawn again
     // through a blue ramp over the red one (user 2026-10-26: blue only with more than 2 players; this HUD runs only in
@@ -3427,7 +3965,11 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
             img.h = H;
             img.px.assign(size_t(W) * H * 4, 0);
             bool any = false;
-            if (pc) {
+            bool lift = false;
+            const hudmods::Element* el = spr < 0x276 ? hudmods::registry().find(pc ? hudmods::kPc : hudmods::kArcade, hudmods::spriteId(spr)) : nullptr;
+            if (el && el->image && !el->style.hide) {   // h2hud: a HUD mod's picture for the mark
+                any = lift = true;
+            } else if (pc) {
                 if (spr < 0x276)
                     if (const int id = kArcadeToPcSprite[spr]) {
                         pcSprites_.draw(img.px, id, nx * 10, ny * 10);
@@ -3444,9 +3986,20 @@ void Hud::drawSeatHud(const Runtime& rt, int ww, int wh)
                 rc.select = Recolour::RedDominant;
                 for (int k = 0; k < 5; ++k)
                     for (int c = 0; c < 3; ++c)
-                        rc.ramp[k][c] = kPlayer2BloodRamp[k][c];
-                recolourRgba(img.px.data(), img.px.size() / 4, rc);
-                upload(img.px, W, H, ww, wh);
+                        rc.ramp[k][c] = redNotice(rt, np) ? kPlayer1BloodRamp[k][c] : kPlayer2BloodRamp[k][c];
+                const bool ownColour = ownNotice(rt, np, rc);   // (creator2)
+                const SeatColour colour = [&](std::vector<uint8_t>& px) {
+                    if (!ownColour && lift)
+                        liftNotice(px);
+                    recolourRgba(px.data(), px.size() / 4, rc);
+                };
+                if (std::vector<SeatQuad> quads; lift) {
+                    seatModPiece(rt, pc, spr, nx, ny, 0.0f, false, np, colour, quads);
+                    drawSeatQuads(quads, W, H, ww, wh);
+                } else {
+                    colour(img.px);
+                    upload(img.px, W, H, ww, wh);
+                }
             }
         }
     }
@@ -3503,6 +4056,7 @@ int Hud::endingCard(const Runtime& rt, int W, int H) const
 void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool showDebug, const std::vector<std::string>& debug)
 {
     const int scale = wh >= 720 && ww >= 1280 ? 3 : 2;
+    modsPrepare(rt);   // (hudmods: the sprites a mod has a picture or a style for; drawMods draws them over the 2D layer)
     // ch2video: widescreen: while the chapter card shows (kind177_chapter_card: evt_clrgfst_flags bit 0x20) the window
     // outside the 4:3 screen stays black, as in 4:3. The card covers the 496 x 384 screen only; Chapter 2's world is
     // already lit behind it (Chapter 1's is still black then), so its sides showed the 3D. UNVERIFIED (teaser)
@@ -3510,7 +4064,7 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
     // bars only past that: a card / picture's 2D is drawn wide below (drawArcadePass, drawPc2D), the clear's wall here
     int wideW = 0;
     const int wide = wideScreen(rt, ww, wh, wideW);
-    if (wide == kWideCard || wide == kWidePicture)
+    if (wide == kWideCard || wide == kWidePicture || wide == kWideDate)
         blackSides(ww, wh, 0.0f, 3, wideW);
     else if (wide == kWideWall) {
         // the arcade's wall: layers 2 / 3's priority cells (over the 3D, a hole where the researchers' photo shows): its
@@ -3542,6 +4096,15 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
     // issues5 (GitHub #57): white only in widescreen; Original 4:3's pillarboxes stay black (they flashed white)
     else if (const uint32_t cover = coverShown(rt))
         blackSides(ww, wh, cover == 0x8D && widescreen && !std::getenv("HOTD_NO_WHITE") ? 1.0f : 0.0f);   // (HOTD_NO_WHITE: black sides)
+    // pcgfx3: PC Renderer Direct3D's grey look (hud.h kD3dGrey): the olive veil over the 3D picture, under the 2D (the
+    // window's shape in widescreen as the white fade below; VR draws it over the eyes: screenFade)
+    if (const ScreenFade sf = screenFade(rt); sf.d3dGrey > 0.0f && !vrFades) {
+        const int H = 24, W = widescreen ? std::max(31, int(float(H) * float(areaW(ww, wh)) / float(std::max(wh, 1)) + 0.5f)) : 31;
+        rgba_.resize(size_t(W) * H * 4);
+        for (size_t i = 0; i < rgba_.size(); i += 4)
+            std::memcpy(&rgba_[i], kD3dGrey, 4);
+        upload(rgba_, W, H, ww, wh);
+    }
     // title-2: kind 104's fade from white (palette_blend_white: white - (white - colour) x level / 32) as white over
     // the 3D picture, alpha (32 - level) / 32, under the 2D layer (MAME attract_fade snaps 0128-0132: the 3D and the
     // backdrop fade from white, PRESS START / FREE PLAY stay as they are)
@@ -3584,6 +4147,12 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
             fillRect(rgb, ww, wh, wh - h, wh);
         }
     }
+    // pcgfx3: PC models in PC Renderer Direct3D: the 2D in its 16-bit colours (PcSprites::load direct), reloaded when the
+    // setting or the models change (the chapter cards, the HUD, GAME OVER, the name entry: all drawn from pcSprites_)
+    if (const bool direct = pcD3dLook(rt); direct != pcDirect_ && !pcDir_.empty()) {
+        pcDirect_ = direct;
+        pcTried_ = false;
+    }
     if ((rt.pcModels || rt.hudPc()) && !pcTried_)
         loadPcSprites();
     const bool paused = pauseSelection >= 0;
@@ -3621,8 +4190,14 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
         if (const int sides = widescreen && wide != kWidePicture ? endingCard(rt, assets::Arcade2D::kWidth, assets::Arcade2D::kHeight) : 0)
             blackSides(ww, wh, 0.0f, sides);
     }
+    if (!paused && !clean)   // a mod's chapter card over the game's (hud_cards.cpp)
+        drawPackCard(rt, ww, wh);
+    if (!paused && !clean)   // hudmods: the replaced sprites' pictures over the 2D layer
+        drawMods(rt, ww, wh);
     if (!paused && !clean && rt.coop4_on())   // the 4P mode: players 3 / 4's HUD at the top corners
         drawSeatHud(rt, ww, wh);
+    if (!paused && !clean)
+        drawOwnNotices(rt, ww, wh);
     if (!paused && !clean && rt.mem.at<uint8_t>(G::max_lives) > 5)   // GitHub #25: "x N" beside the torch
         drawLivesCount(rt, ww, wh);
     if (!paused && !clean && rt.vrLeft.on)   // vr4: VR dual pistols, a magazine each: the left gun's row of bullets
@@ -3638,6 +4213,8 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
 #endif
     if (!paused && !clean && totdNote)   // rel130: The Typing of the Dead 0's start notice
         drawTotdNote(rt, ww, wh);
+    if (!paused && !clean)   // hudmods: Horde / Survival weapon icons as the mod's pictures
+        drawModWeaponIcons(rt, ww, wh);
     // the chapter clear (kind 176): its lines appear as the original's sprites do (420, 360, 300, 240 frames left)
     if (rt.clear.active && rt.pcModels && !pcSprites_.loaded() && !paused && !clean) {   // the placeholder only: the sprites show it
         const int t = rt.clear.held ? -1 : rt.clear.timer;
@@ -3664,8 +4241,9 @@ void Hud::draw(const Runtime& rt, int ww, int wh, const float aim[4][2], bool sh
     if (!subPlanNow.lines.empty())
         drawSubtitles(subPlanNow.lines, ww, wh);
     subHide_ = false;
-    if (rt.pcModels && !vrFades)   // (vrfade: VR draws it over the whole eye: screenFade)
-        pcFadeDraw(rt.pcFadeLevel(), ww, wh);
+    // (vrfade: VR draws it over the whole eye: screenFade; not over a mod's chapter card, which starts at full light)
+    if (rt.pcModels && !vrFades && !(cardFrom_ >= 0 && !paused && !clean))
+        pcFadeDraw(pcFadeShown(rt), ww, wh, pcD3dLook(rt));
     if (paused)
         drawPause(pauseSelection, ww, wh);
     if (showDebug) {
@@ -4143,6 +4721,23 @@ void Hud::drawRemake(const Frontend::RemakeLayers& L, int ww, int wh)
         gl::BindTexture(gl::TEXTURE_2D, fgTex_);
         gl::Uniform1f(uFgAlpha_, show);
         drawMasked(fgMask_);
+    }
+    if (L.middle) {   // creator: the host's own drawing over the fixed layer (the character), then this pass's state again
+        L.middle();
+        gl::Viewport(0, 0, ww, wh);
+        gl::Disable(gl::DEPTH_TEST);
+        gl::Disable(gl::SCISSOR_TEST);
+        gl::Disable(gl::CULL_FACE);
+        gl::DepthMask(gl::TRUE_);
+        gl::ColorMask(gl::TRUE_, gl::TRUE_, gl::TRUE_, gl::TRUE_);
+        gl::BlendEquation(gl::FUNC_ADD);
+        gl::Enable(gl::BLEND);
+        gl::BlendFunc(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+        gl::ActiveTexture(gl::TEXTURE0);
+        gl::BindSampler(0, 0);
+        gl::BindVertexArray(vao_);
+        gl::UseProgram(fgProg_);
+        gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
     }
     // regallery: the Remake Gallery's parts that fade / slide (the file panel, the entries' list): uploaded when
     // redrawn, each at its own alpha and offset every frame

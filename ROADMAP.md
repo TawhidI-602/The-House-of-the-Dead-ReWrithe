@@ -3,7 +3,7 @@
 ## Public roadmap
 
 - [x] Fullscreen
-- [x] Switch between arcade (1996) and PC (1998) models
+- [x] Switch between arcade (1997) and PC (1998) models
 - [x] Chapter 1 demo (plays start to finish; teaser, October 2026)
 - [ ] Halloween release (~2026-10-28): Chapters 1 and 2, Chapter 3 if possible, chapter select in the launcher
 - [ ] Chapter 4 (after Halloween)

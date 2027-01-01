@@ -522,6 +522,7 @@ template <class P> void Game<P>::magician_hit(uint32_t obj)
     uint32_t d = mem.at<uint16_t>(rec + 2);
     if (mem.at<uint16_t>(G::players_in_game) == 2)
         d = uint32_t(int32_t(float(int32_t(int16_t(d))) * 0.8f));
+    d = uint32_t(shot_scaled(int32_t(d)));
     const uint16_t hp = uint16_t(of<uint16_t>(obj, 0x70) - d);
     if (((of<uint8_t>(obj, 0x324) >> 4) & 1) == 0) {
         of<int32_t>(obj, 0x338) = 0;

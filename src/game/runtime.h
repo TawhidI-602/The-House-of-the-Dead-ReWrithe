@@ -14,11 +14,13 @@
 #pragma once
 
 #include "game/bossmode.h"
+#include "game/charmaker.h"
 #include "game/survival.h"
 #if HOTD_HORDE
 #include "game/horde.h"
 #include "game/model_mix.h"
 #endif
+#include "game/stage_walls.h"
 #include "game/weapons.h"
 #include "port/game.h"
 
@@ -33,6 +35,10 @@
 #include <vector>
 
 namespace hotd::net { struct RuntimeState; }   // netplay's rollback snapshot (src/net/rollback.h)
+
+namespace hotd {
+struct GroundPatch;   // P41 (assets/assets.h)
+}
 
 namespace hotd::game {
 
@@ -57,6 +63,11 @@ public:
 #endif
 };
 
+// rigqa: the key game/rigswap.cpp plans an opening car seat's body by (+ the seat; DrawModel::carSeat): no address
+constexpr uint32_t kCarSeatBody = 0xFFFFFF00u;
+// ... and the key of players 3 / 4's cut-scene body, a copy of player 1's / 2's (+ the seat 2 / 3; DrawModel::copySeat)
+constexpr uint32_t kCopySeatBody = 0xFFFFFF10u;
+
 // a model drawn this frame: the object ID and its matrix in camera space (the coprocessor's current matrix when the
 // game sent the model) as the coprocessor keeps it: the images of the x, y, z axes, then the translation
 // (v = x * m[0..2] + y * m[3..5] + z * m[6..8] + m[9..11])
@@ -77,7 +88,12 @@ struct DrawModel {
     uint8_t fade = 0xFF;       // T1: draw_fade_begin's level when it was drawn (0xFF opaque .. 0; dying enemies, props
                                // fading out); the original scales the geometrizer's colour table by it. Not used by
                                // the renderer yet
-    int8_t ramp = -1;          // 4P: players 3 / 4's shot spark through their colour ramp (Renderer::rampStops)
+    uint8_t ownFade = 0xFF;    // #103: ReWrithe's own fades only (Horde copies fading in, ragdolls fading out; also in
+                               // fade): PC models draw by this one, as THOTD.EXE ignores the game's level (its
+                               // draw_fade_begin, pc_draw_state 0x42CE70, is a bare ret)
+    uint8_t dissolve = 0;     // Horde: a copy fading in: the share (0..255) of its pixels left out (a see-through screen-door at its
+                               // own colors; the game's fade would darken the arcade color table). 0 = none
+    int8_t ramp = -1;         // 4P: players 3 / 4's shot spark through their colour ramp (Renderer::rampStops)
     uint16_t flat = 0xFFFF;    // flash: drawn with a texture header from the rasteriser's header RAM (model table word
                                // 1 = 0x80xxxx, Runtime::geo_draw_header): every polygon untextured in this polygon
                                // palette entry (0x802400 -> 7, white: the bosses' hit flashes); 0xFFFF = the model's own
@@ -86,12 +102,53 @@ struct DrawModel {
     uint32_t part = 0;         // ragdoll: the body part (BodyPart address) whose draw hook drew it (and its shadow), 0 = none;
                                // the Ragdoll mod (game/ragdoll.h) poses a dead body's models by part. Never read by the logic
     int16_t joint = -1;        // 4P cut-scenes: the body part's joint (part +0x38) when body_part_draw_hook drew it, -1 none
+    int8_t carSeat = -1;       // rigqa: a part of the opening car's seat body (car_seats_dress; joint: its joint), the seat
+                               // 0 / 1; -1 none. A rig mod character's rig is drawn over it (game/rigswap.cpp)
+    int8_t copySeat = -1;      // a part of player 3 / 4's cut-scene body (coop4_scene_bodies) that a rig mod character is
+                               // drawn over: the seat 2 / 3; -1 none. Its model and joint are the copied body's
     uint32_t bossPart = 0;     // relfix (Big Head): the part a boss's own part hook drew (the Chariot's 0x9A040 / 0x9A280,
                                // the Hermit's 0x87560: they never pass body_part_draw_hook, so `part` stays 0 for them
                                // and the Ragdoll mod leaves them alone), 0 = none. Never read by the logic
+    // charmaker: a custom character's part colors (DrawItem::charMode / charSkin / charOther; 0: none)
+    uint8_t charMode = 0;
+    uint32_t charSkin = 0, charOther = 0;
+    int32_t charThird = -1;    // creator2: as DrawItem::charThird
+    float charRefThird = 0;    // (a pack part's: DrawItem's)
+    int rigFirst = 0, rigCount = -1;   // creator: DrawItem::rigFirst / rigCount
+    int rigShown = -1;                 // DrawItem::rigShown
+    uint8_t charKind = 0;              // (a pack part's: DrawItem's)
+    float charRefSkin = 0, charRefOther = 0;
+    int8_t charSeat = -1;      // creator2: the seat whose custom character it is (its blood: charmaker::woundColor)
+    int16_t bloodType = -1;    // the creature type it bleeds as when `body` is gone or none (a corpse's cache, its bursts, its pool: game/body_blood.h)
+    int8_t bloodPack = -1;     // whose it is where that is kept with it (a corpse's bursts and pool): 0 HOTD1's, 1 a pack's, -1 by its type or task (game/blood_owner.h)
+    uint8_t charLook = 0;      // creator: the roster type + 1 the part comes from: drawn in that type's own texture area and colour rows (galleryLook), 0 as the scene's
+    bool charWaist = false;    // creator: the top's own hips inside another creature's trousers (charmaker::needsWaist)
+    int8_t charCls = 0;        // creator: its part class (charmaker::partColors)
+    float push = 0;            // creator: depth away from the camera along the view ray (DrawItem::push; negative: nearer)
+    // h2play (the HOTD2 Effects mod's corpses, game/hotd2fx.h): the height nothing of it is drawn under (a corpse sunk into
+    // the floor: the arcade sort draws a body over its floor whatever the depth); a corpse the game has removed: its creature
+    // type and the part's joint as they were (its memory is another creature's by then: a rig swap still finds its rig)
+    float clipY = -1e9f;
+    int16_t keptType = -1, keptJoint = -1;
+    bool stays = false;        // a dead body kept past the game's own (game/bodies_stay.h): left out, not drawn as another look, when a rig has no room
+    bool hotd1Look = false;    // zombielook (game/zombie_looks.h): drawn as the game's own creature (draw only)
+    // h2play (HOTD2's Magician, game/hotd2magician.h): an afterimage's age and phase given here (-1: from the game's own)
+    int8_t imageAge = -1, imagePhase = -1;
+    // h2body (the HOTD2 Effects mod's blood pool, game/hotd2fx.h): how opaque it is drawn (255: whole; a pack model with glTF BLEND
+    // materials only), a pack loop's frames ahead of the frame counter, Rainbow Blood's colour given here (DrawItem::bloodHue's
+    // values; under -1: the body's own), drawn over / in a pool (PC models: the pool's depth pull, so the pool stays under it)
+    uint8_t alpha = 0xFF;
+    bool ownLight = false;   // DrawItem::ownLight
+    bool blendAll = false;   // P39: DrawItem::blendAll
+    uint8_t loopAhead = 0;
+    float bloodHue = -2.0f;
+    bool onPool = false;
+    int16_t ground = -1;     // P41: laid on Runtime::groundPatches[ground] (a blood pool, its bubbles, on uneven ground), -1: as it is
 };
 
+class BodiesStay;   // the Bodies Stay effect (game/bodies_stay.h)
 class Ragdolls;   // the Ragdoll mod (game/ragdoll.h): draw-only bodies of the dead
+class Hotd2Fx;   // the HOTD2 Effects mod (game/hotd2fx.h): draw-only corpse sink / dissolve, blood pools
 struct RagdollWalls;   // (leftovers: its walls, game/ragdoll.h)
 
 class Runtime : public RuntimeBounds {
@@ -159,10 +216,20 @@ public:
 
     void frame();                    // one game frame (game_play -> game_frame); Boss Mode: its undrawn walk-up too
     void frame_one();                // exactly one game frame
+    // totd2: what a shot at (x, y) (the gun's arcade screen units) would hit first as the last frame stood: the owner object (the
+    // creature, a prop), or the stage (a wall, the floor) in front; nothing changed (the shot test's own, port/shooting.cpp)
+    struct ShotProbe {
+        bool any = false;      // something was in the ray
+        bool stage = false;    // the nearest is a scene quad (a wall, a pillar, the ground)
+        uint32_t obj = 0;      // the nearest object's task (a body part: its owner)
+        float z = 0;           // its depth
+    };
+    ShotProbe probeShot(float x, float y);
     // the cut-scene viewer (game/scene_view.h): the player cut-scene running now (players 1 / 2's scene routines, as
     // coop4_scene_bodies tells them apart), -1 none (game/creature.cpp; reads only)
     int player_scene_now() const;
     std::vector<DrawModel> drawList; // the models of the last frame (geo_draw_model)
+    std::vector<std::shared_ptr<const GroundPatch>> groundPatches;   // P41: this frame's, DrawModel::ground's numbers
     uint64_t nanDraws = 0;           // robust: models not drawn for a non-finite matrix (geo_draw_model)
     std::vector<uint32_t> shootable; // the last frame's depth list (shootable objects), before the shot test
     // generated skins of the last frame (skin_draw 0x214F0, the bellies): the type and the two anchor matrices in
@@ -171,7 +238,14 @@ public:
         int type;
         float a[12], b[12];
         uint32_t body = 0;   // 4P phase 6: the body (creature) drawn (coop4_scene_bodies' copies); never read by the logic
+        int8_t copySeat = -1;   // player 3 / 4's copy of that body: the seat 2 / 3 (DrawModel::copySeat)
         uint16_t flat = 0xFFFF;   // magflash: the hit flash (as DrawModel::flat), 0xFFFF = the skin's own header
+        uint8_t dissolve = 0;     // Horde: as DrawModel::dissolve
+        uint8_t charMode = 0;     // charmaker: as DrawModel::charMode / charSkin (the belly: skin)
+        uint32_t charSkin = 0, charOther = 0;
+        int8_t charSeat = -1;     // creator2: as DrawModel::charSeat
+        uint8_t charLook = 0;     // creator: as DrawModel::charLook
+        float clipY = -1e9f;      // h2play: as DrawModel::clipY
     };
     std::vector<SkinDraw> skinDraws;
     float camera[12] = {};           // the view matrix of the last frame (stored matrix 0)
@@ -182,6 +256,7 @@ public:
     // diagnostics: boundary and routine names / addresses reached but not implemented, counted
     std::map<std::string, uint64_t> missingCount;
     std::map<uint32_t, uint64_t> unportedCount;
+    std::function<void()> onEndingOver;   // unlocks: the ending is over (game_ending_finish; any Chapter 4 finish)
     std::function<void(const std::string&)> log;
     std::string routineName(uint32_t routine) const;
     std::map<uint32_t, std::string> names;   // from names.tsv when present (diagnostics only)
@@ -274,8 +349,12 @@ public:
     // the Ragdoll mod (game/ragdoll.h, docs/modding.md): after the frame's logic, the dead humanoids' drawn poses replaced
     // by a ragdoll's (the draw list only; the address space is only read). Made on the first frame the mod is on
     std::shared_ptr<Ragdolls> ragdolls;
+    std::shared_ptr<BodiesStay> bodiesStay;   // the Bodies Stay effect (game/bodies_stay.h; draw only), made when it is on
+    std::vector<uint32_t> killedThisFrame;   // fxanim: the creatures the shots killed this frame (Game::creature_killed; hotd2fxFrame clears it)
+    std::shared_ptr<Hotd2Fx> hotd2fx;   // hotd2fx: the HOTD2 Effects mod's corpses (game/hotd2fx.h; draw only), made when it is on
     void ragdoll_frame();
     bool ragdoll_aim(int k, float& ax, float& ay) const;   // testing (HOTD_RAGDOLL_AIM): a dead body's aim point
+    bool ragdoll_has(uint32_t body) const;                 // rigswap: the Ragdoll mod draws this body now (draw only)
     int16_t drawJoint_ = -1;                                                // inside body_part_draw_hook: the part's joint (DrawModel::joint)
     int objectDraw_ = 0;                                                   // inside object_draw / body_draw (their shadow passes)
     bool shadowPass_ = false;                                               // between 0x77 {3} and the next pop
@@ -338,6 +417,22 @@ public:
     // a re-run's sounds compared with the first run's (a late remote shot is heard late, not lost). Null: not kept
     std::vector<uint32_t>* cueLog = nullptr;
     void sound_cue(uint32_t cue) override;                                  // 0x154D0 -> the PC cue table
+    // civvoices (game/civ_voice.cpp): a mod's voice for a civilian's line; sound and captions only
+    void civ_cue(uint32_t obj, int role, uint32_t cue) override;
+    void cry_own() const override { cryOwn_ = true; }
+    mutable bool cryOwn_ = false;
+    void civ_message(uint32_t task, uint32_t obj) override;
+    void civ_message_cue(uint32_t task, uint32_t event, uint32_t cue) override;
+    const std::string* civCaption(int event) const;   // the voice message's caption as that voice says it (null: the game's)
+    bool zombie_look(uint32_t body, uint32_t task, uint32_t model);   // zombielook: true: HOTD1's own creature (draw only)
+    std::map<uint32_t, uint32_t> zombieTasks_;   // zombielook: task -> serial, the creatures drawn so far (not game state)
+    bool zombie_speaks();                        // zombielook: the running task's creature (or its maker) has HOTD1's look
+    void zombie_audio(uint32_t cue, bool own);   // zombielook: audioCue, a HOTD1-look creature's without the pack's sound files
+    bool ownQueued_[16] = {};                    // zombielook: the sound queue's commands' speakers (beside the game's 0x512360)
+    mutable uint32_t civCue_ = 0;
+    uint32_t civQueued_[16] = {};   // civvoices: the next cue's mod voice; the queued commands' (0: none)
+    std::map<uint32_t, int> civTasks_;           // voice message task -> the civilian's creature type
+    std::map<int, std::string> civCaptions_;     // voice message event -> the mod voice's caption
     void sound_send3(uint32_t v) override;                                  // 0x15590: a command straight to the board
     void sound_queue_reset() override;                                      // 0x15630
     void sound_queue_drain();                                               // one queued command a frame (flow.cpp)
@@ -453,8 +548,12 @@ public:
     // evt_chapter_start (0x4C0CF0: pc_music_fade_chapter 0x41B2A8 = from black over 1000 ms; the ending 0x41B248 = from
     // white over 3000) and kind 104 (0x448674 -> 0x41B228: from white over 1000) where the arcade fades its palette.
     // Levels as fractions of 0x10000; frames at 60 a second.
-    struct PcFade { float from = 1.0f, to = 1.0f; uint64_t start = 0; int frames = 0; } pcFade;
-    void pcFadeStart(float from, float to, int ms);
+    // own: ReWrithe's own fade (polish28's fade back from the Magician's white), not one of THOTD.EXE's
+    struct PcFade { float from = 1.0f, to = 1.0f; uint64_t start = 0; int frames = 0; bool own = false; } pcFade;
+    void pcFadeStart(float from, float to, int ms, bool own = false);
+    // pcgfx3: the fade still moving this frame (THOTD.EXE steps it, 0x57CCE0 / 0x583210, while level != target: up to
+    // and including the frame it reaches the target)
+    bool pcFadeMoving() const { return frameCount - pcFade.start <= uint64_t(pcFade.frames); }
     float pcFadeLevel() const;
     int nameKey_ = 0;
     void bookkeeping_game_end() override {}                                 // 0x16850
@@ -527,8 +626,21 @@ public:
     {
         survival.hits(*this, obj, seats, killer, headSeats);
     }
+    uint8_t cut_flinch(uint32_t obj, int partClass) override;   // game/cut_flinch.cpp
+    bool cutCreature(int type) const;                           // game/own_shadow.cpp: one of the seven, in a mode that places them
+    bool cut_chest_torn(int type) override;                     // game/cut_gore.cpp
+    bool cut_heavy(uint32_t obj) override;                      // game/cut_flinch.cpp
+    uint32_t cut_cry(uint32_t obj) override;
+    uint32_t cut_arms(uint32_t obj, uint32_t lost) override;    // game/syndy_arms.cpp
+    uint32_t cutCries_ = 0;   // (a sound's turn: no game state)
+    bool survival_immune(uint32_t obj) override { return survival.immune(*this, obj); }
+    void pose_own(uint32_t obj) override;   // syndy_arms.cpp
+    void pose_own_done(uint32_t obj) override;   // pose_page.cpp
+    bool mrg_pose(uint32_t obj);                 // .. MrG's own moves; false: not him
+    uint32_t poseKept_[3] = {};                  // .. within one body_draw: the body, the game's pose and second pose (game/pose_page.h)
     // the weapons of Survival (game/weapons.h): Off (every other game): weaponHooks false, nothing runs
     Weapons weapons;
+    void creature_killed(uint32_t obj) override { killedThisFrame.push_back(obj); }
     void weapon_kill(uint32_t obj, int killer) override
     {
         weapons.kill(*this, obj, killer);
@@ -544,8 +656,11 @@ public:
 #endif
     // survfix3: the Magician's Hand's aim ray against the stage (Weapons::worldRay)
     bool weapon_world_ray(const float o[3], const float d[3], float maxT, float& t) override { return weapons.worldRay(*this, o, d, maxT, t); }
-    // (handsync) an online game: Weapons::worldRay tests only the stage's own walls, not the moving props' (the
-    // Ragdoll mod's doors: each PC's own setting, placed as last drawn, not as re-simulated)
+    // hordedet: that stage, the game's own (game/stage_walls.h: the arcade world from the arcade files, never the
+    // view's), so drawing or not and the Models setting do not change the game; regionsDir: the arcade files (Host::load)
+    mutable StageWalls stageWalls;
+    std::string regionsDir;
+    // an online game (handsync: was the Hand's walls without the Ragdoll mod's doors; now never any: stage_walls.h)
     bool onlineGame = false;
     // a creature as ENTB3 makes one (kind -> obj_kinds, the record's fields), in the current task group (survival.cpp)
     uint32_t survival_spawn(uint32_t kind, uint32_t flags, const float pos[3], const int32_t ang[3], int type, int action,
@@ -627,6 +742,7 @@ public:
     void voice_message_frame_sub(int x, int y, uint32_t text) override;     // 0x9C610
     void chapter_screen_reset() override;                                   // 0x17280
     void hud_lives_draw(uint32_t task) override;                            // 0x94740
+    void hud_player_full_draw(uint32_t task) override;                      // 0x94CC0
     void score_line_hide();                                                 // relplay: Score Display: not in cut-scenes / continues
     void hud_ammo_draw(uint32_t task) override;                             // 0x949F0
     void hud_player_start_draw(uint32_t task) override;                     // 0x94670
@@ -646,6 +762,7 @@ public:
     bool hideMuzzle = false;   // Options > Gun Muzzle Flash off: the cut-scene guns' flash (draw-only)
     bool hideBlood = false;    // Options > Blood Particles off: the blood bursts / drips (draw-only)
     int transparency = 3;      // Options > Video > Transparency (draw-only): 0 Smooth, 1 Clean Edges, 2 Dithered (arcade), 3 Auto (by the models); RenderOptions::transparency
+    bool blinkSmooth = false;  // Options > Video > Blink Smoothing (draw-only, game/blink_smooth.h): every-second-frame blinks drawn at half each frame
     bool pcD3d = false;        // Options > Video > PC Renderer: Direct3D (draw-only, PC models: RenderOptions::pcBilinear; pcd3d #79)
     bool hideMarks = false;   // trailer: Trailer Mode: no MISS SHOT marks (models 0x3F5 / 0x3F6; draw-only)
     int ownSeat = -1;
@@ -705,6 +822,10 @@ public:
 
     // --- T1: the boundaries the play-through calls most (src/game/t1_bounds.cpp), all UNVERIFIED (teaser) ---
     void hostage_shot_effect(uint32_t obj);                                 // 0x1DCD0
+    // worldhits (game/hotd2hits.h): the port's, their sounds by material with a HOTD2 pack's world hits
+    void shot_flash_spawn(float x, float y, float z, int player, int code) override;   // 0x30EF0
+    void impact_effect_spawn(float x, float y, float z, int surface) override;         // 0x30C90
+    uint32_t hitCue_ = 0;   // the pack's code for the flash's / impact's own sound (0: the game's)
     void hit_screen_shake();                                                // 0x6350 (shake_task 0x5DC0)
     // 4P: players 3 / 4's hit notices (the arcade's pop-up, n = the hit's side +0xB8), shown by the HUD for 60 frames
     struct SeatNotice { int kind = -1; uint64_t until = 0; };
@@ -744,6 +865,7 @@ public:
     // a drawn part that way (empty: none); actor_dress: a body's draws / skins as an actor (models, pose, Rogan's arcade
     // coat with Rogan only, Sophie's strip with Sophie only)
     static bool actorFemale(int type);
+    static bool personHand(int type);   // (its right hand model: actorPartFix)
     static bool actorPartFix(int from, int to, int cls, float* fix);   // Dr. Curien's head / cane hand on another body
     static int actor_motion(int motion, int from, int to);
     const std::map<uint32_t, std::array<float, 12>>& actor_pose(uint32_t body, int from, int to);
@@ -770,12 +892,42 @@ public:
     // pm_char while the viewer is closed; actorPm: some seat has one (actor_dress for players 3 / 4, the texture areas)
     bool actorPm = false;
     void actor_pm_sync();
+    // a rig woman over a player's body plays the women's version of a motion, as Sophie does (draws only; game/creature.cpp)
+    void skirt_pose(size_t nDraw);
+    // charmaker (the Character Maker, game/charmaker.h; game/charmaker_draw.cpp): per seat the custom character drawn
+    // there (actor_pm_sync from pm_char's custom slots; null: none), its body in actorSwap. dressCustom_: the one
+    // actor_dress draws now (each part model from its slot's source type, then charmaker_finish: the body shape and
+    // the colors). Draws only, as the extras
+    charmaker::Preset charDrawn_[4];        // creator2: a seat's special character as it is drawn (charmaker::drawn)
+    int charCustom[4] = {-1, -1, -1, -1};   // the seats' Character Maker characters (library index; -1 none), set at the start
+    const charmaker::Preset* mixSeat[4] = {};   // creator: that seat's character of a pack's parts (rigSeat: modchars::kMixSeat + seat)
+    int rigSeat[4] = {-1, -1, -1, -1};      // rigchars: the rig mod character drawn over each seat's body (modchars index; actor_pm_sync)
+    int seat_of_body(uint32_t body) const;   // rigchars: players 1 / 2's body (in play, the cut-scenes, the endings): 0 / 1, else -1
+    const charmaker::Preset* actorCustom[4] = {};
+    const charmaker::Preset* dressCustom_ = nullptr;
+    int charmaker_source(int from, int to, const DrawModel& d) const;   // the type a draw's model comes from
+    // a part map from type `from` to `to`: coop4_part_map's when the trees match, else by part class (the players' tree to
+    // the zombies': a Creature character on a player's body)
+    const std::map<uint32_t, uint32_t>& charmaker_part_map(int from, int to);
+    std::map<uint64_t, std::map<uint32_t, uint32_t>> charClassMaps_;
+    void charmaker_lent(int from, std::vector<DrawModel>& d, size_t first);   // creator: a lab coat's lower front on a body without those parts
+    const charmaker::FitTree& charmaker_tree(int type);
+    void charmaker_car(const charmaker::Preset& p, int type, const float root[12], std::vector<DrawModel>& parts, std::vector<SkinDraw>& skins);   // creator: a seat of the opening's car
+    void charmaker_fit(uint32_t body, int from, std::vector<DrawModel>& d, size_t first, const float* bodyAxes = nullptr);   // creator: charmaker::fitParts on a body's draws
+    std::map<int, charmaker::FitTree> charFitTrees_;
+    void charmaker_finish(uint32_t body, int from, std::vector<DrawModel>& d, size_t first, std::vector<SkinDraw>& s, size_t firstSkin);
+    void charmaker_head_turn(int from, std::vector<DrawModel>& d, size_t first) const;   // makerpolish: charmaker::headFix
+    void charmaker_skins(std::vector<SkinDraw>& s, size_t firstSkin) const;   // (the bellies: the top's; the skin color)
+    const charmaker::Preset* pack_seat(int seat) const;        // creator: the seat's character of a pack's parts
+    const charmaker::Preset* charmaker_seat(int seat) const;   // the seat's custom character (online: the remote one's)
+    uint32_t charmaker_hurt_cue(const charmaker::Preset& p) const;   // Game::seat_hurt's value for the preset's hurt sound
     // the actors whose arcade textures are in one texture area only (Dr. Curien 60: area 11, his second model 78 and
     // the zombie Sophie 67: area 2; the Gallery's looks): their part models -> that area, while the viewer has one
     // picked (actor_areas_update, from SceneView::applyCast); GameView draws those models with that area's texture set
     // (the chapter's, else that area's chapter stage). Empty otherwise
     std::map<uint32_t, int> actorAreas;
     std::map<int, int> actorAreaLook;   // Survival Mode: an area's colour rows taken from this type's look (galleryLook)
+    int actorLookGen = 0;               // survplay: bumped when actorAreaLook changes (the view takes the rows again)
     std::map<int, const char*> actorAreaRows;   // fix141: or these rows first (an arena's own creatures: their story look)
     void actor_areas_update();
     // charsel (user 2026-11-06: "the researcher's body with Rogan's head" in the ending): HOTD_PART_CHECK=1, the
@@ -789,7 +941,11 @@ public:
     uint32_t partPath_ = 0xFFFFFFFFu;
     uint64_t partFrom_ = 0, partFrames_ = 0, partDrawn_[2] = {0, 0}, partForeign_[2] = {0, 0}, partTotalForeign_ = 0, partMissing_ = 0;
     int partType_[2] = {-1, -1};
+    bool cutAreas_ = false;   // (survival_areas set some: actor_areas_update, which starts the map again, keeps them)
     void survival_areas();   // Survival Mode: the cut creatures' part models -> their texture areas (survival.cpp)
+    std::map<int, int> survivalTypeLook;        // .. walker type -> its look's slot (survival_looks.h); draw only
+    std::map<uint32_t, int> survivalModelLook;  // .. and its part models -> the slot (parts with no body)
+    int survival_look_of(const DrawModel& d) const;
     std::vector<DrawModel> actorPreDraw_;
     std::vector<SkinDraw> actorPreSkin_;
     size_t actorOwn_[2] = {0, 0};
@@ -825,7 +981,14 @@ public:
         // Sophie's strip on a body she plays (the class 10 / 11 thighs); -1 none
         int bellyAt[2][2][2] = {{{-1, -1}, {-1, -1}}, {{-1, -1}, {-1, -1}}};
         int stripAt[2][2][2] = {{{-1, -1}, {-1, -1}}, {{-1, -1}, {-1, -1}}};
+        // a Creator character or a creature in seat s (players 3 / 4): the copied body dressed as him at this frame (actor_dress: parts, sizes,
+        // colors), world space, and the draw of d[] each part belongs to (-1 none); empty: none
+        std::vector<DrawModel> customD[2];
+        std::vector<SkinDraw> customS[2];
+        std::vector<int> customOf[2];
     };
+    // the part models of body type `from` for seat 2 + s's character `to`: a Creator character's by part class too
+    const std::map<uint32_t, uint32_t>& coop4_seat_map(int s, int from, int to) { return actorCustom[2 + s] ? charmaker_part_map(from, to) : coop4_part_map(from, to); }
     std::vector<Scene4pRec> scene4pRecs_;     // this scene's frames so far
     // the `mirror` word: players 1 / 2's body draws paired left / right (by draw index, from the body's first drawn
     // frame of the scene), so a mirrored copy keeps its gun in the right hand; empty: not pairable

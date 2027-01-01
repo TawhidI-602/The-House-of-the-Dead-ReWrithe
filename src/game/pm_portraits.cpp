@@ -4,6 +4,7 @@
 #include "assets/sprites_pc.h"
 #include "game/frontend.h"
 #include "game/gallery.h"
+#include "game/zombieplay.h"
 #include "port/game.h"
 #include "util/png.h"
 #include "util/png_read.h"
@@ -31,9 +32,14 @@ std::vector<int> entriesOf(int type)
         return -1;
     };
     std::vector<int> v;
-    for (const std::string& k : {"t" + std::to_string(type), std::string("t21"), std::string("t25"), std::string("t60"), std::string("t67")})
-        if (const int i = find(k); i >= 0 && std::find(v.begin(), v.end(), i) == v.end())
-            v.push_back(i);
+    auto add = [&](int i) {
+        if (i >= 0 && std::find(v.begin(), v.end(), i) == v.end()) v.push_back(i);
+    };
+    add(find("t" + std::to_string(type)));
+    // (an entry drawing this type under another key: Harris's is t31 and draws 47)
+    for (size_t i = 0; i < es.size(); ++i)
+        if (es[i].type == type) add(int(i));
+    for (const char* k : {"t21", "t25", "t60", "t67"}) add(find(k));
     return v;
 }
 
@@ -72,7 +78,9 @@ Cam camFor(int type)
     struct Adj { int type; float dist, panX, panY, headYaw; int cropX, cropY; };
     static std::vector<Adj> adj = [] {
         std::vector<Adj> a = {{0, 1.2f, 0.0f, -0.05f, 25.0f, 30, 2}, {60, 1.15f, 0.0f, 0.0f, 0.0f, 32, 12}, {78, 1.15f, 0.0f, 0.0f, 0.0f, 32, 12},
-                              {67, 1.2f, 0.0f, 0.03f, 0.0f, 40, 14}};   // (portraits3: closer, the PC's framing)
+                              {67, 1.2f, 0.0f, 0.03f, 0.0f, 40, 14},
+                              {37, 1.9f, 0.0f, -0.10f, 25.0f, 30, 2}, {59, 1.8f, 0.0f, -0.10f, 25.0f, 30, 2}, {68, 1.8f, 0.0f, -0.10f, 25.0f, 30, 2},
+                              {18, 1.8f, 0.0f, -0.10f, 25.0f, 30, 2}, {38, 1.8f, 0.0f, -0.10f, 25.0f, 30, 2}, {39, 1.8f, 0.0f, -0.10f, 25.0f, 30, 2}};   // (zombieplay: Drake, Moody and Parlor idle crouched: further back)   // (portraits3: closer, the PC's framing)
         if (const char* e = std::getenv("HOTD_PM_PORTRAIT_ADJ"))
             for (std::string s = e; !s.empty();) {
                 const size_t q = s.find(';');
@@ -111,6 +119,21 @@ constexpr Ground kGrounds[13] = {
     {{52, 52, 56}, {112, 112, 118}},  // Dr. Curien: grey
     {{64, 6, 12}, {124, 16, 26}},     // Dr. Curien (Dead): maroon
     {{20, 36, 16}, {64, 100, 40}},    // Sophie (zombie): sick green
+};
+
+// zombieplay: the roster's, in roster order (dull greens and browns for the zombies, the Magician's violet, Syndy's rose)
+constexpr Ground kGroundsZ[port::zp::kCount] = {
+    {{18, 30, 16}, {70, 100, 56}},  {{34, 24, 14}, {120, 90, 56}},  {{14, 24, 34}, {56, 86, 120}},  {{40, 16, 14}, {130, 50, 44}},
+    {{30, 28, 20}, {110, 104, 74}}, {{22, 16, 38}, {84, 60, 120}},  {{14, 34, 30}, {50, 112, 100}}, {{38, 22, 30}, {120, 74, 100}},
+    {{36, 30, 12}, {116, 100, 40}}, {{30, 8, 44}, {100, 30, 140}},  {{52, 14, 34}, {150, 40, 90}},
+};
+constexpr Ground kGroundsMore[std::size(port::zp::kMore)] = {
+    {{16, 32, 22}, {60, 106, 74}},  {{36, 18, 18}, {118, 62, 58}},  {{28, 26, 38}, {98, 90, 124}},  {{38, 32, 14}, {120, 104, 48}},
+    {{16, 28, 34}, {58, 92, 110}},  {{34, 20, 34}, {110, 66, 108}},
+    // (roster3: Bourbon, Ebitan A, Harris, Burner, Taalu, Bentley, Samson, Gilmore, Disiprin, MrG, Neozom, Debu)
+    {{34, 26, 18}, {112, 90, 62}},  {{18, 34, 26}, {62, 112, 88}},  {{24, 24, 30}, {88, 88, 104}},  {{44, 22, 8}, {146, 74, 28}},
+    {{26, 14, 40}, {90, 54, 130}},  {{38, 18, 14}, {124, 62, 48}},  {{36, 14, 26}, {120, 50, 88}},  {{14, 28, 40}, {50, 94, 130}},
+    {{30, 34, 14}, {100, 112, 48}}, {{20, 20, 44}, {72, 72, 144}},  {{12, 34, 40}, {44, 112, 130}}, {{40, 32, 24}, {128, 104, 82}},
 };
 
 uint8_t clamp8(float v) { return uint8_t(std::clamp(v, 0.0f, 255.0f)); }
@@ -184,9 +207,31 @@ std::vector<uint8_t> composeSmall(const std::vector<uint8_t>& m, const Ground& g
     return out;
 }
 
+// something of the body reaches the picture's top edge (its head cut off)
+bool cutAtTop(const std::vector<uint8_t>& m, int w)
+{
+    for (size_t i = 3; i < size_t(w) * 6 * 4 && i < m.size(); i += 4)
+        if (m[i] > 128) return true;
+    return false;
+}
+
+// the PC portraits' ground: the PC Researcher's picture's corner (0xF2), else black
+void pcGround(const assets::PcSprites& spr, uint8_t ground[3])
+{
+    ground[0] = ground[1] = ground[2] = 0;
+    if (const int pid = Chars::pm_table(6).portrait, pw = spr.width(pid), ph = spr.height(pid); pw > 4 && ph > 4) {
+        const std::vector<uint8_t> im = spr.image(pid);
+        if (im.size() >= size_t(pw) * size_t(ph) * 4 && im[(size_t(2) * size_t(pw) + 2) * 4 + 3])
+            for (int k = 0; k < 3; ++k) ground[k] = im[(size_t(2) * size_t(pw) + 2) * 4 + size_t(k)];
+    }
+}
+
 std::string bigPath(const std::string& dir, int ch) { return dir + "/ch" + std::to_string(ch) + "_big.png"; }
 std::string smallPath(const std::string& dir, int ch) { return dir + "/ch" + std::to_string(ch) + "_small.png"; }
 } // namespace
+
+std::vector<int> pmPortraitEntries(int type) { return entriesOf(type); }
+std::size_t pmFrontendSize() { return sizeof(Frontend); }
 
 bool pmPortraitMake(Gallery& g, const assets::PcSprites& spr, int ch, bool pcSet, std::vector<uint8_t>& big, std::vector<uint8_t>& small)
 {
@@ -197,10 +242,12 @@ bool pmPortraitMake(Gallery& g, const assets::PcSprites& spr, int ch, bool pcSet
     // (6), Dr. Curien (Dead) have no entry). The motion: a standing one (the researchers' own begin crouched: the
     // players', the same skeleton; Curien and the zombie Sophie their own first one)
     static const char* envMo = std::getenv("HOTD_PM_PORTRAIT_MOTIONS");
-    const bool researcher = x->type != 60 && x->type != 78 && x->type != 67;
-    const char* mo = researcher ? (envMo ? envMo : "MO_p_l_tomari") : x->type == 67 ? "MO_s_zonbi" : "MO_kyu";
+    const bool researcher = x->type != 60 && x->type != 78 && x->type != 67 && !port::zp::entryOf(ch);
+    const port::zp::Entry* row = port::zp::entryOf(ch);
+    const char* mo = row ? (row->stand[0] ? row->stand : nullptr)   // (zombieplay: its own standing motion)
+                     : researcher ? (envMo ? envMo : "MO_p_l_tomari") : x->type == 67 ? "MO_s_zonbi" : "MO_kyu";
     const Cam c = camFor(x->type);
-    const Ground& gr = kGrounds[ch - Chars::kPmPcChars];
+    const Ground& gr = port::zp::isMore(ch) ? kGroundsMore[ch - port::zp::kMoreFirst] : row ? kGroundsZ[ch - port::zp::kFirst] : kGrounds[ch - Chars::kPmPcChars];
     // pmpick (user 2026-10-30: "in PC Mode all characters have the same 1998 PC black square as their background"):
     // the big picture on the PC's own portraits' ground (the PC Researcher's corner, 0xF2), the coloured grounds only
     // for the small High Scores pictures
@@ -229,6 +276,17 @@ bool pmPortraitMake(Gallery& g, const assets::PcSprites& spr, int ch, bool pcSet
             if (!g.makePortrait(x->type, entry, mo, kPmPortraitW, kPmPortraitH, c.yaw, c.pitch, c.dist, c.panX, c.panY, m) ||
                 !hasHead(m, kPmPortraitW, kPmPortraitH))
                 continue;
+            // the zombies and specials (user 12-27: "make sure they fit into their pictures"): further back until the
+            // whole head is inside (their heads are bigger and higher than the researchers')
+            if (row)
+                for (float dist = c.dist; cutAtTop(m, kPmPortraitW) && dist < c.dist * 2.5f;) {
+                    std::vector<uint8_t> further;
+                    dist *= 1.08f;
+                    if (!g.makePortrait(x->type, entry, mo, kPmPortraitW, kPmPortraitH, c.yaw, c.pitch, dist, c.panX, c.panY, further) ||
+                        !hasHead(further, kPmPortraitW, kPmPortraitH))
+                        break;
+                    m = std::move(further);
+                }
             big = composeBig(m, ground);
             small = composeSmall(m, gr, c.cropX, c.cropY);
             ok = true;
@@ -240,13 +298,60 @@ bool pmPortraitMake(Gallery& g, const assets::PcSprites& spr, int ch, bool pcSet
     return ok;
 }
 
+bool pmPortraitAs(Gallery& g, int ch, int rigChar, std::vector<uint8_t>& rgba)
+{
+    const auto* x = Chars::pm_extra(ch);
+    const port::zp::Entry* row = port::zp::entryOf(ch);
+    if (!x || !row || !g.isOpen() || !g.hasSource(Source::Arcade)) return false;
+    const Cam c = camFor(x->type);
+    const std::vector<int> entries = entriesOf(x->type);
+    if (entries.empty()) return false;
+    g.setSource(Source::Arcade);
+    auto& ph = g.portraitHead;
+    ph = {};
+    ph.on = true, ph.fovDeg = c.fov, ph.headYaw = c.headYaw, ph.headPitch = c.headPitch, ph.headRoll = c.headRoll, ph.frame = c.frame;
+    ph.lightDeg = c.lightDeg, ph.lightUp = c.lightUp, ph.armDrop = c.armDrop, ph.armDropX = c.armDropX;
+    const auto make = [&](float dist, std::vector<uint8_t>& out) {
+        return g.makePortrait(x->type, entries.front(), row->stand, kPmPortraitW, kPmPortraitH, c.yaw, c.pitch, dist, c.panX, c.panY, out);
+    };
+    // how far his own picture stands back (pmPortraitMake: until the whole head is inside)
+    g.setRigChar(-1);
+    float dist = c.dist;
+    std::vector<uint8_t> his;
+    bool ok = make(dist, his);
+    while (ok && cutAtTop(his, kPmPortraitW) && dist < c.dist * 2.5f) dist *= 1.08f, ok = make(dist, his);
+    g.setRigChar(rigChar);
+    ph.asPlaced = true;
+    ok = ok && make(dist, rgba);
+    ph = {};
+    return ok;
+}
+
+std::vector<uint8_t> pmPortraitOnGround(const assets::PcSprites& spr, const std::vector<uint8_t>& rgba)
+{
+    const int w = kPmPortraitW, h = kPmPortraitH;
+    if (rgba.size() < size_t(w) * h * 4) return rgba;
+    uint8_t ground[3];
+    pcGround(spr, ground);
+    std::vector<uint8_t> out(size_t(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* s = &rgba[(size_t(y) * w + size_t(x)) * 4];
+            const float a = s[3] / 255.0f * vignette(x, y, w, h);
+            uint8_t* o = &out[(size_t(y) * w + size_t(x)) * 4];
+            for (int k = 0; k < 3; ++k) o[k] = clamp8(s[k] * a + ground[k] * (1 - a));
+            o[3] = 255;
+        }
+    return out;
+}
+
 bool pmPortraitSave(const std::string& dir, int ch, const std::vector<uint8_t>& big, const std::vector<uint8_t>& small)
 {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const bool ok = writePngRgba(bigPath(dir, ch), kPmPortraitW, kPmPortraitH, big) &&
                     writePngRgba(smallPath(dir, ch), kPmSmallW, kPmSmallH, small);
-    if (ok && ch == Chars::kPmCharCount - 1)
+    if (ok && ch == Chars::kPmCharEnd - 1)
         std::ofstream(dir + "/version.txt") << kPmPortraitVersion << "\n";
     return ok;
 }
@@ -256,7 +361,8 @@ bool pmPortraitsLoad(Frontend& fe, const std::string& dir)
     std::ifstream v(dir + "/version.txt");
     std::string line;
     if (!std::getline(v, line) || line != kPmPortraitVersion) return false;
-    for (int ch = Chars::kPmPcChars; ch < Chars::kPmCharCount; ++ch) {
+    for (int ch = Chars::kPmPcChars; ch < Chars::kPmCharEnd; ++ch) {
+        if (!Chars::pm_extra(ch)) continue;
         int w = 0, h = 0, sw = 0, sh = 0;
         std::vector<uint8_t> big, small;
         std::string err;
@@ -272,7 +378,7 @@ bool pmPortraitsLoad(Frontend& fe, const std::string& dir)
 bool pmPortraitSheet(const Frontend& fe, const std::string& path)
 {
     const assets::PcSprites& spr = fe.sprites();
-    const int cell = kPmPortraitW + 8, cols = 7, rows = 3, W = cols * cell, H = rows * (cell + 80);
+    const int cell = kPmPortraitW + 8, cols = 7, rows = 7, W = cols * cell, H = rows * (cell + 80);
     std::vector<uint8_t> c(size_t(W) * H * 3, 24);
     auto put = [&](int id, int x0, int y0, int scale) {
         const int w = spr.width(id), h = spr.height(id);
@@ -294,8 +400,10 @@ bool pmPortraitSheet(const Frontend& fe, const std::string& path)
         put(t.sprite2, k * cell + 4, kPmPortraitH + 8, 3);
     }
     // rows 2 / 3: the extras' (7..19), 7 to a row
-    for (int ch = Chars::kPmPcChars; ch < Chars::kPmCharCount; ++ch) {
-        const int i = ch - Chars::kPmPcChars, x0 = (i % cols) * cell + 4, y0 = (1 + i / cols) * (cell + 80) + 4;
+    for (int i = -1, ch = Chars::kPmPcChars; ch < Chars::kPmCharEnd; ++ch) {
+        if (!Chars::pm_extra(ch)) continue;
+        ++i;
+        const int x0 = (i % cols) * cell + 4, y0 = (1 + i / cols) * (cell + 80) + 4;
         put(Frontend::kPmPortraitBig + ch, x0, y0, 1);
         put(Frontend::kPmPortraitSmall + ch, x0, y0 + kPmPortraitH + 4, 3);
     }

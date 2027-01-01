@@ -11,9 +11,12 @@
 #pragma once
 
 #include "assets/sprites_pc.h"
+#include "game/creator_view.h"
+#include "game/pack_page.h"
 #include "game/sights.h"
 #include "game/lang.h"
 #include "game/lives.h"
+#include "game/nav_repeat.h"
 #include "render/ttf.h"
 
 #include <chrono>
@@ -75,6 +78,7 @@ struct Widget {
     Widget* child = nullptr;         // +0x20
     Widget* next = nullptr;          // +0x24
     int32_t user = 0;                // +0x34 (the sliders: 0 sound effects, 1 music)
+    int32_t extra = -1;              // ours (makerpolish): the settings row this widget draws (its index in the rows; -1 none)
     std::string help;                // ours: the one-line explanation at the screen's bottom while the pointer is on it
     bool litKids = false;            // ours (uxpolish): hovered, its children are drawn lit too (a settings row: label + value)
     bool nav = false;                // ours (remakemenu): Up / Down move the focus onto it (the Remake style's lists)
@@ -89,10 +93,14 @@ struct Widget {
                                      // height: the Arabic font's tall letters); the PC font as it is
     int fitW = 0;                    // ours (leftovers): a translated text (the language's font) wider than this: drawn
                                      // smaller to fit (the PC Options page's 1P / 2P cells); 0: as it is
+    float fitLeast = 0.6f;           // ours: how small that font may get before data/fonts' takes over
     bool fitFont = false;            // ours (polish): an English text in the PC font wider than fitW: drawn in data/fonts'
                                      // font, smaller to fit (the PC font has no smaller size)
     bool live = false;               // ours (menuperf): a Remake screen's changing widget (the Jukebox's time, its bar):
                                      // not in the static layer, its own small part, redrawn when its text / user changes
+    bool listMark = false;           // ours (v150fix, user 2026-12-21: "the dropdown ... i want that back"): a settings
+                                     // row with a list of choices: the dropdown's chevron after its value, as v1.4.1
+    bool keepName = false;           // songpick: the row's name stays whole, a long value is cut instead (to 3/10 at least)
     bool over = false;               // ours (optui): drawn over the focus (the crosshair preview): not in the static layer,
                                      // its own part after the lit widgets
     std::function<void(Widget&)> activate;               // +0x28
@@ -162,6 +170,7 @@ public:
         // regallery: the Remake Gallery's own layers: no backdrop (the host drew the Gallery's stage and model first),
         // and its parts that cross-fade (the file panel, the entries' list; under the hover parts, animGen: redrawn)
         bool noBackdrop = false;
+        std::function<void()> middle;   // creator: drawn by the host between the fixed layer and the parts (the Character Creator's character)
         const std::vector<Part>* anim = nullptr;
         uint64_t animGen = 0;
         // the hand (RGBA iw x ih, one pixel a unit) at (hx, hy) units; null: hidden
@@ -203,11 +212,15 @@ public:
     }
     // testing: the text of the Remake screen's item / row under the focus (the pointer); "" none
     std::string focusText() const;
+    // makerpolish: the index of the settings row (extras, or the Remake page's rows) under the pointer / focus at the last
+    // hover walk, both styles (-1: none; the Character Maker's list shows that character on its turntable)
+    int hoveredExtra() const { return hoverExtra_; }
     // testing (remakefix): a settings row's dropdown open, the bony hand shown, the Remake sounds played (remakeCue)
     bool dropdownOpen() const { return ddOpen() || cdOpen(); }
     // optui (testing, --frontend-shot HOTD_FE_DD): the settings page's row i with its dropdown open (both styles; the
     // row scrolled / paged into view)
     void openList(int row);
+    void pcPickOpen(int seat);   // v150fix (B4): PC Mode's grid picker for a seat (frontend_pcmode.cpp; --frontend-shot: HOTD_FE_PCPICK)
     bool handVisible() const { return handShown_; }
     unsigned remakeCues = 0;
     // liveattract (user 2026-10-21): the Remake screens' background is the attract running live behind the menu (the
@@ -258,8 +271,9 @@ public:
     void pickStart();                                  // Start: the choice kept (playersSet), then `go`
     // menu2: the main menu's group shown next (kGroup*: 0 top, 1 More Modes, 2 Extras, 3 The Typing of the Dead 0;
     // menu141, GitHub #89: 4 Story Mode, 5 Survival, 6 Horde)
-    enum : int { kGroupTop, kGroupMore, kGroupExtras, kGroupTotd, kGroupStory, kGroupSurvival, kGroupHorde, kGroups };
+    enum : int { kGroupTop, kGroupMore, kGroupExtras, kGroupTotd, kGroupStory, kGroupSurvival, kGroupHorde, kGroupSurvivalChapter, kGroups };
     void mainMenuGroup(int g) { mainGroup_ = g; }
+    void survivalChapterPage(int c) { survivalChapter_ = c; }   // (survmenu: which chapter page kGroupSurvivalChapter shows; 0 Custom)
     int mainMenuGroupNow() const { return mainGroup_; }   // (bugs3: the HOTD_KEYS screenshots' log, GitHub #44's check)
     std::string mainMenuHead();                            // (the same: the main menu's first item as shown)
     std::function<void(int item)> onMainMenu;   // 0 Arcade, 1 PC Mode, 2 Boss Mode, 3 Ranking, 4 Options, 5 Quit
@@ -321,6 +335,11 @@ public:
         int index = 0, count = 0;   // the entry's place in its category
         int category = 0;           // GalleryCategory (game/gallery.h)
         std::vector<std::string> categories;   // their names (the page adds "Cut-scenes")
+        // gallery3: the categories' own numbers (GalleryCategory; empty: 0, 1, 2 ...: the HOTD1 section) and the section: 0 HOTD1, 1 HOTD2;
+        // sections: a mod gave HOTD2 entries (the column adds the "HOTD2 >" / "< HOTD1" row under Cut-scenes; onGallery 18)
+        std::vector<int> categoryIds;
+        int section = 0;
+        bool sections = false;
         bool otherSource = false;   // the other model source can be shown
         bool playing = true;
         bool pad = false;           // the last input was a pad: its controls line
@@ -328,6 +347,11 @@ public:
         bool info = true;           // gallery3: the info panel shown (I)
         bool autoTurn = false;      // gallery3: the slow turn (T)
         std::string light;          // gallery3: the light's name (L)
+        // galanim: a HOTD2 rig with clips of its own: the Animations row ("HOTD2 (own)" / "HOTD1"; onGallery 19, key 8)
+        bool animationsRow = false;
+        std::string animations;
+        static constexpr const char* kAnimationsHelp =
+            "HOTD2's own animations (the model file's clips, on its own skeleton) or HOTD1's motions on it. Key: 8. Click < or >";
         // gallery3, the Remake layout (optional: launcher.ini gallerylayout=1, key K): the category's entries (their
         // numbers in galleryEntries) and names, the description's page (Tab; the page wraps it)
         int layout = 0;
@@ -412,6 +436,32 @@ public:
     std::vector<uint8_t> backdropPicture(int width, int height);
     std::function<void(int action)> onGallery;
     std::function<void()> openGallery;   // the main menu's Gallery (null: grey)
+    std::function<void()> openCharMaker;   // charmaker: Extras > Character Maker (null: grey; game/charmaker_page.h)
+    std::function<int()> customChars;        // charmaker: the Character Maker's list (Character Select after the roster)
+    std::function<bool(int)> customUsable;   // (a locked Creature character: not offered)
+    // creator (user 12-22; game/creator_view.h, frontend_creator.cpp): the settings page (screen 100) shows the Character
+    // Creator's page instead of rows; creatorStage: where the host draws the character (canvas units; over the page's fixed
+    // layer, under the focus and the hand); creatorWorld: the blurred picture of the game world behind the parts' cards
+    std::function<CreatorView()> creator;
+    // the pack page: HOTD1's own picture of a part that is Off (pack_page.h hotd1Picture's name after "hotd1:"), or a whole
+    // "scene:" name (game/pack_scene.h); false: none
+    std::function<bool(const std::string& what, int& w, int& h, std::vector<uint8_t>& rgba)> hotd1Picture;
+    std::function<const std::vector<uint8_t>*(int& w, int& h)> creatorWorld;
+    int creatorStage[4] = {0, 0, 0, 0};
+    int creatorUnder = 8;     // (CreatorLayout::under)
+    float creatorFloor = 0;   // the middle of his shadow (units from the top)
+    bool creatorShown() const { return creator && screen_ == 100; }
+    void screenCreator();
+    // the pack's options page (game/pack_page.h, frontend_pack.cpp): as the Character Creator's page, in the settings screen;
+    // creatorStage: the live preview's model
+    std::function<PackView()> packPage;
+    std::function<void(const std::string&)> openPackPage;   // (the host opens a pack's page)
+    bool packShown() const { return packPage && screen_ == 100; }
+    const PackView& packView() const { return pv_; }
+    void screenPack();
+    void showPackPart(int i) { packSelect(i); }
+    void packFollowFocus();   // the pack page: the picture of the row under the pointer / focus
+    void renderHand(std::vector<uint8_t>& canvas);   // (Classic: the hand alone, for over the character)
 
     // screen 19 (ours): the Gallery's Cut-scenes page (game/scene_view.h; "Cut-scenes" at the Gallery's top right): the
     // player cut-scenes in two columns (white 24, the chosen one marked), its line, Players (1-4) / Models (Arcade, PC)
@@ -430,6 +480,10 @@ public:
         // there); onScenes(-(1000 + 100 r + k)): role r played by actor k
         std::vector<std::string> castChoices;
         std::vector<int> castNow;
+        // fe2 (user 2026-12-22: "in the cutscene for hotd2 gallery only include the hotd2-hotd1 recap"): the HOTD2
+        // section's page: the rows are the On HOTD2 scene mods (game/scene_backdrop.h), played full screen by Play
+        // (no players / models / actors: a mod's scene is its own)
+        bool mods = false;
     };
     std::function<ScenesText()> scenesText;
     std::function<void(int action)> onScenes;   // null: the Gallery has no Cut-scenes button
@@ -496,14 +550,22 @@ public:
     void screenPcMode();
     // 0x5CE4E4: player 1 Rogan, player 2 No Player (0..6, table 0x5CE348); [2] / [3]: ours, players 3 / 4 (4P)
     int pcChars[4] = {1, 0, 0, 0};
-    static std::vector<std::string> pcExtraNotes(int ch);
+    static std::vector<std::string> pcExtraNotes(int ch, int seat = 0);   // (rigchars: the seat a mod character plays for)
     // pmfix2 (docs/pcmode.md "Extra Characters"): the extras' own portraits (made from their models at first launch,
     // game/pm_portraits.cpp) as sprites 0x700 + ch (the pick screen's, the PC's 0xED..0xF2 size) / 0x740 + ch (the
     // small picture, 0xF3..0xF8's); pcPortraitId: that one when made, else none (pmpick, user 2026-10-30: never the
     // picture of the PC character it plays as); pcPortraitsChanged: the pick / High Scores built again with the new ones
     static constexpr int kPmPortraitBig = 0x700, kPmPortraitSmall = 0x740;
+    // charmaker: the custom characters' pictures (0x6000 / 0x6200 + the library index: 384 each; rigfix: past the PC sprites and
+    // inside the widgets' 16-bit image ids)
+    static constexpr int kCustomPortraitBig = 0x6000, kCustomPortraitSmall = 0x6200;
+    static int portraitImageId(int ch, bool small)
+    {
+        if (ch >= 60 && ch < 60 + 384) return (small ? kCustomPortraitSmall : kCustomPortraitBig) + ch - 60;
+        return (small ? kPmPortraitSmall : kPmPortraitBig) + ch;
+    }
     void setPcPortrait(int ch, bool small, int w, int h, std::vector<uint8_t> rgba);
-    int pcPortraitId(int ch, bool small) const;
+    int pcPortraitId(int ch, bool small, int seat = 0) const;   // (rigchars: a mod character's base for that seat)
     void pcPortraitsChanged();
     const assets::PcSprites& sprites() const { return spr_; }
     void pcNameText(Widget* name, int ch, int room);   // pmextra: the name between the arrows (Classic)   // pmextra: an extra character's pick-screen lines (7..19)
@@ -530,6 +592,14 @@ public:
     // the portrait and the name between the arrows (no ratings / Ready / CPU: the arcade's rules), Start, Default
     // Characters, Exit. onCharSelectStart(defaults): the picks in pcChars[0..charSelPlayers) (defaults: none)
     void charSelectOpen(int players);
+    void charSelectTab(int tab) { csSetTab(tab); }   // charsel5 (testing: HOTD_MENU_CHARSEL's 6th field): a tab (game/charsel_tabs.h)
+    bool charSelectShown() const { return screen_ == 16 && (charSel || csPickMode()); }   // the grid (PC Mode's picker too)
+    int charSelectSeat() const { return csSeat_; }   // the seat that picks now
+    void charSelectTurn(int seat) { csSeatPick(seat); if (sc_ > 1 && !handShown_) csFocusCell(csFocus_); }   // that seat picks now, from its own pick
+    // (testing, charsel_pads_test.cpp) the middle of the n-th shown cell of the grid, its character (-1: none); n < 0: Start, 0
+    int charSelectSpot(int n, int& x, int& y) const;
+    int handX() const { return px_; }
+    int handY() const { return py_; }
     bool charSel = false;
     int charSelPlayers = 1;
     std::function<void(bool)> onCharSelectStart;
@@ -606,10 +676,11 @@ public:
         bool autoReload = false;
         int continues = 5;   // PC Mode's Continues 0-9 (THOTD.EXE 0xD5B1E0; its handler 0x421564: +1, past 9 -> 0)
     } options;
-    // the Remake menu's blood (its splatter, the panel's red bottom, the handprints, the focus bars) in the Blood Color
-    // setting's colour: -1 from options.blood (red, green, blue, purple, yellow), else 0xRRGGBB (the custom colour / a
-    // texture pack's [recolour] blood)
+    // the Remake menu's blood (its splatter, the panel's red bottom, the handprints, the focus bars) in the Menu Color
+    // setting's color (its own since 2026-12-23, no longer the Blood Color's): menuColor 0 red, 1 green, 2 blue, 3 purple,
+    // 4 yellow; bloodRgb 0xRRGGBB: the custom one (-1: none)
     int bloodRgb = -1;
+    int menuColor = 0;
     // blood2: the splatter's pattern (launcher.ini menublood; 0 the first one, the same for everyone). A click on the
     // backdrop (outside the panel and the buttons), a pad's right stick (R3) or the B key: newSplatter() (a new one,
     // cross-faded); onSplatSeed: save it
@@ -652,12 +723,22 @@ public:
         std::function<void(const std::string&)> pick;   // remakefix: sets that value at once (null: the click steps to it)
         bool raw = false;   // lang: its name is translated already (a line of a wrapped message)
         bool info = false;  // totdex: a value only shown (the typing statistics): the Remake style draws no chevron
+        bool keepName = false;   // songpick: a long value is cut before the name is (the song rows: "Chapter 1" .. "4")
+        // modpage2 (user 2026-12-17: "I didnt even know it was a description"): a block of body text, not a menu row: name is
+        // its lines (split at \n; at most 2 per row, raw), drawn small, in sentence case and muted beside a quote bar, never
+        // selectable (click null); help is the whole text. 1 + (the block goes on in the next row) + 2 * (it goes on from the row before)
+        int note = 0;
         // optui: the current value's index in choices (-1: none of them; null: the one equal to value()), and setting
         // choices[k] at once (null: pick / the click's steps)
         std::function<int()> choiceNow;
         std::function<void(int)> pickAt;
         // padfix: choice k is not available now (grey in the list, not picked; Button Style without icons for the pad)
         std::function<bool(int)> choiceOff;
+        // songtabs (user 2026-12-26: "put them in sepereate game tabs"): a long list in tabs: their names, the tab of
+        // choice k (-1: in every one); choiceHelp: choice k's own help line
+        std::vector<std::string> choiceTabs;
+        std::function<int(int)> choiceTab;
+        std::function<std::string(int)> choiceHelp;
         // optui (user 2026-10-26 "show the crosshair options so players know what it looks like"): the crosshair rows:
         // the sight's picture for choice k (-1: the settings now) of seat 0-3 in a window wh pixels high. The page draws
         // a live preview beside these rows (every player's crosshair on a picture of the game) and the dropdown's
@@ -680,6 +761,26 @@ public:
         // (non-empty: the pictures shown as one that flips between the choices each second and a close-up of each, the
         // same spot where they differ most, 4x with nearest pixels, each with its look-for line)
         std::vector<std::string> previewLook;
+        // modsui (user 2026-12-20: "the mod pages look horrible and confusing"): the Mods page as a list and a detail panel
+        // (Frontend::modsSplit). col 0: the list (a mod's row: id its mod, tag its kind, flag a warning: "!", "2 conflicts");
+        // col 1: the selected mod's panel (card: its picture and texts; the rest its controls). pair 1 / 2: drawn side by
+        // side with the next / previous row (Move Up | Move Down)
+        struct Card {
+            std::string title, byline, about, changes, picture;   // picture: a PNG ("": the game's logo as a placeholder)
+            std::vector<std::string> warnings;                     // (red lines: problems, conflicts, a missing mod)
+        };
+        int col = 0, pair = 0;
+        std::string id, tag, flag;
+        std::shared_ptr<const Card> card;
+        // setsplit (user 2026-12-20: "clean up the general menu settings UI like the mod UI"): the group this row is in (a small
+        // header over the list's rows where it changes; "": none)
+        std::string section;
+        // maker2 (user 12-22 on the Character Maker: "want visual pickers"): the row's list opens as a grid of pictures
+        // (gridThumb: choice k's RGBA picture, w x h; null: not made yet) or of colored squares (gridColor: choice k's
+        // 0xRRGGBB, -1: the model's own) instead of text lines; both styles; the Character Creator's data (charmaker_view.cpp) takes them
+        std::function<const std::vector<uint8_t>*(int choice, int& w, int& h)> gridThumb;
+        std::function<int(int choice)> gridColor;
+        bool grid() const { return gridThumb || gridColor; }
     };
     // fix28: the preview pictures' maker's progress (a new number: a picture finished, the pages draw them again)
     std::function<int()> previewGen;
@@ -724,6 +825,13 @@ public:
     std::string extrasTitle = "More Options";   // the page's title (ours: "Steam" for the Steam pictures)
     std::function<void()> extrasExit;            // Exit / Escape; null: back to Options
     void screenExtras();
+    // modsui (frontend_mods.cpp): the Mods category page as a list and a detail panel, when its rows have a panel (Extra::col 1);
+    // modsSel: the selected mod's id (the host builds the panel of it: menu_pages.h menuModRows' sel). A new selection or any
+    // action there: the rows again from the host (onTab), then the page
+    std::string modsSel;
+    bool modsSplit() const;
+    // setsplit: the row (its name) the next settings page shows on its panel (--frontend-shot: HOTD_FE_SEL); used once
+    std::string setSelName;
     // rows a page (title at 0x14, the tab strip at 0x3A, rows from 0x5C every 0x1A, Exit at 0x19A with the PC's page
     // arrows 0xD8 / 0xD9 beside it, the help lines from 0x1BC: all inside 640 x 480)
     static constexpr int kExtrasPerPage = 12;
@@ -759,6 +867,11 @@ public:
     void activate();
 
     int screen() const { return screen_; }
+    // mobile (docs/mobile.md "Menu zoom"): which page this is (a rebuild of the same page: the same text) and the
+    // vertical span and the median row pitch (menu units) of the page's tappable rows: the phone's zoom is set by the height, the view starts on the span; false: none
+    std::string pageSig() const { return std::to_string(screen_) + "/" + remakeKey_; }
+    bool fitSpan(int& y0, int& y1) const;   // the page's content from its logo / panel top to the panel's foot; false: no panel
+    bool tapSpan(int& y0, int& y1, int& medianH, int& topAll) const;   // (topAll: the top of the highest tappable widget of any kind)
 
     // ---- the PC's secret codes (THOTD.EXE frontend_input 0x41DA18; docs/teaser_status/pc_cheats.md; tip: RUNESA) ----
     // Ctrl held + SKIDMARX toggles the debug flag 0x5CD374 (main menu: Cheat, Edit Char Stats under Quit; 10 s idle
@@ -820,7 +933,7 @@ private:
     float menuFade_ = 0.0f;
     float fadeLin_ = 0.0f;       // remakefix: the idle fade before its easing (0 .. 1)
     uint32_t fadeLastMs_ = 0;    // remakefix: the last update (the fade's step)
-    uint32_t lastInputMs_ = 0;
+    uint32_t idleMs_ = 0;   // (the main menu shown without an input)
     bool fadeReset_ = true;
     std::vector<RemakeLayers::Part> hov_;   // the GPU menu: the focus / hover / help parts
     // menuperf: the parts drawn on this page so far (a widget lit, a help line), kept while the static layer stays: a
@@ -853,6 +966,15 @@ private:
     std::function<bool(int)> rScroll_; // a settings page's rows scrolled by dir (false: at the end)
     void remakeMainMenu();
     void remakeQuit();
+    // a two-choice question on a small panel (Quit; Reset to Defaults)
+  public:
+    struct Confirm {
+        std::string title, yes, no, yesHelp, noHelp;
+        int screen = 21;   // the screen number (Reset to Defaults keeps its settings page's 100)
+        std::function<void()> onYes, onNo;
+    };
+    void remakeConfirm(const Confirm& c);
+  private:
     void remakePlayers();              // playerpick: screen 22's Remake layout
     std::string pickMode_;             // playerpick: the game the choice is for ("Arcade", "Chapter 2" ...)
     std::function<void()> pickGo_, pickBack_;
@@ -861,8 +983,9 @@ private:
     std::string pickSeatText(int p) const;   // "Player 2: Human" / "Player 2: CPU Normal"
     // a settings page: the tabs (current: its index in the strip, -1 none: `title` on a single tab), the rows, Back
     void remakeSettings(const std::string& title, std::vector<Extra>* rows, int current, std::function<void()> back);
+    void remakeTabStrip(const std::string& title, int current, int px, int pw, int tabY);   // (modsui: shared with the Mods page)
     void remakeTab(int i);             // a tab of the strip ("Game" = Options, then the categories)
-    void remakePrompts(Widget* root, bool tabsKeys, std::function<void()> back);
+    void remakePrompts(Widget* root, bool tabsKeys, std::function<void()> back, bool turns = false);   // (turns: a model the player rotates)
     void remakeNav(FrontendInput& in, uint32_t nowMs);   // Up / Down focus, Left / Right values, Q / E tabs (remakefix: a click
                                                           // closing the dropdown is used up: in.press cleared)
     // remakefix: the settings row whose dropdown is open (its index in the rows; -1 none) on the page ddKey_, the list's
@@ -876,9 +999,17 @@ private:
     // optui: the open list's rows (its row's art: the values' icons) and its first value shown (a long list scrolls)
     std::vector<Extra>* ddRows_ = nullptr;
     int ddScroll_ = 0;
+    // songtabs: the open list's tab (either style; set to the current value's when the list opens), the choices it shows
+    int listTab_ = 0;
+    std::vector<int> listShown(const Extra& e, int tab) const;
+    void listTabTo(int tab);     // (the open list's; the page again)
+    void listTabStep(int dir);   // Left / Right, Q / E, a pad's shoulder buttons
+    void drawRDropTab(Widget& w);
+    // v150fix (the dropdown back): opened from the panel's value box (drawn under it there), not the list's row
     // optui: the Classic style's dropdown (a right-click on a row of screen 100): the row (-1 none) on the page cdKey_,
     // its first value shown, the rows' rectangles on the page (640 x 480) with their index in extras
     int cdRow_ = -1, cdScroll_ = 0;
+    void cChevron(int cx, int cy, int r, uint32_t rgb);
     // galact: the Classic Cut-scenes page's Actors dropdown: the role whose list is open (-1 none), its first actor shown
     int castCd_ = -1, castCdScroll_ = 0;
     int reListHide_[4] = {};   // galact: the Remake Cut-scenes list's rows under the open Actors list (not drawn)
@@ -950,6 +1081,58 @@ private:
     bool cdOpen() const { return cdRow_ >= 0 && sc_ == 1 && screen_ == 100 && cdKey_ == extrasTitle; }
     void cdClose();
     void pickChoice(std::vector<Extra>& rows, int i, int k);   // optui: a list's value k picked (both styles)
+    // creator (frontend_creator.cpp)
+    CreatorView cv_;
+    CreatorLayout cl_;
+    std::string creatorKey_, creatorNow_;
+    int creatorListScroll_ = 0, creatorPart_ = -1, creatorScroll_ = -1, creatorCols_ = 1, creatorVis_ = 1;
+    Widget* creatorName_ = nullptr;
+    bool creatorAsked_ = false;
+    void creatorText(const std::string& s, float x, float y, float h, uint32_t rgb, int align, float room, bool raw = false, int fx = -1);
+    void creatorRect(float x, float y, float w, float h, uint32_t rgb, float a0, float a1);
+    void creatorFrame(float x, float y, float w, float h, float t, uint32_t rgb, float a);
+    void creatorPicture(const std::vector<uint8_t>& px, int pw, int ph, float x, float y, float w, float h, float zoom);
+    void creatorPlay(float x, float y, float s, bool lit);
+    void creatorSelect(int i);
+    bool creatorFocus(void (Frontend::*draw)(Widget&), int id);
+    void creatorBarStep(int k, int dir, bool wrap);
+    bool creatorNavKey(int dx, int dy);
+    void creatorWheel(int notches);
+    void creatorCue();
+    bool creatorClassicKeys(const FrontendInput& in, uint32_t nowMs);
+    void creatorFollowHover();
+    bool hitNever(Widget& w, int x, int y);
+    void drawCreatorNone(Widget& w);
+    void drawCreatorGround(Widget& w);
+    void drawCreatorPart(Widget& w);
+    void drawCreatorPhoto(Widget& w);
+    void drawCreatorSquare(Widget& w);
+    void drawCreatorLine(Widget& w);
+    void drawCreatorChip(Widget& w);
+    void drawCreatorLabel(Widget& w);
+    void drawCreatorCaption(Widget& w);
+    void drawCreatorBarBox(Widget& w);
+    void drawCreatorBar(Widget& w);
+    void drawCreatorButton(Widget& w);
+    PackView pv_;
+    int packListScroll_ = 0, packShownPart_ = -1;
+    Widget* packMark_ = nullptr;   // the pack page's Player Blood marks (null: not on this page)
+    void packSelect(int i);
+    void drawPackGround(Widget& w);
+    void drawPackLine(Widget& w);
+    void drawPackRowLabel(Widget& w);
+    void drawPackMark(Widget& w);
+    static constexpr int kPackMarkSteps = 36;   // (Normal: a new color about 7 times a second)
+    int packMarkStep() const;
+public:
+    float packRainbowPhase = -1.0f;   // the example creature's rainbow now, 0..1 (the host; -1: none): the marks go with it
+private:
+    std::string packMarkValue() const;
+    void drawPackPicture(Widget& w);
+public:
+    // maker2: the page's pictures changed (a grid's new thumbnails): the settings page built again (either style)
+    void extrasRefresh();
+private:
     // optui: the crosshair rows' pictures (the dropdowns' icons): the rows of the page shown (their art), the page's
     // art rows' values (the pictures' key), the sights' pictures kept by key; the sample game picture (the Firing
     // Range's ground: previewStills' first that reads, else the hall 0xD1 in its own colours)
@@ -994,8 +1177,8 @@ private:
     bool rPadGlyph(const std::string& key, float cx, float cy, float r);
     std::vector<std::string> padIconsOf(const std::string& key) const;   // each part's icon ("L1/R1"), none: empty
     bool ringKey(const std::string& key) const;   // a pad key drawn in a ring (one letter / a shape)
-    bool navHeld_[4] = {};
-    uint32_t navNext_[4] = {};
+    NavRepeat nav_[4];                 // navfix: the held arrows' repeat (nav_repeat.h: held time capped per frame)
+    uint32_t navLastMs_ = 0;           // navfix: remakeNav's last clock
     uint32_t nowMs_ = 0;               // update()'s clock (the background's slow pan)
     // the drawing (frontend_remake.cpp)
     void remakeRender();
@@ -1036,16 +1219,68 @@ private:
     void drawRStrip(Widget& w);       // the main menu's items
     void drawRTab(Widget& w);
     void drawRRow(Widget& w);
+    void drawRNote(Widget& w);   // modpage2: a body-text block on a Remake settings page (see Extra::note)
     void drawRPrompt(Widget& w);
     void drawRPanel(Widget& w);       // the root: background + torn panel (w.user: 0 main menu, 1 settings, 2 question)
     void drawRLabel(Widget& w);       // a heading / title / help text (w.user: colour, w.h: size)
     void drawRArrow(Widget& w);       // the settings rows' scroll arrows (w.user: 0 up, 1 down)
+    // modsui (frontend_mods.cpp): the Mods page in both styles; its list / panel scroll (rows), the Remake columns' border (x)
+    void modsPage();
+    void remakeMods();
+    void classicMods();
+    void modsRefresh();                 // the rows again from the host, the page again (focus kept)
+    void modsSelect(const std::string& id);
+    void modsFollowFocus();             // Remake, keys / pad: the focused list row is the selected one
+    void modsFocusSide(int side);       // Remake: the focus onto the list's selected row (0) / the panel's first control (1)
+    void drawRModItem(Widget& w);
+    void drawRModCard(Widget& w);
+    void drawRModRule(Widget& w);
+    void drawCModItem(Widget& w);
+    void drawCModCard(Widget& w);
+    void drawCModRow(Widget& w);
+    void drawCModBtn(Widget& w);
+    const PreviewPic* modsPicture(const std::string& file);
+    float rNoteWidth(const std::string& s, float size);                              // the note font's (drawRNote) width
+    void rNoteText(const std::string& s, float x, float y, float size, uint32_t rgb);   // a line of it, size: its capitals
+    int cScaledWidth(const std::string& s, float capPx);                             // Classic: the row font scaled
+    void cScaledText(const std::string& s, int x, int y, float capPx, uint32_t rgb);
+    float cScaledEm(float capPx, const render::TtfText* tf, float* baseline = nullptr) const;   // the language's font as high as the row font at capPx
+public:
+    static std::vector<std::string> modsWrap(const std::string& s, float maxW, const std::function<float(const std::string&)>& width, int maxLines);
+private:
+    int modsListScroll_ = 0, modsPaneScroll_ = 0, rSplitX_ = 0;
+    // setsplit (frontend_settings.cpp): the Options tabs and their sub-pages as a list and a panel, both styles: the list (left) a
+    // line per setting (its name and value) under its group's header; the panel (right) of the selected one (the row under the
+    // focus / the pointer): its name, its value's controls (the choices, a bar, On / Off, the action), its comparison pictures
+    // and its description. The rows' keys and clicks as before (remakeRowInput; Classic: a click steps, a right-click the list)
+    bool setSplit(const std::string& title, int current) const;
+    void remakeSetSplit(const std::string& title, std::vector<Extra>* rows, int current, std::function<void()> back);
+    void classicSetSplit(Widget* root);
+    void classicDropdown();              // optui: the Classic style's open dropdown (cdRow_; its row in cRows_)
+    void setFollow();                    // the selection follows the focus / the pointer (a list row under it: its panel)
+    void remakeRowInput(Widget* w, std::vector<Extra>* rows, int i, int screen);
+    void remakeDropdown(std::vector<Extra>* rows, int rx, int ry, int rw, int rowH, int dTop, int dBot, int screen);
+    int setFirstRow(const std::vector<Extra>& rows) const;   // the first row that can be selected (-1: none)
+    void drawRSetHead(Widget& w);
+    void drawRSetRow(Widget& w);
+    void drawRSetText(Widget& w);        // the panel's name (user 0) / description lines (1) / reason (2)
+    void drawRSetChip(Widget& w);        // a choice / an action on the panel (user 1: the current one, 2: grey)
+    void drawCSetHead(Widget& w);
+    void drawCSetRow(Widget& w);
+    void drawCSetText(Widget& w);
+    void drawCSetChip(Widget& w);
+    void drawCSetPreview(Widget& w);
+    std::vector<Extra>* setRows_ = nullptr;   // the page's rows (the panel's)
+    int setSel_ = -1, cSetScroll_ = 0;        // the selected row, the Classic list's first line
+    std::string setSelKey_;                   // the page the selection is of (another page: its first row)
     void drawRDrop(Widget& w);        // remakefix: a dropdown's panel
     void drawRDropItem(Widget& w);    // remakefix: a dropdown's value (w.user 1: the current one)
     mutable std::map<int, std::vector<uint8_t>> glyphCache_;   // the font's glyphs as images
     const std::vector<uint8_t>& glyphImage(int g) const;
     std::vector<uint8_t> logo_, hall_;   // the logo alone (0xD4), the hall (0xD1): the Remake screens' art
     int logoW_ = 0, logoH_ = 0;
+    uint64_t logoFor_ = ~0ull;   // (loadLogo: the mods generation the logo was read at)
+    void loadLogo();
     // logo2: the "ReWrithe" wordmark on the logo (our own art: data\ui\rewrithe_wordmark.png, 3x; wordmarkFile is set
     // by main.cpp; missing: nothing drawn), loaded with the logo
     std::vector<uint8_t> word_;
@@ -1053,6 +1288,7 @@ private:
 
 public:
     static std::string wordmarkFile;
+    bool wordmarkShown = true;   // (Video > ReWrithe Logo; main.cpp)
     static std::string promptIconDir;   // padglyphs: data/ui/prompts (main.cpp; empty / missing files: drawn glyphs)
     // padglyphs: Options > Controls > Button Prompts (LaunchConfig::padPrompts: 0 Auto, 1 Xbox, 2 PlayStation,
     // 3 Nintendo, 4 Steam, 5 Keyboard); the host sets it every frame
@@ -1109,6 +1345,7 @@ private:
     void freeTree();
     static void setRect(Widget* w, int x, int y, int ww, int hh);
     void setLabel(Widget* w, int id, uint32_t flags);
+    void pcFitStat(Widget* l, int labelId, const std::string& value, int width);   // (frontend_pcmode.cpp)
     void setText(Widget* w, const std::string& s, uint32_t flags);
     void setImage(Widget* w, int id, int idHover, uint32_t flags);
     void setHandlers(Widget* w, std::function<void(Widget&)> act, bool (Frontend::*hit)(Widget&, int, int));
@@ -1139,6 +1376,38 @@ private:
     void pcModePanel4(Widget* cell, int p);  // ours: a quarter panel (4P)
     void drawHalfImage(Widget& w);           // ours: the sprite at half size (2 x 2 averaged), centred in the widget
     void drawFrame(Widget& w);               // ours: a 2-pixel frame in the colour w.user (0xRRGGBB)
+    // charsel5 (frontend_charsel.cpp): Character Select as franchise tabs (game/charsel_tabs.h) and a portrait grid
+    int csTab_ = 0, csScroll_ = 0, csSeat_ = 0, csFocus_ = -1, csCols_ = 6;   // the tab, its first row shown, the seat
+    Widget* csStart_ = nullptr;                                               // that picks now, the focused character
+    // v150fix (B4, user: "the pc mode still painfully selects through each character"): PC Mode's tombstones open the
+    // same tabs + grid + preview for one seat (a click on its portrait / name); the pick goes back to the tombstones,
+    // whose ratings / Ready / CPU stay PC Mode's own. -1: the tombstones
+    int pcPick_ = -1;
+    bool csPickMode() const { return pcPick_ >= 0 && !charSel; }
+    void pcPickClose();                                   // (Exit / Escape: back to the tombstones, the pick unchanged)
+    void pcRatingRows(Widget* panel, int ch, int step);   // Classic: 0x420080's five ratings of ch, a row each step
+    void remakeRatingRows(int x, int y, int w, int ch, int step);   // Remake: the same
+    std::vector<int> csOrder() const;              // every character the select offers (the roster, the usable list entries)
+    std::vector<int> csTabList(int tab) const;     // a tab's characters, in that order
+    std::vector<int> csTabsShown() const;          // the tabs with characters
+    void csShow(int ch);                           // ch focused, its tab and row shown (the screen not built)
+    bool csReveal_ = false;
+    void csRevealFocus(const std::vector<int>& l, int cols);
+    void csSetTab(int tab);
+    void csTabStep(int dir);                       // Q / E (LB / RB): the tab after / before
+    void csScrollBy(int rows);                     // the wheel / the arrows under the grid
+    void csScrollBar(Widget* parent, int x, int y, int w, int h, int rows);   // fe2: the grid's scroll bar (drag / click the track)
+    void csPick(int ch);                           // a cell: the seat that picks now takes it, the next seat picks
+    void csSeatPick(int seat);                     // a seat's chip: that seat picks
+    void csFollowHover();                          // update()'s end: the hand on another cell focuses it
+    void csFocusCell(int ch);                      // Remake: the keys' focus on ch's cell
+    bool csNavKey(int dx, int dy);                 // Remake: an arrow on a cell (false: the page's own)
+    void classicCharSel();
+    void remakeCharSel();
+    void drawFitImage(Widget& w);                  // a sprite fitted (box-averaged) in the widget (Classic)
+    void drawCsCell(Widget& w);                    // a grid cell (Classic)
+    void drawRCsCell(Widget& w);                   // a grid cell (Remake)
+    void drawRCsSeat(Widget& w);                   // a seat's chip (Remake)
     void pcModeStep(int p, int dir);         // the arrows' step (0x425B5C / 0x425BAC)
     void pcModeRankColumns(Widget* root, const std::vector<RankRow>& rows);   // screen 9's four columns (frontend_pcmode.cpp)
     void measure(const std::string& s, uint32_t flags, int& w, int& h) const;   // 0x427F64 (of the translation)
@@ -1153,7 +1422,8 @@ private:
     mutable std::map<uint32_t, uint32_t> fontColour_;
     static std::string pcBytes(const std::string& s);
     void langOverflow(const std::string& s, int x, int tw, int ww, const Widget* w);
-    void drawSmallRaw(const std::string& s, int y, bool dim);   // drawSmall of a text already translated
+    void drawSmallRaw(const std::string& s, int y, bool dim, int left = -1, int dimPct = 40);   // drawSmall of a text already translated (left >= 0: from that x, not centred; dimPct: how bright a dim one is)
+    void drawNote(Widget& w);   // modpage2: a body-text block on a Classic settings page (see Extra::note)
     void drawW(Widget& w);   // lang: w's draw (a raw widget's text not translated again)
     // lang: the text drawing translates (a language on, or the export recording) unless the caller translated it
     // already (rawText_: a text it cut into lines; RawText while it draws them)
@@ -1222,7 +1492,7 @@ private:
     void drawReRule(Widget& w);     // a thin rule in the blood colour fading to the right
     // ours: the Gallery's category column (screens 17 and 19): the categories, the shown one in yellow (`selected`;
     // the Cut-scenes page is the last); clicks go to onGallery(100 + c) / the Cut-scenes page
-    void galleryColumn(Widget* root, const std::vector<std::string>& categories, int selected);
+    void galleryColumn(Widget* root, const std::vector<std::string>& categories, int selected, const GalleryText* g = nullptr);
     void mirrorPage(Widget* root);   // sweep2 (rtl): the page's widgets mirrored left / right, their texts' alignment too
     static constexpr uint32_t kTextYellow = 0x4000000;   // ours: a white-24 text drawn yellow (the chosen item) always
     void drawJukeboxBar(Widget& w);       // ours: the Jukebox's progress bar (w.user: 0-1000)
@@ -1272,6 +1542,7 @@ private:
     void escapeKey();                             // frontend_input 0x41DA18: Escape -> the widget tagged 1
     std::string extrasPageTitle_;
     std::string help_;                    // the help line of the widget under the pointer (set by the hover walk)
+    int hoverExtra_ = -1;                 // makerpolish: the settings row (Widget::extra) under the pointer / focus (-1 none)
     bool galleryMirror_ = false;       // sweep2: the Classic Gallery page mirrored (a right-to-left language)
     mutable int galleryRectM_[4] = {};
     bool galleryFull_ = false, galleryInfo_ = true;   // gallery3: the Gallery page's last build (full view, info)
@@ -1287,6 +1558,7 @@ private:
     int spacing_ = 32;                    // 0x5CE8D8 (THOTD.EXE data: 32)
     bool debugItems_ = false;             // 0x5CD374 (the debug menu's Cheat / Edit Char Stats / Creature Test)
     int mainGroup_ = 0;                   // ours (menu2): the main menu shown (kGroup*: 0 the top, 1 More Modes ...)
+    int survivalChapter_ = 1;             // survmenu: the Survival chapter page shown (kGroupSurvivalChapter): 1-4, 0 the Custom tab
     bool creatureItem_ = false;           // 0x5CE898 (Creature Test)
     char codeBuf_[9] = "00000000";        // 0x5CE89C (reset from 0x5A1198 while Ctrl is up)
     int cheatStage_ = 0, cheatScene_ = 0; // 0xD5B350 / 0xD5B354

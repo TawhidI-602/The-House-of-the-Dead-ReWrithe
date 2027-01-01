@@ -50,62 +50,77 @@ void composeInto(const uint8_t* tileRam, const uint8_t* charRam, const uint8_t* 
         const uint32_t map = uint32_t(layer) * 0x2000, mask = layer < 2 ? 0xC000u : 0xD000u;
         const bool window = layer & 1;
         const uint8_t* const sideLayer = side ? side + uint32_t(layer) * 4096 : nullptr;
+        const int hs9 = hs & 0x1FF;
+        // perf (2026-12-17, the cell row's cells once for its 8 lines, and only the drawn cells visited): the layer's
+        // cells of a row of 8 lines are the same for all of them (only the tile's line differs), so they are looked up
+        // when the row changes, and a line visits just the cells that draw (its output (-1: not drawn), the tile's
+        // first word and the palette's first word); the pixel loop runs over a cell's own 8 pixels (a screen pixel is
+        // one tile pixel, so the order between cells does not matter, only the layers' order does). The same pixels
+        // as the loop over every cell of every line (tests/unit/test_perf_compose.cpp keeps that one and compares)
+        struct ActiveCell { int cell, to; uint32_t tile32, pal16; };
+        ActiveCell act[64];
+        int nAct = 0, curRow = -1;
         for (int sy = 0; sy < kHeight; ++sy) {
             const int ty = (sy + (vs & 0x1FF)) & 511;
-            const uint32_t maskLine = mask + uint32_t(sy) * 8;
-            const uint32_t cellRow = uint32_t(ty >> 3) * 64, charRow = uint32_t(ty & 7) * 4;
-            const size_t lineAt = size_t(sy) * kWidth * 4;
-            // the line's 64 cells once: their output (-1: not drawn), palette and the tile's line (pixels 0-3, 4-7)
-            struct CellLine { int to; uint32_t colour; uint16_t words[2]; };
-            CellLine cl[64];
-            bool lineAny = false;
-            for (uint32_t c = 0; c < 64; ++c) {
-                const uint32_t ci = cellRow + c;
-                const uint16_t cell = rd16(tileRam, map + ci * 2);
-                CellLine& e = cl[c];
-                e.to = -1;
-                if ((cell & 0x8000) == pri) {
-                    if (!sideLayer)
-                        e.to = 0;
-                    else if (want >= 0)
-                        e.to = sideLayer[ci] == want ? 0 : -1;
-                    else
-                        e.to = sideLayer[ci] < count ? int(sideLayer[ci]) : -1;
-                }
-                if (e.to >= 0) {
-                    const uint32_t tile = cell & 0x3FFF;
-                    e.colour = (cell >> 7) & 0xFF;
-                    e.words[0] = rd16(charRam, tile * 32 + charRow);
-                    e.words[1] = rd16(charRam, tile * 32 + charRow + 2);
-                    if ((e.words[0] | e.words[1]) == 0)
-                        e.to = -1;   // (all pen 0: nothing)
-                }
-                lineAny |= e.to >= 0;
-            }
-            if (!lineAny)
-                continue;
-            for (int cx = 0; cx < 64; ++cx) {
-                // the mask is per screen cell column (64 bits a line)
-                const int scx = cx;
-                if (scx * 8 >= kWidth)
-                    break;
-                const bool bit = (rd16(tileRam, maskLine + uint32_t(scx >> 4) * 2) >> (15 - (scx & 15))) & 1;
-                if (bit != window)
-                    continue;
-                const int tx0 = (scx * 8 + (hs & 0x1FF)) & 511;
-                if (cl[tx0 >> 3].to < 0 && cl[((tx0 + 7) & 511) >> 3].to < 0)
-                    continue;   // (the one or two cells under these 8 pixels draw nothing)
-                for (int k = 0; k < 8; ++k) {
-                    const int sx = scx * 8 + k;
-                    const int tx = (sx + (hs & 0x1FF)) & 511;
-                    const CellLine& e = cl[tx >> 3];
-                    if (e.to < 0)
+            if ((ty >> 3) != curRow) {
+                curRow = ty >> 3;
+                nAct = 0;
+                const uint32_t cellRow = uint32_t(curRow) * 64;
+                for (uint32_t c = 0; c < 64; ++c) {
+                    const uint32_t ci = cellRow + c;
+                    const uint16_t cell = rd16(tileRam, map + ci * 2);
+                    if ((cell & 0x8000) != pri)
                         continue;
-                    const uint16_t w = e.words[(tx & 7) >> 2];
-                    const uint32_t c = (w >> (12 - 4 * (tx & 3))) & 15;
+                    int to;
+                    if (!sideLayer)
+                        to = 0;
+                    else if (want >= 0)
+                        to = sideLayer[ci] == want ? 0 : -1;
+                    else
+                        to = sideLayer[ci] < count ? int(sideLayer[ci]) : -1;
+                    if (to < 0)
+                        continue;
+                    // (a tile of all pen 0 draws nothing on any line: left out of the row's list)
+                    const uint8_t* const tp = charRam + uint32_t(cell & 0x3FFF) * 32;
+                    uint64_t t4[4];
+                    std::memcpy(t4, tp, 32);
+                    if ((t4[0] | t4[1] | t4[2] | t4[3]) == 0)
+                        continue;
+                    act[nAct++] = {int(c), to, uint32_t(cell & 0x3FFF) * 32, uint32_t((cell >> 7) & 0xFF) * 16};
+                }
+            }
+            if (!nAct)
+                continue;
+            const uint32_t charRow = uint32_t(ty & 7) * 4;
+            const size_t lineAt = size_t(sy) * kWidth * 4;
+            // the mask is per screen cell column (64 bits a line)
+            const uint32_t maskLine = mask + uint32_t(sy) * 8;
+            const uint16_t mw[4] = {rd16(tileRam, maskLine), rd16(tileRam, maskLine + 2), rd16(tileRam, maskLine + 4),
+                                    rd16(tileRam, maskLine + 6)};
+            for (int a = 0; a < nAct; ++a) {
+                const ActiveCell& e = act[a];
+                // (the window's mask first: a cell's 8 pixels fall in one or two screen cells, and when neither shows this
+                // layer the tile's words need not be read)
+                const int sx0 = (e.cell * 8 - hs9) & 511, scx0 = sx0 >> 3;
+                const auto shows = [&](int scx) { return scx < kWidth / 8 && bool((mw[scx >> 4] >> (15 - (scx & 15))) & 1) == window; };
+                if (!shows(scx0) && ((sx0 & 7) == 0 || !shows((scx0 + 1) & 63)))
+                    continue;
+                const uint16_t words[2] = {rd16(charRam, e.tile32 + charRow), rd16(charRam, e.tile32 + charRow + 2)};
+                if ((words[0] | words[1]) == 0)
+                    continue;   // (all pen 0: nothing)
+                // the 8 pens of the line (pixel k in bits 31 - 4k .. 28 - 4k): shifted out, the loop ends at the last pen drawn
+                uint32_t pens = uint32_t(words[0]) << 16 | words[1];
+                for (int k = 0; pens; ++k, pens <<= 4) {
+                    const uint32_t c = pens >> 28;
                     if (c == 0)
                         continue;   // pen 0: transparent
-                    const uint16_t col = rd16(palette, (e.colour * 16 + c) * 2);
+                    const int sx = (e.cell * 8 + k - hs9) & 511;
+                    if (sx >= kWidth)
+                        continue;
+                    const int scx = sx >> 3;
+                    if (bool((mw[scx >> 4] >> (15 - (scx & 15))) & 1) != window)
+                        continue;
+                    const uint16_t col = rd16(palette, (e.pal16 + c) * 2);
                     uint8_t* const p = px[e.to] + lineAt + size_t(sx) * 4;
                     p[0] = gm[col & 31];
                     p[1] = gm[col >> 5 & 31];

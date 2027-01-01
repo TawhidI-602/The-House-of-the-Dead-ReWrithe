@@ -1,4 +1,5 @@
 // Boss Mode (THOTD.EXE): see bossmode.h and docs/teaser_status/bossmode.md
+#include "util/save_file.h"
 #include "game/bossmode.h"
 
 #include "game/runtime.h"
@@ -150,16 +151,14 @@ bool BossTimes::load(const std::string& path)
 
 bool BossTimes::save(const std::string& path) const
 {
-    std::ofstream f(path, std::ios::trunc);
-    if (!f)
-        return false;
+    std::ostringstream f;
     for (int m = 0; m < 5; ++m)
         for (const Row& r : rows[m]) {
             std::string n = r.name;
             std::replace(n.begin(), n.end(), ' ', '_');   // (a space in a name is kept as '_')
             f << (m + 2) << ' ' << (n.empty() ? "_" : n) << ' ' << r.ms << '\n';
         }
-    return bool(f);
+    return util::writeSaveFile(path, f.str());
 }
 
 bool BossTimes::isHigh(int mode, int ms) const

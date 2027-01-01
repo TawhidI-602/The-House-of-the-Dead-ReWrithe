@@ -26,13 +26,14 @@ extern "C" {
 
 // sound2 (GitHub #26): the SCSP's hardware behaviour where MAME differs (cmake/scsp_hw.cmake patches MAME's scsp.cpp):
 // 1 FM precision, 2 EG attack, 4 key-rate scaling, 8 timer reload on the prescaler tick, 16 FM interpolation quirk,
-// 32 the sound stack as the 68000 writes it (bossmusic, GitHub #87). All on; HOTD_SCSP_MAME=<bits>
+// 32 the sound stack as the 68000 writes it (bossmusic, GitHub #87), 64 the 68000 waits for its program ROM
+// (Impl::romWaitOf: the songs' tempo). All on; HOTD_SCSP_MAME=<bits>
 // (decimal, or "all") turns those fixes off: MAME's behaviour, for A/B tests
 int hotd_scsp_fix = [] {
     const char* e = std::getenv("HOTD_SCSP_MAME");
     if (!e)
-        return 63;
-    return std::strcmp(e, "all") == 0 ? 0 : 63 & ~std::atoi(e);
+        return 127;
+    return std::strcmp(e, "all") == 0 ? 0 : 127 & ~std::atoi(e);
 }();
 
 // bossmusic (testing, GitHub #87): HOTD_SCSP_SOLO=<the sample's SA, hex>: only the slots playing that sample are heard
@@ -45,12 +46,17 @@ static const bool hotd_stack_mul_env = [] {
     return true;
 }();
 
+// Music Volume (GitHub #120, cmake/scsp_hw.cmake): the gain (16.16) of the slots tagged as the song's; 65536 = untouched
+int hotd_music_gain = 65536;
+bool hotd_slot_music[32] = {};
+extern uint32_t hotd_sc;   // (cmake/scsp_hw.cmake) the chip's sample counter
+
 // Audio > Sound Chip (user 2026-11-09, launcher.ini soundchip=): 0 Accurate (every fix), 1 MAME (none); the test
 // variable HOTD_SCSP_MAME wins when set
 void hotd_scsp_set_chip(int chip)
 {
     if (!std::getenv("HOTD_SCSP_MAME"))
-        hotd_scsp_fix = chip == 1 ? 0 : 63;
+        hotd_scsp_fix = chip == 1 ? 0 : 127;
 }
 
 namespace hotd::audio {
@@ -59,6 +65,13 @@ namespace {
 constexpr uint32_t kRamSize = 0x80000;
 constexpr int kCyclesPerSample = 256;   // 11.2896 MHz / 44100
 constexpr int kSamplesPerMidiByte = 14; // 320 us
+// the songs' tempo (GitHub #26, docs/teaser_status/sound_board.md "The tempo"): the wait of each word the 68000 reads from its
+// program ROM, in quarter cycles. The driver reloads its tempo timer late when a note's work holds the timer's interrupt off;
+// slower code makes that work longer, so a busy passage runs slower, as on the board. One value (about 7 cycles) brings all
+// 15 songs within 1.2 % of recordings of the real board (3.5 % before); per song (0xA01000 + n) the value whose loop is the
+// recording's. The jingles (3, 5) are too short to measure: the common one
+constexpr int kRomWait = 32;
+constexpr int kSongRomWait[15] = {30, 29, 16, kRomWait, 41, kRomWait, 40, 21, 38, 27, 36, 34, 37, 39, 40};
 SoundBoard::Impl* g_board = nullptr;    // Musashi's memory callbacks are plain C functions
 } // namespace
 
@@ -84,6 +97,8 @@ struct SoundBoard::Impl {
     // (testing, HOTD_SCSP_WAIT=<cycles>) wait cycles per 68000 access to the sound RAM / the SCSP's registers
     int waitPerAccess = std::getenv("HOTD_SCSP_WAIT") ? std::atoi(std::getenv("HOTD_SCSP_WAIT")) : 0;
     int waitCycles = 0;
+    std::atomic<int> songRomWait{kRomWait};   // (the last song started: command)
+    int romWaitOf = 0, romWait = 0;           // quarter cycles: a word's now (0: Sound Chip MAME), and those not yet waited
     void tapAccess(uint32_t a)
     {
         if ((timerTap || waitPerAccess) && (a < kRamSize || (a >= 0x100000 && a < 0x101000))) {
@@ -118,6 +133,25 @@ struct SoundBoard::Impl {
         if (keysTap && a >= 0x100600 && a < 0x100700 && stackTaps < 400 && ++stackTaps)
             std::printf("SCSP STACK write %03X = %04X t %.4f pc %06X\n", a & 0xFFF, v, double(samplesRun) / 44100.0,
                         m68k_get_reg(nullptr, M68K_REG_PPC));
+    }
+    // Music Volume (GitHub #120): the sound program (epr-19720.31) keeps one 0x20-byte track record per voice owner in sound
+    // RAM, 0xC40 + 0x20 * n: n 0-9 are the song's tracks (0xC40-0xD60), the effects and voices run on the records from
+    // 0xE80 (measured: every song cue A010xx keys only from 0xC40-0xD60, every effect / voice cue A011xx-A014xx from
+    // 0xEA0). The key-on routine (0x600EEA) holds the owner's record in A0; a slot keyed on there belongs to the song
+    // when that record is a song track. The tag stays until the slot is keyed on again (a released voice keeps fading).
+    bool slotOn[32] = {};
+    void tagMusicKeys(uint32_t a, uint32_t w)
+    {
+        if ((a & 0xFFF) >= 0x400 || ((a & 0x1F) >> 1) != 0 || !(w & 0x1000))   // KYONEX
+            return;
+        const uint32_t rec = m68k_get_reg(nullptr, M68K_REG_A0) & 0xFFFFFF;
+        const bool song = rec >= 0xC40 && rec < 0xE80;
+        for (int s = 0; s < 32; ++s) {
+            const bool on = (scsp->read(s * 0x10) & 0x0800) != 0;
+            if (on && !slotOn[s])
+                hotd_slot_music[s] = song;
+            slotOn[s] = on;
+        }
     }
     void tapKeys(uint32_t a, uint32_t w)
     {
@@ -212,6 +246,7 @@ struct SoundBoard::Impl {
         // perf (2026-10-21): the program ROM (every opcode word) and the RAM straight (the same bytes as read8's)
         if (a - 0x600000u < 0x80000u) {
             const uint32_t o = a - 0x600000u;
+            romWait += romWaitOf;
             if (o + 1 < prog.size())
                 return uint16_t((prog[o] << 8) | prog[o + 1]);
         } else if (a < kRamSize)
@@ -232,6 +267,7 @@ struct SoundBoard::Impl {
         else if (a >= 0x100000 && a < 0x101000) {
             scsp->write((a & 0xFFF) >> 1, (a & 1) ? u16(v) : u16(v << 8), (a & 1) ? 0x00FF : 0xFF00);
             tapKeys(a & ~1u, (a & 1) ? 0u : uint32_t(v) << 8);
+            tagMusicKeys(a & ~1u, (a & 1) ? 0u : uint32_t(v) << 8);
         }
     }
     void write16(uint32_t a, uint16_t v)
@@ -245,6 +281,7 @@ struct SoundBoard::Impl {
         } else if (a >= 0x100000 && a < 0x101000) {
             scsp->write((a & 0xFFF) >> 1, v, 0xFFFF);
             tapKeys(a, v);
+            tagMusicKeys(a, v);
         }
     }
 };
@@ -261,6 +298,7 @@ unsigned int m68k_read_memory_32(unsigned int a)
     if (!g_board) return 0;
     const unsigned e = a & 0xFFFFFEu;   // (read16's even address; a + 2's is e + 2 below the top)
     if (e - 0x600000u < 0x7FFFCu && e - 0x600000u + 3 < g_board->prog.size()) {   // perf: the program ROM straight
+        g_board->romWait += 2 * g_board->romWaitOf;
         const uint8_t* p = g_board->prog.data() + (e - 0x600000u);
         return unsigned(p[0]) << 24 | unsigned(p[1]) << 16 | unsigned(p[2]) << 8 | p[3];
     }
@@ -325,15 +363,21 @@ void SoundBoard::reset()
 {
     Impl& b = *impl_;
     std::fill(b.ram.begin(), b.ram.end(), 0);
+    std::fill(std::begin(b.slotOn), std::end(b.slotOn), false);
+    std::fill(std::begin(hotd_slot_music), std::end(hotd_slot_music), false);
     std::copy(b.prog.begin(), b.prog.begin() + 16, b.ram.begin());   // the 68000's reset vectors
     b.scsp = std::make_unique<scsp_device>(b.mc, "scsp", nullptr, 22'579'200);
     b.scsp->set_ram(b.ram.data(), kRamSize);
     b.scsp->irq_cb().set([&b](offs_t line, u8 state) { b.setIrq(line, state); });
     b.scsp->start();
     b.scsp->reset();
+    hotd_sc = 0;   // (went on from the last board: the same song's timers fell on other samples)
+    b.samplesRun = 0;
     b.irqLines = 0;
     b.heldLines = 0;
     b.cycleDebt = 0;
+    b.romWait = b.romWaitOf = 0;
+    b.songRomWait = kRomWait;
     b.midiWait = 0;
     {
         std::lock_guard<std::mutex> g(b.fifoLock);
@@ -362,6 +406,8 @@ void SoundBoard::command(uint32_t code)
 {
     if (!impl_)
         return;
+    if (code - 0xA01000u < 15u)
+        impl_->songRomWait = kSongRomWait[code - 0xA01000u];
     std::lock_guard<std::mutex> g(impl_->fifoLock);
     impl_->fifo.push_back(uint8_t(code >> 16));
     impl_->fifo.push_back(uint8_t(code >> 8));
@@ -375,7 +421,11 @@ void SoundBoard::render(float* out, int frames, float gain)
         return;
     Impl& b = *impl_;
     float s[2];
+    static const char* const romWaitEnv = std::getenv("HOTD_ROM_WAIT");   // (testing: quarter cycles, every song)
+    const int romWaitNow = romWaitEnv ? std::atoi(romWaitEnv) : (hotd_scsp_fix & 64) ? b.songRomWait.load() : 0;
     for (int i = 0; i < frames; ++i) {
+        // (not in the first second: the program's own start, 0.6 s, stays as long as it was; a sound sent then is not late)
+        b.romWaitOf = b.samplesRun >= 44100 ? romWaitNow : 0;
         // the MIDI input: one byte per 14 samples
         if (b.midiWait > 0)
             --b.midiWait;
@@ -403,6 +453,8 @@ void SoundBoard::render(float* out, int frames, float gain)
             b.cycleDebt = 0;
         b.cycleDebt += b.waitCycles;
         b.waitCycles = 0;
+        b.cycleDebt += b.romWait >> 2;
+        b.romWait &= 3;
         b.scsp->run_timers(1.0 / 44100.0);
         if (b.timerTap) {   // (HOTD_TRACE_TIMERB) timer B's pending bit rising = its overflow
             const bool on = (b.scsp->read(0x420 / 2) & 0x80) != 0;
@@ -439,4 +491,11 @@ void SoundBoard::render(float* out, int frames, float gain)
     }
 }
 
+} // namespace hotd::audio
+
+namespace hotd::audio {
+void SoundBoard::setMusicGain(float g)
+{
+    hotd_music_gain = g >= 0.9999f ? 65536 : g <= 0.0f ? 0 : int(g * 65536.0f + 0.5f);
+}
 } // namespace hotd::audio

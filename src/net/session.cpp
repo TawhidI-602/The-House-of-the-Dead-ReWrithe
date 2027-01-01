@@ -16,6 +16,9 @@ enum Type : uint8_t {
     kHello = 1, kHelloAck = 2, kRefuse = 9,                                   // plain
     kConfirm = 16, kSettings = 17, kReady = 18, kInput = 19, kBye = 20,       // sealed
     kWelcome = 21, kPing = 22, kPong = 23, kLog = 24, kLogAck = 25, kRoster = 26,
+    kCharPresetPack = 28,   // (creator: the same of a pack's parts, longer; older builds drop it)
+    kCharPreset = 27,   // (charmaker: a seat's Character Maker preset; older builds drop it)
+    kCharPresetRig = 29,   // (roster3: a seat's rig mod character)
 };
 // 5-8 (protocol 19, "Same game data"): other arcade ROMs; the host's game reads the 1998 PC files and the joiner has
 // none; the joiner has them and the host has none; both have them but they differ
@@ -126,7 +129,7 @@ std::vector<uint8_t> encodeRoster(const RosterSeat r[4])
         const std::string n = sanitiseName(r[s].name);
         for (size_t i = 0; i < kMaxName; ++i)
             v.push_back(i < n.size() ? uint8_t(n[i]) : 0);
-        v.push_back(r[s].pcChar >= 0 && r[s].pcChar <= kPmCharMax ? uint8_t(r[s].pcChar) : 0xFF);   // (protocol 16; 20: to 19)
+        v.push_back(r[s].pcChar >= 0 && netChar(r[s].pcChar) ? uint8_t(r[s].pcChar) : 0xFF);   // (protocol 16; 20: to 19)
     }
     // the host's Boss Mode (protocol 18); 0x10 + arena: its Survival game (protocol 22)
     v.push_back(r[0].survival >= 1 && r[0].survival <= 16 ? uint8_t(0x10 + r[0].survival - 1)
@@ -156,7 +159,7 @@ bool decodeRoster(const uint8_t* p, size_t n, RosterSeat out[4])
             if (q[3 + i] != 0) return false;
         t[s].name = sanitiseName(std::string(reinterpret_cast<const char*>(q + 3), len));
         const uint8_t ch = q[3 + kMaxName];
-        if (ch > kPmCharMax && ch != 0xFF)
+        if (!netChar(ch) && ch != 0xFF)
             return false;
         t[s].pcChar = ch == 0xFF ? -1 : ch;
     }
@@ -185,6 +188,7 @@ std::vector<uint8_t> encodeSettings(const Settings& s)
     }
     v.push_back(s.sonic);       // Sonic Mode (after the routes)
     v.push_back(s.gameSpeed);   // rate (protocol 6)
+    put16(v, s.shotDamage);     // the host's Shot Damage (protocol 24)
     v.push_back(s.seats);       // 2 / 4 (protocol 7)
     v.push_back(s.pcs);         // 2 / 4, and the receiver's seat (protocol 8)
     v.push_back(uint8_t(s.seat | s.seat2 << 4));   // (protocol 15: the second seat in the high nibble)
@@ -210,11 +214,11 @@ bool decodeSettings(const uint8_t* p, size_t n, Settings& s)
     // protocol 7: 2 version, 14 bytes, 2 hashEvery, 4 joinFrame, 4 logBytes, 1 routes + 3 each, 1 sonic, 1 gameSpeed,
     // 1 seats; protocol 8: 1 pcs, 1 seat; protocol 11: 1 autoReload; protocol 12: 1 gameText; protocol 14: 1 boss4p, 1 enemy4p;
     // protocol 16: 1 pcMode, 4 pmChar, 1 pmContinues, 1 pmFreePlay; protocol 18: 1 bossMode; protocol 22: 1 survival,
-    // 4 survivalSeed, 1 survivalCap, 1 survivalCut, 1 survivalSmgWave, 1 survivalWeaponsWave, 1 survivalTest
-    if (n < 54 || get16(p) != kProtocol)
+    // 4 survivalSeed, 1 survivalCap, 1 survivalCut, 1 survivalSmgWave, 1 survivalWeaponsWave, 1 survivalTest; protocol 24: 2 shotDamage after gameSpeed
+    if (n < 56 || get16(p) != kProtocol)
         return false;
     const size_t routes = p[26];
-    if (routes > 32 || n != 54 + 3 * routes)
+    if (routes > 32 || n != 56 + 3 * routes)
         return false;
     Settings t;
     uint8_t* f[] = {&t.chapter, &t.event, &t.players, &t.models, &t.difficulty, &t.lives, &t.blood, &t.sound, &t.livesKept,
@@ -225,7 +229,7 @@ bool decodeSettings(const uint8_t* p, size_t n, Settings& s)
     t.joinFrame = get32(p + 18);
     t.logBytes = get32(p + 22);
     if (t.chapter > 3 || t.players < 1 || t.players > 4 || (t.models > 1 && (t.models & 0x80) == 0) || t.difficulty > 4 || !game::livesCodeValid(t.lives) || t.blood > 5 ||
-        t.sound > 2 || t.livesKept > 1 || t.cuts > 1 || t.defaultRoute > 1 || t.continueChapters > 1 || t.chapterStart > 1 ||
+        t.sound > 8 || t.livesKept > 1 || t.cuts > 1 || t.defaultRoute > 1 || t.continueChapters > 1 || t.chapterStart > 1 ||
         t.delay < 1 || t.delay > 15 || t.hashEvery < 1 || t.hashEvery > 600 || t.joinFrame > kMaxJoinFrames ||
         t.logBytes > kMaxLog || (t.joinFrame > 0) != (t.logBytes > 0))
         return false;
@@ -237,27 +241,30 @@ bool decodeSettings(const uint8_t* p, size_t n, Settings& s)
     }
     t.sonic = p[27 + 3 * routes];
     t.gameSpeed = p[28 + 3 * routes];
-    t.seats = p[29 + 3 * routes];
-    t.pcs = p[30 + 3 * routes];
-    t.seat = p[31 + 3 * routes] & 0x0F;
-    t.seat2 = p[31 + 3 * routes] >> 4;
-    t.autoReload = p[32 + 3 * routes];
-    t.gameText = p[33 + 3 * routes];
-    t.boss4p = p[34 + 3 * routes];
-    t.enemy4p = p[35 + 3 * routes];
-    t.pcMode = p[36 + 3 * routes];
+    t.shotDamage = get16(p + 29 + 3 * routes);
+    if (t.shotDamage < port::kShotDamageMin || t.shotDamage > port::kShotDamageMax)
+        return false;
+    t.seats = p[31 + 3 * routes];
+    t.pcs = p[32 + 3 * routes];
+    t.seat = p[33 + 3 * routes] & 0x0F;
+    t.seat2 = p[33 + 3 * routes] >> 4;
+    t.autoReload = p[34 + 3 * routes];
+    t.gameText = p[35 + 3 * routes];
+    t.boss4p = p[36 + 3 * routes];
+    t.enemy4p = p[37 + 3 * routes];
+    t.pcMode = p[38 + 3 * routes];
     for (size_t k = 0; k < 4; ++k)
-        t.pmChar[k] = p[37 + 3 * routes + k];
-    t.pmContinues = p[41 + 3 * routes];
-    t.pmFreePlay = p[42 + 3 * routes];
-    t.bossMode = p[43 + 3 * routes];
-    t.survival = p[44 + 3 * routes];
-    t.survivalSeed = get32(p + 45 + 3 * routes);
-    t.survivalCap = p[49 + 3 * routes];
-    t.survivalCut = p[50 + 3 * routes];
-    t.survivalSmgWave = p[51 + 3 * routes];
-    t.survivalWeaponsWave = p[52 + 3 * routes];
-    t.survivalTest = p[53 + 3 * routes];
+        t.pmChar[k] = p[39 + 3 * routes + k];
+    t.pmContinues = p[43 + 3 * routes];
+    t.pmFreePlay = p[44 + 3 * routes];
+    t.bossMode = p[45 + 3 * routes];
+    t.survival = p[46 + 3 * routes];
+    t.survivalSeed = get32(p + 47 + 3 * routes);
+    t.survivalCap = p[51 + 3 * routes];
+    t.survivalCut = p[52 + 3 * routes];
+    t.survivalSmgWave = p[53 + 3 * routes];
+    t.survivalWeaponsWave = p[54 + 3 * routes];
+    t.survivalTest = p[55 + 3 * routes];
     // (Survival: an arena 1-16, never with PC Mode / Boss Mode; a cap 1-64)
     if (t.survival > 16 || (t.survival && (t.pcMode || t.bossMode)) || t.survivalCap < 1 || t.survivalCap > 64 ||
         t.survivalCut > 1 || t.survivalTest > 3)
@@ -272,7 +279,7 @@ bool decodeSettings(const uint8_t* p, size_t n, Settings& s)
     if (picks && t.bossMode)
         return false;
     for (uint8_t c : t.pmChar)
-        if (picks ? c < 1 || c > kPmCharMax : c != 0)
+        if (picks ? c < 1 || !netChar(c) : c != 0)
             return false;
     if (t.sonic > 3 || t.gameSpeed > 1 || (t.seats != 2 && t.seats != 4) || t.players > t.seats || t.autoReload > 1 || t.gameText > 1 ||
         t.boss4p > 200 || t.enemy4p > 200)
@@ -289,9 +296,10 @@ bool decodeSettings(const uint8_t* p, size_t n, Settings& s)
 bool decodeInputLog(const std::vector<uint8_t>& v, std::vector<std::array<Input, 2>>& frames, std::vector<uint32_t>& restarts)
 {
     auto g32 = [&v](size_t o) { return uint32_t(v[o]) | uint32_t(v[o + 1]) << 8 | uint32_t(v[o + 2]) << 16 | uint32_t(v[o + 3]) << 24; };
-    if (v.size() < 8 || v[0] != 'H' || (v[1] != 'L' && v[1] != '4'))
+    if (v.size() < 8 || (v[0] != 'H' && v[0] != 'W') || (v[1] != 'L' && v[1] != '4'))
         return false;
-    const size_t seats = v[1] == '4' ? 2 : 1, rec = 2 + 2 * 9 * seats;   // a run: count + two PCs' inputs
+    const size_t wide = v[0] == 'W' ? 1 : 0, seat = 9 + wide;   // ('W': 16-bit flags, a character past 31)
+    const size_t seats = v[1] == '4' ? 2 : 1, rec = 2 + 2 * seat * seats;   // a run: count + two PCs' inputs
     const uint32_t total = g32(2);
     const size_t nr = size_t(v[6] | v[7] << 8);
     if (total == 0 || total > kMaxJoinFrames || v.size() < 8 + nr * 4)   // (bounds the frames' memory: ~160 MB at most)
@@ -309,13 +317,13 @@ bool decodeInputLog(const std::vector<uint8_t>& v, std::vector<std::array<Input,
         const uint32_t n = uint32_t(v[o] | v[o + 1] << 8);
         std::array<Input, 2> in;
         for (size_t k = 0; k < 2 * seats; ++k) {   // PC k / seats, its seat k % seats
-            const size_t q = o + 2 + k * 9;
+            const size_t q = o + 2 + k * seat;
             Input& pi = in[k / seats];
-            uint8_t& fl = k % seats ? pi.flags2 : pi.flags;
+            uint16_t& fl = k % seats ? pi.flags2 : pi.flags;
             float& fx = k % seats ? pi.x2 : pi.x;
             float& fy = k % seats ? pi.y2 : pi.y;
-            fl = v[q];
-            const uint32_t x = g32(q + 1), y = g32(q + 5);
+            fl = uint16_t(v[q] | (wide ? v[q + 1] << 8 : 0));
+            const uint32_t x = g32(q + 1 + wide), y = g32(q + 5 + wide);
             std::memcpy(&fx, &x, 4), std::memcpy(&fy, &y, 4);
             if (!Input::flagsOk(fl) || !std::isfinite(fx) || !std::isfinite(fy) || std::fabs(fx) > 4096.0f || std::fabs(fy) > 4096.0f)
                 return false;
@@ -388,6 +396,15 @@ void Session::flushDelayed()
         sock().send(delayed_.front().to, delayed_.front().bytes.data(), delayed_.front().bytes.size());
         delayed_.pop_front();
     }
+}
+
+bool Session::sendCharPreset(uint8_t seat, const uint8_t* bytes, size_t n)
+{
+    if (n != kCharPresetBytes && n != kCharPresetPackBytes && n != kCharPresetRigBytes) return false;
+    uint8_t b[2 + kCharPresetPackBytes];
+    b[0] = kCharPresetVersion, b[1] = seat;
+    std::memcpy(b + 2, bytes, n);
+    return sendSealed(n == kCharPresetBytes ? kCharPreset : n == kCharPresetRigBytes ? kCharPresetRig : kCharPresetPack, b, 2 + n);
 }
 
 bool Session::sendSealed(uint8_t type, const uint8_t* payload, size_t n)
@@ -480,7 +497,7 @@ int Session::handshake(Settings& settings, std::string& err, int waitMs)
             // the seats wanted (1 / 2), this player's PC Mode characters (0: the host's default; protocol 16)
             c.push_back(uint8_t(opt_.wantSeats == 2 ? 2 : 1));
             for (int ch : opt_.pcChar)
-                c.push_back(uint8_t(ch >= 1 && ch <= kPmCharMax ? ch : 0));
+                c.push_back(uint8_t(ch >= 1 && netChar(ch) ? ch : 0));
             put64(c, opt_.romData);   // this PC's game data (protocol 19): the host compares it with its own
             put64(c, opt_.pcData);
             sendSealed(kConfirm, c.data(), c.size());
@@ -731,7 +748,7 @@ void Session::handle(const Address& from, const uint8_t* p, size_t n, Settings* 
             // two characters (0-19), the game data's digests (ROMs, PC files: 8 bytes each)
             if (!openSealed(*pendingRx_, kDirC2S, p, n, t, pl, false) || t != kConfirm || pl.size() < 26 ||
                 get16(pl.data()) != kProtocol || std::memcmp(pl.data() + 2, "HOTD", 4) != 0 || pl[6] > kMaxName ||
-                pl.size() != 26 + size_t(pl[6]) || pl[7 + pl[6]] < 1 || pl[7 + pl[6]] > 2 || pl[8 + pl[6]] > kPmCharMax || pl[9 + pl[6]] > kPmCharMax) {   // (charsel: 1-19 as protocol 20 says; was 6: a joiner with an extra character was refused as a wrong password)
+                pl.size() != 26 + size_t(pl[6]) || pl[7 + pl[6]] < 1 || pl[7 + pl[6]] > 2 || !netChar(pl[8 + pl[6]]) || !netChar(pl[9 + pl[6]])) {   // (charsel: 1-19 as protocol 20 says; was 6: a joiner with an extra character was refused as a wrong password)
                 ++failures();
                 refuse(from, kWrongCode);
                 log("refused " + from.str() + ": wrong password (" + std::to_string(failures()) + " of " +
@@ -840,6 +857,21 @@ void Session::handlePayload(uint8_t type, const std::vector<uint8_t>& pl, Settin
             multi_ = true, seat_ = p[0];
         connected_ = true;
         return;
+    case kCharPreset:   // charmaker: the version byte, the seat, the preset's fixed bytes (checked again by NetGame / decode)
+    case kCharPresetPack:
+    case kCharPresetRig:
+        if (n != 2 + (type == kCharPreset ? kCharPresetBytes : type == kCharPresetRig ? kCharPresetRigBytes : kCharPresetPackBytes) || p[1] > 3) { ++dropped[kMalformed]; return; }
+        if (p[0] != kCharPresetVersion)
+            return;   // (a newer preset format: this PC draws the seat's normal character)
+        {
+            if (charPresets.size() >= 8)
+                charPresets.erase(charPresets.begin());
+            CharPreset c;
+            c.seat = p[1];
+            c.bytes.assign(p + 2, p + n);
+            charPresets.push_back(c);
+        }
+        return;
     case kRoster:    // client: each seat's PC, its ping and name (the waiting room)
         if (opt_.host || !decodeRoster(p, n, roster)) { ++dropped[kMalformed]; return; }
         rosterReceived = true;
@@ -868,7 +900,7 @@ void Session::handlePayload(uint8_t type, const std::vector<uint8_t>& pl, Settin
         received_ = s;
         multi_ = s.pcs == 4;
         seat_ = multi_ ? s.seat : 1;
-        pcSeats_ = multi_ && s.seat2 ? 2 : 1;   // (a joiner of up to four PCs with two seats: its inputs 18 bytes)
+        pcSeats_ = multi_ && s.seat2 ? 2 : 1;   // (a joiner of up to four PCs with two seats: its inputs two seats)
         setSeats(s.seats);
         delay_ = s.delay;
         hashEvery_ = s.hashEvery;
@@ -924,7 +956,7 @@ void Session::handlePayload(uint8_t type, const std::vector<uint8_t>& pl, Settin
         const int32_t ack = int32_t(get32(p + 1));
         const uint32_t first = get32(p + 5);
         const size_t count = p[9];
-        const size_t stride = recvStride();   // one PC's input: 9 bytes a seat (the host's relayed frames: four seats)
+        const size_t stride = recvStride();   // one PC's input: kSeatBytes a seat (the host's relayed frames: four seats)
         const uint8_t from = multi_ ? uint8_t(opt_.host ? opt_.relaySeat : 0) : uint8_t(1 - localPlayer());
         if (player != from || count > 64 || ack < -1 || n < 10 + count * stride + 1) {
             ++dropped[kMalformed];
@@ -934,10 +966,10 @@ void Session::handlePayload(uint8_t type, const std::vector<uint8_t>& pl, Settin
         if (hcount > kMaxHashes || n != 11 + count * stride + hcount * 8) { ++dropped[kMalformed]; return; }
         if (uint64_t(first) + count > 0xFFFFFFF0ull) { ++dropped[kMalformed]; return; }
         // validate everything before using any of it
-        for (size_t i = 0; i < count * (stride / 9); ++i) {
-            const uint8_t* q = p + 10 + i * 9;
-            const float x = getF(q + 1), y = getF(q + 5);
-            if (!Input::flagsOk(q[0]) || !std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 4096.0f ||
+        for (size_t i = 0; i < count * (stride / kSeatBytes); ++i) {
+            const uint8_t* q = p + 10 + i * kSeatBytes;
+            const float x = getF(q + 2), y = getF(q + 6);
+            if (!Input::flagsOk(get16(q)) || !std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 4096.0f ||
                 std::fabs(y) > 4096.0f) {
                 ++dropped[kMalformed];
                 return;
@@ -951,12 +983,12 @@ void Session::handlePayload(uint8_t type, const std::vector<uint8_t>& pl, Settin
             if (int64_t(f) <= remoteContig_) continue;
             if (f > limit) { ++dropped[kWindow]; break; }
             const uint8_t* q = p + 10 + i * stride;
-            Input in{q[0], getF(q + 1), getF(q + 5)}, in2;
-            if (stride >= 18)
-                in.flags2 = q[9], in.x2 = getF(q + 10), in.y2 = getF(q + 14);
-            if (stride == 36) {   // a relayed full frame: the second PC's pair
-                in2 = Input{q[18], getF(q + 19), getF(q + 23)};
-                in2.flags2 = q[27], in2.x2 = getF(q + 28), in2.y2 = getF(q + 32);
+            Input in{get16(q), getF(q + 2), getF(q + 6)}, in2;
+            if (stride >= 2 * kSeatBytes)
+                in.flags2 = get16(q + 10), in.x2 = getF(q + 12), in.y2 = getF(q + 16);
+            if (stride == 4 * kSeatBytes) {   // a relayed full frame: the second PC's pair
+                in2 = Input{get16(q + 20), getF(q + 22), getF(q + 26)};
+                in2.flags2 = get16(q + 30), in2.x2 = getF(q + 32), in2.y2 = getF(q + 36);
             }
             remote_[f % kRing] = {f, in, in2};
         }
@@ -1130,15 +1162,15 @@ void Session::sendInputs()
     for (size_t i = 0; i < count; ++i) {
         const Slot& sl = local_[uint32_t(from + int64_t(i)) % kRing];
         for (const Input* in : {&sl.in, &sl.in2}) {
-            v.push_back(in->flags);
+            put16(v, in->flags);
             putF(v, in->x);
             putF(v, in->y);
-            if (stride >= 18) {
-                v.push_back(in->flags2);
+            if (stride >= 2 * kSeatBytes) {
+                put16(v, in->flags2);
                 putF(v, in->x2);
                 putF(v, in->y2);
             }
-            if (stride != 36)
+            if (stride != 4 * kSeatBytes)
                 break;
         }
     }
@@ -1204,9 +1236,11 @@ void Session::pump(int waitMs)
         sendSealed(kSettings, settingsBlob_.data(), settingsBlob_.size());
     }
     periodic();
-    if (readySet_ && remoteContig_ < int64_t(base_) + delay_ && now - lastSend_ >= std::chrono::milliseconds(100))
-        setReady(bootHash_);   // until the peer's first input shows it started
-    else if (readySet_ && now - lastSend_ >= std::chrono::milliseconds(15))
+    // READY again until the peer's first input shows it started, timed by itself: by the last packet of any kind, the keepalives
+    // below (every 15 ms) held it back for good, and a PC whose copy was lost waited 20 s in vain
+    if (readySet_ && remoteContig_ < int64_t(base_) + delay_ && now - lastReady_ >= std::chrono::milliseconds(100))
+        setReady(bootHash_);
+    if (readySet_ && now - lastSend_ >= std::chrono::milliseconds(15))
         sendInputs();          // a keepalive, and the unacknowledged inputs again
     if (byeSet_ && byeSends_ < 40 && (byeSends_ == 0 || now - lastBye_ >= std::chrono::milliseconds(20))) {
         ++byeSends_;

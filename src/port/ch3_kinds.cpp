@@ -5,6 +5,8 @@
 
 namespace hotd::port {
 
+int gIronBallArea = -1;   // (game.h)
+
 // --- the iron-ball zombie (kind 32 action 4, Chapter 3 event 0) ---
 
 // 0x49DA0 iron_ball_in_reach: always 1 (8 bytes)
@@ -559,7 +561,8 @@ template <class P> void Game<P>::iron_ball_draw(uint32_t obj)
     const uint32_t a = of<uint32_t>(obj, 0x31C);
     const uint32_t b = a + mem.u32(c3::ball_spin_step);
     of<uint32_t>(obj, 0x31C) = b;
-    if ((of<uint8_t>(own, 0x328) & 1) && ((a ^ b) & 0xFFFF0000u) != 0) {
+    // (ours, Survival, gIronBallArea set: no trail of unseen hit boxes before his body; the ball itself still takes shots)
+    if (gIronBallArea < 0 && (of<uint8_t>(own, 0x328) & 1) && ((a ^ b) & 0xFFFF0000u) != 0) {
         const uint32_t t = task_create(F::iron_ball_hitbox, 0x3C8);
         of<int32_t>(t, 0x58) = 1;
         of<int32_t>(t, 0xC8) = 0;
@@ -578,7 +581,7 @@ template <class P> void Game<P>::iron_ball_draw(uint32_t obj)
     }
     of<uint32_t>(obj, 0x58) = of<uint32_t>(obj, 0x58) & 0xFFFFFEF9u;
     depth_list_add(obj);
-    const uint32_t model = uint32_t(int32_t(mem.at<int16_t>(c3::ball_models + mem.u32(G::texture_area) * 2)));
+    const uint32_t model = uint32_t(int32_t(mem.at<int16_t>(c3::ball_models + (gIronBallArea >= 0 ? uint32_t(gIronBallArea) : mem.u32(G::texture_area)) * 2)));
     cam_copro(0x05, {});
     cam_copro(0x12, {of<uint32_t>(obj, 0x20), of<uint32_t>(obj, 0x24), of<uint32_t>(obj, 0x28)});
     geo_matrix_position(model, obj + 0x38);
@@ -1886,7 +1889,8 @@ template <class P> void Game<P>::iron_chain_simulate(uint32_t t)
         cam_copro(0x16, {a.w[0]});
         cam_copro(0x15, {a.w[1]});
         const int32_t idx = l <= 10.0f ? int32_t(l) : 10;
-        of<int32_t>(t, 0x54) = mem.at<int16_t>(mem.u32(0xAFD40 + uint32_t(idx) * 8) + mem.u32(G::texture_area) * 2);
+        of<int32_t>(t, 0x54) = mem.at<int16_t>(mem.u32(0xAFD40 + uint32_t(idx) * 8) +
+                                               (gIronBallArea >= 0 ? uint32_t(gIronBallArea) : mem.u32(G::texture_area)) * 2);
         cam_copro(0x13, {fbits(l / mem.f32(0xAFD44 + uint32_t(idx) * 8)), 0x3F800000u, 0x3F800000u});
         geo_draw_model(of<uint32_t>(t, 0x54));
         cam_copro(0x06, {});

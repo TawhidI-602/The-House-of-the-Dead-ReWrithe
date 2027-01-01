@@ -6,7 +6,9 @@
 // The arcade asks for a name only after the ending (rank_insert's one caller is game_ending); a game over goes to
 // the ranking (mode 5 -> 7 in table 0xA9630) without one. The teaser ends after Chapter 1: its clear stands in for
 // the ending (the players' rank cards from score_rank_get 0x9BE20 as kind179_chapter_results sets them).
+#include "util/save_file.h"
 #include "game/runtime.h"
+#include "game/hotd2nameentry.h"
 
 #include <cmath>
 #include <cstdio>
@@ -95,15 +97,11 @@ void Runtime::ranking_backup_save()
 {
     if (rankingFile.empty())
         return;
-    FILE* f = std::fopen(rankingFile.c_str(), "wb");
-    if (!f) {
-        if (log)
-            log("ranking: cannot write " + rankingFile);
-        return;
-    }
+    std::string table;
     for (uint32_t i = 0; i < 0x78; ++i)
-        std::fputc(mem.at<uint8_t>(kTable + i), f);
-    std::fclose(f);
+        table += char(mem.at<uint8_t>(kTable + i));
+    if (!util::writeSaveFile(rankingFile, table, true) && log)
+        log("ranking: cannot write " + rankingFile);
 }
 
 // 0x5E5D0 rank_insert: the players in the game into the top 10 (a score equal to an entry's goes above it), the
@@ -291,6 +289,30 @@ void Runtime::game_name_entry()
         nameKeys.pop_front();
     }
     pcNameModels.clear();
+    if (!pcModels && !onlineGame && packNameModel(kNamePageModel)) {   // around: HOTD2's notebook behind the keys
+        // a pack's flat picture in the screen's pixels, its middle at (x, y), at depth z (game/hotd2nameentry.h)
+        auto flat = [&](uint32_t model, NamePlace p, float z) {
+            if (!packNameModel(model))
+                return;
+            Tgp::Out none;
+            const float k = z / 496.0f;
+            copro(0x05, nullptr, 0, none);
+            const uint32_t at[3] = {fbits(p.x * k), fbits(p.y * k), fbits(z)};
+            copro(0x12, at, 3, none);
+            const uint32_t s[3] = {fbits(k), fbits(k), fbits(k)};
+            copro(0x13, s, 3, none);
+            geo_draw_model(model);
+            copro(0x06, nullptr, 0, none);
+        };
+        flat(kNamePageModel, {}, kNamePageDepth);
+        for (int p = 0; p < 2; ++p) {
+            const int r = mem.at<int8_t>(kEntry + uint32_t(p) * 12 + 9);
+            if (r < 0 || r >= kNamePlaces)
+                continue;
+            flat(kNamePhotoModel + uint32_t(p), namePagePhoto(p), 0.0015f);
+            flat(kNamePlaceModel + uint32_t(r), namePageRank(p), 0.0014f);
+        }
+    }
     task_group_run(mem.u32(kGroup));
     if (mem.at<uint8_t>(kDone) == 0)
         return;
@@ -379,6 +401,8 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
         mem.at<int16_t>(t + 0x6A) = 1;
         return t;
     };
+    // around: a pack's HOTD2 layout (game/hotd2nameentry.h): places, and HOTD2's one letter size
+    const bool page = packNameEntry() && !pcModels && !onlineGame;
     auto underscore = [&](uint32_t slot, uint32_t p) {   // 0x5E260
         const uint32_t t = obj(0x5FCF0);
         mem.set32(t + 0x3C, fbits(-149.0f));
@@ -387,6 +411,11 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
         mem.set32(t + 0x54, 0xAC8);
         mem.set32(t + 0x50, 0);
         mem.set32(t + 0x38, fbits(float(p) * 280.0f + float(slot) * 60.0f - 205.0f));
+        if (page) {
+            const NamePlace at = namePageLine(int(p), int(slot));
+            mem.set32(t + 0x38, fbits(at.x));
+            mem.set32(t + 0x3C, fbits(at.y));
+        }
     };
     switch (routine) {
     case 0x55E0:   // player_st8_shoot_only (the players' state 8 in the name entry)
@@ -462,6 +491,11 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
                 mem.set32(t + 0x2EC, 0);
                 mem.set32(t + 0x94, 0x3796FEB5);
                 mem.set32(t + 0x54, mem.u32(0xC54A0 + i * 4));
+                if (page) {
+                    const NamePlace at = namePageKey(int(i));
+                    mem.set32(t + 0x38, fbits(at.x));
+                    mem.set32(t + 0x3C, fbits(at.y));
+                }
                 ++i;
             }
         return true;
@@ -490,6 +524,11 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
         mem.set32(t + 0x48, 0x8000);
         mem.set32(t + 0x94, 0x3827C5AC);
         mem.set32(t + 0x54, 0xADA);
+        if (page) {
+            mem.set32(t + 0x38, fbits(namePageTimer().x));
+            mem.set32(t + 0x3C, fbits(namePageTimer().y));
+            mem.set32(t + 0x94, 0x37F19788);   // (1.6 of a key: the top of the page is that high)
+        }
         return true;
     }
     case 0x5FB70: {   // name_entry_cursor_task: the player's aim
@@ -596,6 +635,12 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
                 mem.set32(t + 0x340, fbits(-140.0f));
                 mem.set32(t + 0x54, model & 0xFFFF);
                 mem.set32(t + 0x94, 0x37C9539C);
+                if (page) {
+                    const NamePlace at = namePageSlot(int(p), int(slot));
+                    mem.set32(t + 0x33C, fbits(at.x));
+                    mem.set32(t + 0x340, fbits(at.y));
+                    mem.set32(t + 0x94, 0x3796FEB5);   // (the keys' size: HOTD2 writes them all alike)
+                }
                 mem.set32(t + 0x50, slot);
                 mem.at<int16_t>(t + 0x64) = int16_t(p);
                 mem.at<uint8_t>(kTable + uint32_t(slot) + uint32_t(r) * 12) = uint8_t(c);
@@ -620,7 +665,7 @@ bool Runtime::name_entry_routine(uint32_t routine, uint32_t o)
             mem.set32(t + 0x3C, mem.u32(o + 0x3C));
             mem.set32(t + 0x40, mem.u32(o + 0x40));
             mem.set32(t + 0x7C, fbits(0.5f));
-            mem.set32(t + 0x94, 0x37C9539C);
+            mem.set32(t + 0x94, page ? 0x3796FEB5 : 0x37C9539C);
             mem.set32(t + 0x54, mem.u32(o + 0x54) & 0xFFFF);
             task_exit();
             return true;

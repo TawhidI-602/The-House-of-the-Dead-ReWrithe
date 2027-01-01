@@ -944,7 +944,7 @@ every chapter next to MAME is `private\checkpoints\allch_20261019b\index.html` i
       that language by itself.)
 - [ ] Korean or Japanese on, play Chapter 1 to the first line "Others are still inside. Save them.": it shows in
       Korean / Japanese instead (arcade and PC models). Pause online: "P2 PAUSED" shows translated.
-- [ ] For translators: edit data\lang\ko.txt (e.g. change "아케이드"), press F5 in the menu: the change shows.
+- [ ] For translators: edit languages\ko.txt (e.g. change "아케이드"), press F5 in the menu: the change shows.
       `hotd --lang-check ko` prints what does not fit; docs/translating.md reads clearly.
 
 ### Right-to-left languages (rtl, 2026-10-26)

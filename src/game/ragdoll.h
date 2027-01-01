@@ -36,6 +36,9 @@ class Runtime;
 // creature holds or throws, the shots' effects, splashes, pickups. Before, a blood burst's frames (models 7..0x23,
 // 0x14 among them: door-sized) were walls on a living researcher, and the bodies bumped into him
 bool ragdollPropTask(const Runtime& rt, uint32_t task);
+// whether a body's (or a loose creature task's) routine, or its state for the kinds with a state table, is a death or a
+// corpse (the Ragdoll mod's list; also the HOTD2 Effects mod's, game/hotd2fx.h). Reads only
+bool creatureDying(Runtime& rt, uint32_t body);
 
 // leftovers: the scene's walls for the ragdolls (draw only): the world's standing triangles (their normal within ~53
 // degrees of level), per world object, built by the view when the chapter loads with the mod on; `active`: the objects
@@ -47,6 +50,12 @@ struct RagdollWalls {
         std::vector<float> floors; // the lying ones (|normal y| >= 0.6), the same way: the ground under a body
     };
     std::vector<Obj> objs;
+    // P41 (game/poolfloor.h, the blood pools): what the game draws itself and a body can lie on (water, lifts, hanging platforms): the
+    // geometry as last drawn, its draw (DrawModel::model, task) and its place then (the images of x, y, z and its middle, world space).
+    // Not for the ragdolls
+    struct Prop { Obj o; uint32_t model, task; float m[12]; };
+    std::vector<Prop> props;
+    bool overFloor = false;   // the arcade's sort: a body standing under the ground is drawn over it (PC: a z-buffer hides it)
     std::vector<int> active;
     size_t statics = 0;            // objs [0, statics) the world's, the rest this frame's moving props (doors ...)
 };

@@ -95,7 +95,7 @@ EOF
 chmod +x "$out/hotd.sh" "$out/hotd_viewer.sh" "$out/hotd-setup.sh" "$out/bin/hotd" "$out/bin/hotd_viewer"
 
 # empty: for the player's own files only (a note in each: a tar keeps empty folders, but the player sees what goes where)
-mkdir -p "$out/data/pc" "$out/data/arcade" "$out/data/music" "$out/data/mods"
+mkdir -p "$out/data/pc" "$out/data/arcade" "$out/data/music"
 for k in covers "wide covers" heros logos icons; do mkdir -p "$out/data/steam/$k"; done
 echo "Put your own arcade ROM zip here (MAME's 'hotd' set, The House of the Dead Revision A), e.g. hotd.zip. Loose ROM files work too." \
     > "$out/data/arcade/put the arcade ROM zip here.txt"
@@ -160,16 +160,20 @@ The bundled bin/libSDL3.so.0 is used (not the system's). Audio through PipeWire 
 Made by tools/make_linux_package.sh in the rewrite's repository.
 EOF
 # relprep: the repo's shipped data, as the Windows package (data/ui with the prompts and their licences, data/fonts with
-# OFL.txt, data/lang, data/mods): our own or third-party files with their licences in NOTICE.md, no game data
-for d in ui fonts lang mods typing subtitles; do   # (subtitles: docs/subtitles.md; typing: The Typing of the Dead 0, docs/typing.md; rel130)
+# OFL.txt; mods/ and languages/ beside bin/): our own or third-party files with their licences in NOTICE.md, no game data
+for d in ui fonts typing totd subtitles; do   # (totd: the TotD 0 typewriter model; subtitles: docs/subtitles.md; typing: The Typing of the Dead 0, docs/typing.md; rel130)
     [ -d "$repo/data/$d" ] && mkdir -p "$out/data/$d" && cp -R "$repo/data/$d/." "$out/data/$d/"
 done
 # a release package: the modes left out leave the language files too (their "# [unreleased]" sections), as the Windows
 # package (make_portable_hotd.ps1 -Release; the user, 2026-11-03: "don't even show them")
 if [ "$experimental" = 0 ]; then
-    for f in "$out"/data/lang/*.txt; do
+    for f in "$out"/languages/*.txt; do
         awk '/^[ \t]*#[ \t]*\[unreleased\]/ { s = 1; next } /^[ \t]*#[ \t]*\[\/unreleased\]/ { s = 0; next } !s' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
     done
+# modsfolder (docs/modding.md, docs/translating.md): mods/<category>/<mod>/ and languages/ beside bin/ (the folders players drop files into; every category folder exists)
+mkdir -p "$out/mods" "$out/languages"; cp -R "$repo/mods/." "$out/mods/"; cp -R "$repo/languages/." "$out/languages/"; rm -rf "$out/languages/custom"   # (custom: the players' own, never shipped)
+for c in textures models sounds music weapons hud maps characters gameplay packs; do mkdir -p "$out/mods/$c"; done
+mkdir -p "$out/Custom Soundtracks"; cp "$repo/Custom Soundtracks/README.txt" "$out/Custom Soundtracks/"
 fi
 cp "$repo/LICENSE" "$out/LICENSE.txt"
 cp "$repo/NOTICE.md" "$out/NOTICE.txt"

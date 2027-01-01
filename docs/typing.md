@@ -502,6 +502,63 @@ mean zombie mid 7.5 letters, 2 hits; short all creature words 3 letters, 0 hits;
 0 hits; double 15 hits (10 boss windows missed: twice the game's pace for a 70 WPM typist); reverse ("sub", "rot") 0
 hits; all PASS.
 
+### Word Size and Word Speed (#128, 2026-12-17)
+
+Options > Gameplay > Typing of the Dead 0 > **Word Size** (Normal / Large / Extra Large: the words' letters one or two
+whole steps bigger than the window's own step; launcher.ini `totd_word_size`) and **Word Speed** (Normal / Slow /
+Very Slow: every word gives 25 % / 50 % more time, `Typing::wordTime` 1 / 1.25 / 1.5: how long a creature waits idle
+before its attack begins, a boss sentence's window, the rescue timer; the game itself is never slowed (reworked
+2026-12-17, user: "the world speed should not be slowed down"); launcher.ini `totd_word_speed`; headless:
+`HOTD_TOTD_WORDTIME=1.5`). Both reset with the other options' defaults. Not in the high score rules: they only change the
+pace, as Easy does.
+
+### Polish pass: attacks on the word's time, covered creatures (totd2, 2026-12-17)
+
+- **Attack timing**: a creature walks up and waits idle while its word's time runs (attack_wait + attack_per_letter x its
+  letters, x Word Speed's `wordTime`); only when it is up does the attack begin (enemy_ai state 6 no longer waits on a 1 in 32
+  chance each frame while the layer's hook is set) and a word finished during the wind-up kills it before the hit (no damage,
+  normal score). `typing_hold` is 0 by default for that (it kept the attack from beginning while letters came). A swing already
+  under way when its word comes (Chapter 3's first zombie spawns mid-swing) hits no sooner than its word's time. Bosses:
+  `boss_block_letters` 0 (no early block strikes): a boss strikes when its sentence's time ran out, then a fresh sentence
+  comes. `HOTD_TOTD_TIMING=1` prints each creature's word / due / began / hit / fin frames and each boss strike.
+- **Attack warning**: while its creature's (or the boss's) attack animation is under way the word box's border flashes
+  between red and its normal color (8 ticks each; over the locked red too).
+- **Covered creatures**: `Runtime::probeShot` runs the game's own shot test (objects' spheres and the scene's quads, nearest
+  wins) at a point without firing. A creature none of whose sample points (aim, 28 units above / below) a shot would reach is
+  covered by the stage or another creature: its word is off the screen (20 ticks to hide, 40 to show; a begun / locked word
+  stays; 5 s covered and it shows anyway), `fire()` sends no shot and `strike()` no direct hit while it is covered all
+  over. `hide_occluded` in typing.ini (1 on, 0 measure only, -1 off); `HOTD_TOTD_NOOCC=1`, `HOTD_TOTD_OCCLOG=1` for tests.
+  Report lines `TOTD SHOTS` and `TOTD OCCLUSION`.
+
+### Type Spaces (user 2026-12-17)
+
+Options > Gameplay > Typing of the Dead 0 > **Type Spaces** (Off by default; launcher.ini `totd_type_spaces`,
+`HOTD_TOTD_TYPE_SPACES=1` for a run). The Typing of the Dead games never make you hit the space bar inside a phrase, so
+with it Off a space in any prompt (creature phrases, boss sentences, Practice, the CPU teammates / typist, online) is
+passed over by itself the moment the letter before it is typed (`Typing::skipPunct`, the same step the auto-skipped
+punctuation uses); the box still shows the space, and a pressed space bar is ignored entirely (`Typing::ignoredKey`: no
+key, no miss, no streak reset). On: the spaces are typed as before.
+
+Honest numbers with it Off: a skipped space is never counted as a typed letter (so not in WPM or accuracy) and never as
+a miss; a space press adds nothing. The time-per-letter rules (a creature's attack grace, a boss sentence's window,
+Practice's word speed) count `Typing::keyCount` = the prompt's letters less its skipped spaces, and the kill rank's key
+cost (keyEffort) leaves the spaces' cost (2) out, so a phrase is neither harder nor easier to rank than its keys.
+The scripted Typist and the CPU teammates read the shown prompt's next letter, which is already past the space, so
+they spend no time on spaces. Test: `tests/unit/test_modes.cpp` `typing.type_spaces_option` ("zip it up" completes with
+z i p i t u p, a space press is no error; On needs the spaces).
+
+### Word Randomizer (user 2026-12-17)
+
+Today a game starts `Typing::start(difficulty, seed = 0x70D0)`: the seed is fixed, so every play of a chapter draws the
+same words for the same creatures (Options > ... > **Word Randomizer** Off, the default: unchanged). On (launcher.ini
+`totd_random_words`): each game draws a fresh seed (`Typing::freshSeed()`: OS entropy plus the clock), so the words
+differ between plays. Same word lists, lengths, packs, mutators and `pick()` rules (unique first letters on screen, no
+repeats of the last words). The seed is printed at the start (`TOTD seed: N (Word Randomizer)`); `HOTD_TOTD_SEED=N`
+replays exactly that game (and fixes a seed for tests; the scripted `--totd-test` / `--totd-play` ignores the option).
+Text packs in order (a story read in sequence) stay in order. Online: Typing of the Dead 0 is not playable online yet
+(main.cpp turns it off with a net game), so there is no peer seed to share; when it is, the host's seed goes with the
+start settings. Test: `typing.word_randomizer_seeds` (same seed same 40 words; two fresh seeds differ).
+
 ### Speak the Words (accessibility)
 
 Options > Gameplay > Typing of the Dead 0 > **Speak the Words** (off by default; launcher.ini `totd_tts`,
@@ -528,6 +585,7 @@ kind 70 on a wall off the screen (no box from frame 2791) struck at 2803 and hit
 |---|---|
 | A creature with a word but its box off the screen | begins no attack (as one with no word yet), for `offscreen_hold` (3 s) at most since its box went: no event waits on it for ever |
 | Its hit | lands only once its box has been on the screen `strike_seen` (0.8 / 0.7 / 0.6 / 0.5 / 0.4 s) in a row; one that leaps in from outside bites for nothing (`HOTD_TOTD_OLDFRESH=1`: the old rule) |
+| Its word being typed | a creature whose word got a letter within `typing_hold` (0.6 s) and is not done does not begin its attack yet (hits at one letter left, 55 WPM seed 1: Ch2 3 to 2, Ch4 1 to 0; 40 WPM seed 2: Ch2 7 to 5, Ch3 4 to 3, Ch4 3 to 1); an attack already begun lands as before |
 | The report | `TOTD CREATURE HITS: n with the box up, n with no box on the screen`; `HOTD_TOTD_UNSHOWN=1` prints each unshown hit, `HOTD_TOTD_TRACE=1` the near creatures' state / step at each attack |
 
 Headless, Normal 55 WPM 95 % seed 1, hits per chapter (unshown in brackets): before 0 / 3 (1) / 6 / 7, now 0 / 5 (0) /
@@ -555,7 +613,9 @@ TotD: a zombie walks up, then gives a clear window before it hits; its attack wa
   window ran out (TotD: the boss strikes when its sentence was not typed in time); a finished sentence holds them again.
   Boss sentence windows: `boss_window_seconds` 5 / 4 / 3 / 3 / 2 + `boss_window_per_letter` 0.6 / 0.5 / 0.4 / 0.3 /
   0.25 s a letter (Normal: 30 WPM makes it). A sentence's attack that did no damage (the boss turning, in its own hit
-  reaction) goes on with a shot every `boss_shot_gap` until one does (3 s at most).
+  reaction) goes on until it does (3 s at most). Since 2027-01-01 a sentence fires one shot, at the weak spot
+  (the armoured Chariot: his weapon hand; the others: a part that takes damage); what it did not do is given as a hit without a
+  shot, tried every `boss_hit_gap` frames (`bossAim` / `bossHit`, game/bot.cpp; tests `module.typing_<boss>`).
 
 Why the hit points are held: a shot's damage lands a frame or two after the trigger and HOTD's zombies need several
 hits, so "one key = one shot" would kill most enemies half-way through a word, or never at its end. Holding the hit
@@ -669,6 +729,16 @@ Results (totd2, 2026-11-03, Normal, typist keys through SDL events; 70 WPM 95 % 
 
 Mean letters (70 WPM, all chapters): zombie near 3.5, mid 4.3, far 6.2, captor 3.0, tough 9.8, item 4.3, bat 2.0,
 projectile 1.4, boss 19.9 (totd1 Normal: words 6.4, phrases 11, boss 37).
+
+## The typewriter (user 2026-12-17)
+
+An old-fashioned typewriter is strapped on each player's back in the cut-scenes, a nod to The Typing of the Dead's keyboards.
+Only while this mode runs and only in cut-scenes (the cut-scene bars are in, or a player scene routine runs); never in
+play, never in the other modes. Draw only: `typewriterFrame` (src/game/typewriter.cpp) adds one model to the frame's draw list
+per player chest (part class 8) after the frame's logic, so hit tests, scores and netplay are unchanged. The model is
+"Low Poly Typewriter" by Jerd (CC0), recolored: `data/totd/typewriter/` (README, license). Testing:
+`HOTD_TRACE_TYPEWRITER=1` logs the count every 20 frames; `HOTD_TYPEWRITER_TUNE=scale,x,y,z` moves it (the chest's space).
+The Gallery (Items > Typewriter) shows it turning, with its credit; a model pack that replaces it shows there with the mod's credit (gallery.cpp `typewriterFacts`).
 
 ## Open
 

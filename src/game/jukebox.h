@@ -34,11 +34,16 @@ struct JukeboxItem {
     double length = 0;    // seconds (0: not known); arcade: measured (Jukebox::ArcadeLength), a looping one intro + loop
     double intro = 0, loopLength = 0;   // arcade, measured: a looping sound's intro and loop (loopLength 0: not known)
     std::string baseInfo; // arcade: info without the measured length
+    std::string place;    // the HOTD2 list: where HOTD2 plays it (songs.ini: "Chapter 5, Dawn"; "": not said)
+    std::string file;     // fe2, the HOTD2 list: the mod's song file (played as the music with either source)
+    bool streams() const { return track > 0 || !file.empty(); }   // played as the music stream (a PC track, a mod's file)
 };
 
 class Jukebox {
 public:
-    enum Category { kMusic, kEffects, kVoices, kCategories };
+    // fe2 (user 2026-12-22: "the jukebox doesnt account for hotd2"): kHotd2, the On HOTD2 mods' songs (setHotd2Music);
+    // its tab only shows when it has songs, and its files play the same with either source
+    enum Category { kMusic, kEffects, kVoices, kHotd2, kCategories };
     enum SourceId { kArcade, kPc };
     enum Mode { kOnce, kLoopOne, kLoopAll, kShuffle, kModes };
     static constexpr int kPerPage = 10;
@@ -52,6 +57,20 @@ public:
     const std::vector<JukeboxItem>& list(int src, int cat) const { return lists_[src][cat]; }
     const std::vector<JukeboxItem>& current() const { return lists_[source][category]; }
     bool hasSource(int s) const { return s == kArcade ? arcadeThere_ : true; }
+    // fe2: the HOTD2 list from these mods' music\ folders (track<NN>[_label].wav / .ogg / .mp3: docs/modding.md), in
+    // track order; title from the label ("chapter1" -> "Chapter 1"); a mod with a jukebox\ folder lists that instead
+    // (jukeboxFolder). Call after build. hasCategory: its tab is offered
+    void setHotd2Music(const std::vector<std::pair<std::string, std::string>>& mods);   // (folder, mod name)
+    bool hasCategory(int c) const { return c >= 0 && c < kCategories && (c != kHotd2 || !lists_[kPc][kHotd2].empty()); }
+    static std::string songTitle(const std::string& label);   // "chapter1" -> "Chapter 1", "final_boss" -> "Final Boss"
+    // names (user 2026-12-22: "then seperate them all into the hotd2 tab"): a mod's jukebox\ folder, its songs as they
+    // are (not on HOTD1's tracks): songs.ini's lines "<file> = <title> | <where it plays>" in order, then the other song
+    // files by name (title: the file's stem); number: the file's stem; length: a WAV's header. Empty: no such folder
+    static std::vector<JukeboxItem> jukeboxFolder(const std::string& folder, const std::string& modName);
+    static const char* songName(int cue);   // the Jukebox's title of music cue 8..22 ("": none)
+    static void keepTitles();               // the songs' titles stay as they are in every language ("... of ..." is no text of ours)
+    static const char* songPlace(int cue);  // where the game plays it
+    static double wavSeconds(const std::string& path);   // a WAV file's length from its header (0: not a WAV)
 
     int source = kPc, category = kMusic;
     int selected = 0;   // the row chosen in the current list
@@ -72,7 +91,7 @@ public:
     void update(double dt);             // the time, the end of a sound, the next one
 
     bool playing() const { return playing_ >= 0; }
-    int playingRow() const { return playingCategory_ == category && playingSource_ == source ? playing_ : -1; }
+    int playingRow() const { return playingCategory_ == category && (playingSource_ == source || category == kHotd2) ? playing_ : -1; }
     const JukeboxItem* nowItem() const;
     double elapsed() const { return elapsed_; }
     double length() const;             // 0: not known

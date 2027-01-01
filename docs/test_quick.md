@@ -81,7 +81,7 @@ NEW BEFORE THAT (prerel)
 [ ] Audio > Menu Music: "Chapter 4 / Main Menu", "The Magician"
     (the old "final boss", same song), and 3 new "Unused 1 / 2 / 3
     (arcade)": the arcade's cut songs (need the arcade files; they
-    play through the arcade sound board, also with Sound = PC)
+    play through the arcade sound board, also with Sound Effects Source = PC)
 [ ] Video > Aspect says "16:9" instead of "Widescreen"
 [ ] Cut-scene viewer > Actors > Sophie (zombie): her hair, face and
     dress look right now (arcade models)

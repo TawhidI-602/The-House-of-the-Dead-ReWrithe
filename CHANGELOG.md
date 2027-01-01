@@ -3,6 +3,111 @@
 All notable changes for players. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/). The game shows this version's section once after an update and in
 Options > System > What's New.
+## [1.5.0] - 2027-01-01
+
+**The HOTD2 Add-on.** If you own The House of the Dead 2, drop your own arcade dump into the setup and ReWrithe builds the
+add-on from it on your PC: HOTD2's look and sound in HOTD1. No game data comes with ReWrithe. The full list of changes, with
+the details for modders, is in docs/changelog/1.5.0.md.
+
+### Added
+- **HOTD2 Add-on** (Options > System > Repair / Change Files > HOTD2 Add-on): HOTD2's characters, zombies, slugs, frogs, bats, worms,
+  bosses, civilians and their voices, HUD, chapter cards, crosshairs, gun, shot hits, blood, items, music and car, each with
+  its own switch and an example picture. The PC version of HOTD2 is optional and adds the HOTD1 recap scene, its bodies and
+  three more crosshairs. The file formats are known thanks to HOTD2RE by GitFist and Typing of the Dead EX by Tenome.
+- **Prototype Add-on** (Options > System > Repair / Change Files > Prototype Add-on): if you own a dump of the 1997 arcade
+  prototype, its title logo (also with a second "The", which the prototype does not have), first two chapter cards, Continue and Game Over screens, two boss pictures, Cyril's axe and
+  Kenfis (a dog without wings) in the normal game, each with its own switch. No game data comes with ReWrithe.
+- **Character Creator** (Extras, Experimental): make your own character from the game's bodies, heads, tops and bottoms, with
+  your colors, size, hurt sound and blood, and share it as a code. Colored hair and beards keep their strands.
+- **More characters**: play as the zombies, The Magician or Syndy (Character Select and PC Mode). Character Select also comes
+  before Survival, Boss Mode and The Typing of the Dead 0.
+- **Every HOTD1 creature is playable**: the little ones and all the others, the cut ones too. Online, everyone sees them; a HOTD2 character is seen as itself by players who have the pack too.
+- **The cut creatures fight** (Survival and Horde only): Syndy, Debu, Disiprin, Neozom, Baba, MrG and Lubin, with their own cries,
+  wounds, torn-off parts and hit reactions. Arcade and PC Mode stay as the original has them.
+  Syndy keeps her own walk and pose from the game's files and swings her mallet in both hands.
+- **Custom Soundtracks** (Options > Audio): your own song, or any of the games', for the menu, each chapter, the bosses, the
+  Magician and the ending credits.
+  Drop .mp3 / .ogg / .wav files into the Custom Soundtracks folder.
+- **Music and sound effects apart** (Options > Audio): pick the arcade or the PC sound for each.
+- **Survival** (Experimental): a new arena, Chapter 2's dining hall, and **Special Rounds**: the dogs, the slugs, the little creatures,
+  the bats, the axe throwers, Harris or the falling Ebitans, with a free Max Ammo at the end.
+- **Survival high scores for each arena** (#95): the ten best of each, and an All Arenas table.
+- **Shot Damage** (Options > Gameplay, #65): 25-400 % in Story and Horde. Anything but 100 % enters no high score table.
+- **The Typing of the Dead 0** (Experimental): Word Size and Word Speed (#128), Word Randomizer, spaces typed for you, and the
+  players carry a typewriter in the cut-scenes.
+- **Modding**: a guide for every kind of mod (docs/modding.md), mods and languages by drag and drop, mod packs, rigged
+  characters, playable characters, custom HUDs, crosshairs, chapter cards, sounds, music and Survival arenas.
+- **HOTD2 Effects** (Options > Mods, Experimental): dead creatures sink into a pool of blood, as in HOTD2.
+- **RS3 Reaper light gun** (Options > Controls > Light Gun Feedback, Windows, #115): recoil on every shot, the slide locks when empty,
+  the ammo lights, and a rumble when you are hit. One or two guns, found by themselves. By vdlex0; thanks to mindcycle11.
+- French improved by a native speaker, PhobosAnomaly666 (#130).
+- Blink Smoothing (Options > Video): things that blink out every second frame are drawn see-through instead.
+- Start Straight Into Arcade boots like a cabinet and returns to the attract (#114). A Freeze Key (Pause / Break) holds the
+  game with no menu (#112).
+- Android phone / tablet build (Experimental, not tested on a device).
+
+### Changed
+- The Mods page and all settings pages are redone: a list on the left, the details on the right.
+- Video > Aspect: "16:9" keeps a real 16:9 picture on an ultrawide screen; "Fill" is the old behavior (#122).
+- The attract's "1998, 12, 18" card fills a widescreen picture.
+- Horde: every section mixes its creatures, all seven cut ones among them, instead of sending the same one again and again.
+- Horde and Survival: faster reloads that differ by weapon, a picture of your weapon, and slower runners.
+- Character Select with 3-4 players: everyone picks with their own controller, all over the page, and player 1's controller
+  starts the game.
+- The Typing of the Dead 0: creatures attack only when their word's time is up, and hidden creatures have no word.
+- The Typing of the Dead 0: a phrase typed on a boss fires one shot at its weak spot, no longer a burst.
+- PC models with PC Renderer: Direct3D look like the 1998 Direct3D game: colors, fades, see-through polygons, the grey scenes
+  (#103).
+- Faster: Chapter 1 takes about 40 % less time a frame than in 1.4.1. Survival no longer stutters in the middle of the
+  first round.
+- The arcade music plays at the real cabinet's speed (#26): each song's loop is within about 0.2 % of recordings of the
+  real board (it was up to 3.5 % fast). For Sound Chip: Accurate.
+- Chapters load faster, and the HOTD2 Add-on needs about a third less memory. The menu no longer stops for a second after it
+  opens, and the very first start prepares the graphics in the background (it stopped the menu for up to 11 seconds).
+
+### Fixed
+- 2-4 players out of lives at once: every CONTINUE? stands next to its own number, and none (nor GAME OVER) loses its first
+  letter. Lives above 5 look the same for all four players.
+- HOTD2 Add-on, 3-4 players: hurt marks in each player's color: red, blue, green, yellow. CONTINUE? no longer runs off the screen.
+- 3-4 players: a HOTD2 or custom character picked for player 3 or 4 is now in the cut-scenes too, and keeps green or yellow (lamps,
+  label, gun flash, crosshair, hurt marks). Rogan as player 3 or 4 wears his coat in every cut-scene.
+- Starting a chapter or a boss with fewer lives than Max Lives no longer shows extra lamps for a moment (with the HOTD2 Add-on
+  also during a boss's intro).
+- Pause: with the mouse resting on Exit, choosing Continue with the arrow keys and Enter no longer ends the game.
+- Survival, Chapter 4's roof: no more freeze of almost a second in the first round. With the HOTD2 Add-on, no hitch at the
+  first subtitle.
+- Linux, Steam Deck and macOS: mods written on Windows (a model named as models\q.obj in mod.ini) load too.
+- Menu: on a slow PC the main menu no longer fades away while it loads and swallows the first key.
+- Quitting after a visit to the Jukebox no longer leaves four hidden copies of the game measuring songs in the background.
+- Classic menus in Russian, Japanese, Chinese, Arabic and the other languages with their own letters: rows at full size and in
+  their colors (they were small and gray).
+- Long or translated menu texts no longer overlap or get cut off (setting names and values, PC Mode's character select, the Mods, Cut-scenes and Gallery pages).
+- The setup's explanations of a wrong or damaged file are in all 33 languages (they were English).
+- Settings, scores, unlocks and characters that cannot be written (read-only folder, full disk) now show one notice; a full disk no longer empties a score table.
+- A half-downloaded .zip, a folder that cannot be written (read-only, disk full, path too long) and a damaged mod song now say what is wrong; a zip of another game is no longer called a disc image.
+- Languages: the Remake settings pages were English in every language; Japanese, Chinese and Thai descriptions were cut off; Open Mods Log was not translated.
+- Arcade models: flickering windows, decals and other overlapping surfaces, mostly on AMD cards (#66, #129).
+- Arcade models: the canal water in Chapter 1 no longer turns into long streaks (#59).
+- PC models: black kitchen walls in Chapter 2, see-through barrels and dying creatures (#103); the film scratches on the chapter
+  cards cover the whole screen again (#102).
+- Music Off and Music Volume 0 % also silence the arcade's songs (#120). Sound: Arcade also plays the arcade's menu song (#105).
+- Online with four players from the menu: "Player 2's game is different at the start" (#117).
+- Horde: creatures that turned away and stood still for good (#127); the freeze after killing Chapter 4's second boss with a very
+  strong shot (#101); creatures no longer appear beside the camera.
+- Survival and Horde: Syndy's boots no longer sink into the ground.
+- Survival: long games no longer crash around round 26.
+- Solo Player Seat: Player 2 no longer shows the desktop's cursor over the game (#88).
+- Light guns: F9 (calibration) needs Shift while you play, so a border button no longer starts it (#104).
+- VR: holding the trigger skips cut-scenes wherever you point (#116).
+- Korean: the name of Horde (#108).
+- Prototype Add-on: Kenfis as a choice (Automatic, Version 1-3, Off); build the add-on again to get it.
+- HOTD2: Franklin's see-through plates show what is inside; mouths and eyes no longer take the blood color in the Character Creator.
+- Mod pack pages: All On / All Off; the preview picture is the picked row's, also for the Title Logo.
+- Character Creator and Gallery: characters start paused (Play button), HOTD2 creatures stand instead of walking, the Burner's feet face forward, zombie portraits fit, and playable creatures no longer show a human hand in cut-scenes.
+
+### Known issues
+- Survival, Horde, The Typing of the Dead 0, the Character Creator and VR are experimental.
+- With the HOTD2 Add-on a chapter takes longer to load.
 
 ## [1.4.1] - 2026-11-13
 
@@ -328,7 +433,7 @@ off, and where.
 
 ### Added
 - The whole game, Chapters 1-4 and the ending, from your own arcade ROMs (MAME's "hotd", Revision A) and 1998 PC game.
-- Arcade mode for 1-4 players with the arcade's (1996) or the PC's (1998) models.
+- Arcade mode for 1-4 players with the arcade's (1997) or the PC's (1998) models.
 - PC Mode and Boss Mode with the 1998 PC's rules; Chapter Select; High Scores with name entry.
 - Two menu styles: the 1998 PC's menu and a widescreen "Remake" menu.
 - Online co-op for up to 4 PCs (LAN or internet, a share code, encrypted).

@@ -104,6 +104,9 @@ public:
         } left;
     };
     Aim takeAim();
+    // vr116 (issue #116): either trigger held now, wherever it points (Aim::held is the gun's pull at an aim that counts
+    // only); main.cpp's Hold to Skip Cut-scenes reads it
+    bool triggerHeld() const { return anyTriggerHeld_; }
     // dual pistols now (main.cpp each tick: vr.ini dual_pistols, or Survival's Double Pistols in player 1's
     // hands): the left controller holds the mirrored gun hand, aims and fires for itself
     bool dual = false;
@@ -252,6 +255,7 @@ private:
     // are taken as held (the trigger that left the attract never clicks a menu item; the click on Arcade never shoots)
     bool lastPanel_ = false;
     bool pressHeld_ = false;   // (Aim::press's edge)
+    bool anyTriggerHeld_ = false;   // (triggerHeld: either trigger, 0.6 down / 0.4 up)
     bool stickHeld_ = false;   // (vrweapon: Aim::weaponStep's edge: the stick back near the middle first)
     uint64_t lastBeginNs_ = 0;   // (where's frame gaps)
     void noteFrame();
@@ -293,7 +297,8 @@ private:
     // vrfade: this frame's full-screen fades (game::Hud::screenFade: the white fade's alpha, the cover 0 / 1 black /
     // 2 white, the PC fade's level), drawn over the whole of each eye (and the cinema / spectator picture): under the
     // 2D (the white fade, the cover) or over it (the PC fade). The bound framebuffer's whole viewport
-    float fadeWhite_ = 0.0f, fadePc_ = 1.0f;
+    float fadeWhite_ = 0.0f, fadePc_ = 1.0f, fadeD3dGrey_ = 0.0f;   // (pcgfx3: Hud::ScreenFade::d3dGrey)
+    bool fadePcD3d_ = false;   // (pcgfx3: Hud::pcD3dLook: fadePc_ as the Direct3D driver's quad)
     int fadeCover_ = 0;
     void drawFades(bool under);
 

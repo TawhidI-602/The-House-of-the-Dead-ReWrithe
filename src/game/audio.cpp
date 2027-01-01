@@ -1,8 +1,13 @@
 // Sound and music from the PC port's files (audio.h). UNVERIFIED (teaser): the cue table is read as the PC's
 // sound_cue (0x412000) reads it; the mixing (voice count, volume curve, no panning) is our own.
 #include "game/audio.h"
+#include "port/hurt_set.h"
+#include "game/hotd2hits.h"
 
 #include "assets/archive.h"
+#include "assets/mod_audio.h"
+#include "game/civ_voice.h"
+#include "assets/mod_log.h"
 #include "assets/pc_files.h"
 #ifdef HOTD_HAVE_ARCADE_SOUND
 #include "audio/sound_board.h"
@@ -41,6 +46,7 @@ constexpr int kRate = 44100;
 // begins or ends away from its centre 128, e.g. GAMESNDS sample 13 = the reload / bony-hand click): 3 ms, also over a
 // one-shot's last 3 ms
 constexpr float kFade = kRate * 0.003f;
+constexpr float kMusicOut = 0.4f;   // s, a song going out (Audio::fadeMusic)
 constexpr float kSfxGain = 0.5f;     // the PC effects' level (x the sample's volume and the effects setting)
 // the PC sound's master level (effects and music; 2026-10-19): about the arcade board's loudness on the same Chapter 1
 // run (autofire, 6000 frames, docs/teaser_status/audio_fixes.md), the soft limiter above 0.7 rarely reached
@@ -142,6 +148,7 @@ struct Audio::Music {
     uint64_t pcmFrames = 0, pcmPos = 0;
     int channels = 2, rate = kRate;
     bool loop = true;
+    uint64_t loopFrom = 0, loopEnd = 0;   // h2play: a WAV's own loop (its "smpl" chunk), frames: after loopEnd (0: the end) from loopFrom on
     uint64_t played = 0, total = 0;   // frames since the start (or the last loop) / in the file (0: not known)
     int loops = 0;
     std::vector<float> buf;    // decoded frames (stereo), at the track's rate
@@ -163,7 +170,8 @@ struct Audio::Music {
         if (pcm) {
             const int ch = std::max(1, channels);
             int n = 0;
-            for (; n < 2048 && pcmPos < pcmFrames; ++n, ++pcmPos) {
+            const uint64_t end = loop && loopEnd ? loopEnd : pcmFrames;
+            for (; n < 2048 && pcmPos < end; ++n, ++pcmPos) {
                 const int16_t* f = pcm + pcmPos * uint64_t(ch);
                 tmp[n * 2] = float(f[0]) / 32768.0f;
                 tmp[n * 2 + 1] = float(f[ch > 1 ? 1 : 0]) / 32768.0f;
@@ -206,8 +214,9 @@ struct Audio::Music {
             int n = decode(tmp);
             if (n == 0 && loop) {
                 rewind();
+                pcmPos = loopFrom;
                 n = decode(tmp);
-                played = 0;
+                played = loopFrom;
                 ++loops;
             }
             if (n == 0)
@@ -241,11 +250,78 @@ struct Audio::Music {
 Audio::Audio() = default;
 Audio::~Audio() { shutdown(); }
 
+// The hurt cries cut from longer sounds of the game (port/hurt_set.h; user 2026-12-28). In the sample ROM they are 8-bit, the
+// bytes of each word swapped; found by matching the board's own output
+namespace {
+struct CutCry {
+    uint32_t code, from;     // ours, and the arcade's code of the whole sound
+    const char* pcFile;      // the PC's file of it
+    size_t at;               // where it starts in the sample ROM
+    int rate;
+    double start, length, fade;   // seconds
+};
+constexpr CutCry kCutCries[] = {
+    // the women's: the researchers' "Oh no!" up to its n, their "No!" after its n
+    {port::hurt::kWomanCry, 0xA01329u, "OHNO", 0x4140B0, 11025, 0.02, 0.46, 0.08},
+    {port::hurt::kWomanCry + 1, 0xA01328u, "NO_F3", 0x412612, 11025, 0.13, 0.46, 0.12},
+};
+static_assert(std::size(kCutCries) == Audio::kCutCryCount);
+constexpr size_t cutBytes(const CutCry& c) { return (size_t((c.start + c.length) * c.rate) + 2) & ~size_t(1); }
+
+int cutCryOf(uint32_t code)
+{
+    for (size_t i = 0; i < std::size(kCutCries); ++i)
+        if (kCutCries[i].code == code) return int(i);
+    return -1;
+}
+}
+
+bool Audio::makeCutCry(int k, const std::vector<int16_t>& all, int rate)
+{
+    const CutCry& c = kCutCries[k];
+    const size_t from = std::min(all.size(), size_t(c.start * rate)), n = std::min(all.size() - from, size_t(c.length * rate));
+    if (n < size_t(rate) / 5) return false;
+    const int16_t* pcm = all.data() + from;
+    double sum = 0, peak = 1;
+    for (size_t i = 0; i < n; ++i) sum += double(pcm[i]) * pcm[i], peak = std::max(peak, std::abs(double(pcm[i])));
+    const double gain = std::min(0.95 * 32767 / peak, 0.20 * 32767 / std::max(1.0, std::sqrt(sum / double(n))));   // (the civilians' cries: 0.18-0.26)
+    auto w = std::make_shared<ModWav>();
+    w->rate = rate;
+    const double in = rate * 0.005, out = rate * c.fade;   // (no click at either end)
+    for (size_t i = 0; i < n; ++i)
+        w->pcm.push_back(int16_t(pcm[i] * gain * std::min({1.0, double(i) / in, double(n - i) / out})));
+    cutCry_[k] = std::move(w);
+    return true;
+}
+
+void Audio::playCutCry(int k)
+{
+    std::lock_guard<std::recursive_mutex> g(lock_);
+    const CutCry& c = kCutCries[k];
+    if (!cutCry_[k]) {
+        std::vector<int16_t> pcm;
+        int rate = c.rate;
+        if (const auto& rom = cutCryRom_[k]; !rom.empty()) {
+            for (size_t i = 0; i < rom.size(); ++i) pcm.push_back(int16_t(int8_t(rom[i ^ 1]) * 256));
+        } else if (const auto* d = loadOneShot(c.pcFile)) {
+            const int cue = pcCueOf(c.from);
+            const int s = cue >= 0 && cue < int(cues_.size()) ? cues_[size_t(cue)].value & 0xFFFF : -1;
+            rate = s >= 0 && s < int(samples_.size()) && samples_[size_t(s)].rate ? int(samples_[size_t(s)].rate) : 11025;
+            for (uint8_t b : *d) pcm.push_back(int16_t((int(b) - 128) * 256));
+        }
+        if (!makeCutCry(k, pcm, rate)) return;
+    }
+    startModVoice(cutCry_[k].get(), -1, false, 1.0f);
+}
+
 bool Audio::startBoard(const std::vector<uint8_t>& program, const std::vector<uint8_t>& samples, std::string& err)
 {
 #ifdef HOTD_HAVE_ARCADE_SOUND
     std::lock_guard<std::recursive_mutex> g(lock_);
     std::lock_guard<std::mutex> bl(boardLock_);
+    for (int k = 0; k < kCutCryCount; ++k)
+        if (const CutCry& c = kCutCries[k]; samples.size() >= c.at + cutBytes(c))
+            cutCryRom_[k].assign(samples.begin() + c.at, samples.begin() + c.at + cutBytes(c));
     if (!board_)
         board_ = std::make_unique<audio::SoundBoard>();
     const bool ok = board_->load(program, samples, err);
@@ -259,6 +335,7 @@ bool Audio::startBoard(const std::vector<uint8_t>& program, const std::vector<ui
         return false;
     }
     boardOn_ = true;
+    boardMusicGain();
     boardHeld_ = false;
     return true;
 #else
@@ -271,6 +348,7 @@ bool Audio::startBoard(const std::vector<uint8_t>& program, const std::vector<ui
 
 void Audio::resetBoard()
 {
+    lastBoardSong_ = 0;   // (#120: the board starts over: no song is requested)
 #ifdef HOTD_HAVE_ARCADE_SOUND
     std::lock_guard<std::recursive_mutex> g(lock_);
     if (boardOn_ && board_) {
@@ -526,10 +604,17 @@ bool Audio::init(const std::string& pcRoot, bool device, std::string& err)
 {
     root_ = pcRoot;
     tracksIndexed_ = false;
+    noPcCues_ = false;
     for (const auto& [code, cue] : kCueMap)
         cueMap_[code] = cue;
-    if (!loadCueTable(findPath(pcRoot, "THOTD.EXE"), err) || !loadBank(findPath(pcRoot, "SOUND/GAMESNDS.RBH"), err))
-        return false;
+    if (!loadCueTable(findPath(pcRoot, "THOTD.EXE"), err) || !loadBank(findPath(pcRoot, "SOUND/GAMESNDS.RBH"), err)) {
+        if (!pcOptional)
+            return false;
+        cues_.clear(), samples_.clear(), bank_.clear();
+        noPcCues_ = true;
+        note("sound: " + err + ": the arcade sound board alone");
+        err.clear();
+    }
     // spanish: GAMESNDS.RBH's dubbed sample from the Spanish copy (its sample table is the US one: the same place);
     // its other change, the reload voice (sample 36) made silent, is not taken (the reload voice stays)
     if (!voiceDir_.empty() && voiceDir_ != pcRoot) {
@@ -903,6 +988,8 @@ int Audio::pcCueOf(uint32_t arcadeCode) const
 
 bool Audio::isMusicCode(uint32_t arcadeCode) const
 {
+    if (noPcCues_)   // (no PC files: the board's song codes themselves)
+        return (arcadeCode >= 0xA01000u && arcadeCode <= 0xA0100Eu) || arcadeCode == 0xA00002u;
     const int n = pcCueOf(arcadeCode);
     if (n < 0 || n >= int(cues_.size()))
         return false;
@@ -912,6 +999,8 @@ bool Audio::isMusicCode(uint32_t arcadeCode) const
 
 bool Audio::isMusicStart(uint32_t arcadeCode) const
 {
+    if (noPcCues_)
+        return arcadeCode >= 0xA01000u && arcadeCode <= 0xA0100Eu;
     const int n = pcCueOf(arcadeCode);
     return n >= 0 && n < int(cues_.size()) && cues_[size_t(n)].type == 3 && cues_[size_t(n)].value != -1;
 }
@@ -1057,7 +1146,7 @@ bool Audio::playExtra(const std::string& dir, const std::string& name, int cue, 
     // mono: its sound set-up). One copy per board, made on first use; the file on disk is left as it is
     static const bool raw = std::getenv("HOTD_TOTD_RAWWAV") != nullptr;   // (testing: the WAV as before, 8-bit at its rate)
     const bool degrade = normalize > 0.0f && !raw;
-    const std::string key = degrade ? name + (boardOn_ ? "#arcade" : "#pc") : name;
+    const std::string key = degrade ? name + (sfxOnBoard() ? "#arcade" : "#pc") : name;
     auto it = extras_.find(key);
     if (it == extras_.end()) {
         Extra e;
@@ -1066,11 +1155,11 @@ bool Audio::playExtra(const std::string& dir, const std::string& name, int cue, 
         s.bits = 8, s.unk = -1, s.source = 3;
         std::vector<float> wav;
         if (degrade && readWavF(dir + "/" + name + ".wav", wav, rate)) {
-            const uint32_t to = boardOn_ ? 22050u : 11025u;
+            const uint32_t to = sfxOnBoard() ? 22050u : 11025u;
             e.data = degrade8(wav, rate, to, normalize);
             e.file = true;
             s.rate = to;
-            note("typing: " + dir + "/" + name + ".wav as " + (boardOn_ ? "the arcade board's" : "the PC's") + " 8-bit " + std::to_string(to) + " Hz");
+            note("typing: " + dir + "/" + name + ".wav as " + (sfxOnBoard() ? "the arcade board's" : "the PC's") + " 8-bit " + std::to_string(to) + " Hz");
         } else if (readWav8(dir + "/" + name + ".wav", e.data, rate)) {
             e.file = true;
             s.rate = rate;
@@ -1124,9 +1213,177 @@ bool Audio::playExtra(const std::string& dir, const std::string& name, int cue, 
     return ok;
 }
 
+// modkit (docs/modding.md "Folder layout"): a mod's sound file (.wav: PCM 8 / 16 / 24-bit or float, any channels and rate; .ogg
+// with stb_vorbis) as 16-bit mono at its own rate, decoded once and kept (the voices that play it point into it)
+const Audio::ModWav* Audio::loadModWav(const std::string& path)
+{
+    auto it = modWavs_.find(path);
+    if (it != modWavs_.end())
+        return it->second.pcm.empty() ? nullptr : &it->second;
+    hotd::modlog::AssetScope modScope(path);   // (modsfolder: a crash while decoding names the mod)
+    ModWav w;
+    std::vector<float> f;
+    const std::string ext = [&] { const size_t d = path.rfind('.'); std::string e = d == std::string::npos ? "" : path.substr(d + 1);
+                                  for (char& c : e) c = char(std::tolower(static_cast<unsigned char>(c))); return e; }();
+    if (ext == "wav") {
+        readWavF(path, f, w.rate);
+    }
+#ifdef HOTD_HAVE_STB_VORBIS
+    else if (ext == "ogg") {
+        std::vector<uint8_t> d;
+        if (pcfs::readFile(path, d) && !d.empty()) {
+            int ch = 0, rate = 0;
+            short* pcm = nullptr;
+            const int n = stb_vorbis_decode_memory(d.data(), int(d.size()), &ch, &rate, &pcm);
+            if (n > 0 && pcm && ch > 0) {
+                f.resize(size_t(n));
+                for (int i = 0; i < n; ++i) {
+                    float s = 0;
+                    for (int c = 0; c < ch; ++c) s += pcm[size_t(i) * size_t(ch) + size_t(c)] / 32768.0f;
+                    f[size_t(i)] = s / float(ch);
+                }
+                w.rate = uint32_t(rate);
+            }
+            std::free(pcm);
+        }
+    }
+#endif
+    if (f.empty() || w.rate == 0) {
+        { note("mods: cannot read the sound " + path + " (a PCM .wav or an .ogg)"); hotd::modlog::warn("mods: %s: cannot read the sound (a PCM .wav or an .ogg; the game's own sound plays)\n", path.c_str()); }
+    } else {
+        w.pcm.resize(f.size());
+        for (size_t i = 0; i < f.size(); ++i)
+            w.pcm[i] = int16_t(std::clamp(int(std::lround(f[i] * 32767.0f)), -32768, 32767));
+    }
+    auto& slot = modWavs_[path] = std::move(w);
+    return slot.pcm.empty() ? nullptr : &slot;
+}
+
+// a mod's sound for PC cue `cue` (arcadeCode: sounds\code_<hex> first, when not 0): it starts on the cue's own sample slot
+// (so the game's stop cues end it), looping where the cue's sample loops, at full level (the file's own loudness)
+bool Audio::playModSound(int cue, uint32_t arcadeCode)
+{
+    const bool cueOk = cue >= 0 && cue < int(cues_.size()) && (cues_[size_t(cue)].type == 1 || cues_[size_t(cue)].type == 4);
+    std::string path = arcadeCode ? hotd::modSoundFile(-1, arcadeCode) : std::string();
+    if (path.empty() && cueOk)
+        path = hotd::modSoundFile(cue, 0);
+    if (path.empty())
+        return false;
+    if (!leaveOut_.empty() && path.compare(0, leaveOut_.size(), leaveOut_) == 0) {   // zombielook
+        if (traceCues)
+            std::printf("[sound %llu] cue %d: a HOTD1-look creature: %s left out\n", (unsigned long long)frameNo, cue, path.c_str());
+        return false;
+    }
+    if (path.size() > 6 && path.compare(path.size() - 6, 6, ".remap") == 0) {   // "game:<cue>": the game's own cue plays instead
+        std::ifstream rf(path);
+        std::string line;
+        const int other = std::getline(rf, line) && line.rfind("game:", 0) == 0 ? std::atoi(line.c_str() + 5) : -1;
+        if (other < 0 || other >= int(cues_.size()) || other == cue) {
+            { note("mods: " + path + ": expected one line, game:<cue number>"); hotd::modlog::warn("mods: %s: expected one line, game:<cue number>\n", path.c_str()); }
+            return false;
+        }
+        if (traceCues)
+            std::printf("[sound %llu] cue %d code 0x%06X -> the game's own cue %d (the mod's %s)\n", (unsigned long long)frameNo, cue,
+                        arcadeCode, other, path.c_str());
+        const bool was = bypassMod_;
+        bypassMod_ = true;
+        pcCue(other);
+        bypassMod_ = was;
+        return true;
+    }
+    const ModWav* w = loadModWav(path);
+    if (!w)
+        return false;   // (logged once: the game's own sound plays)
+    const int slot = cueOk ? (cues_[size_t(cue)].value & 0xFFFF) : -1;
+    std::lock_guard<std::recursive_mutex> g(lock_);
+    startModVoice(w, slot, cueOk && cueLoops(cue), 1.0f);
+    if (traceCues)
+        std::printf("[sound %llu] cue %d code 0x%06X -> the mod's %s\n", (unsigned long long)frameNo, cue, arcadeCode, path.c_str());
+    return true;
+}
+
+void Audio::startModVoice(const ModWav* w, int slot, bool loop, float volume)   // (lock_ held)
+{
+    const double recent = double(w->rate) / 15.0;
+    Voice* v = nullptr;
+    for (Voice& x : voices_)
+        if (x.wide == w->pcm.data() && x.pos < recent && !x.held)
+            v = &x;
+    if (!v) {
+        v = &voices_[0];
+        for (Voice& x : voices_) {
+            if (!x.data) { v = &x; break; }
+            if (x.pos / std::max<uint32_t>(x.length, 1) > v->pos / std::max<uint32_t>(v->length, 1))
+                v = &x;
+        }
+    }
+    cut(*v);
+    v->wide = w->pcm.data();
+    v->data = reinterpret_cast<const uint8_t*>(w->pcm.data());
+    v->length = uint32_t(w->pcm.size());
+    v->loopStart = 0;
+    v->loop = loop;
+    v->pos = 0;
+    v->step = double(w->rate) / kRate;
+    v->volume = volume;
+    v->sample = slot;
+    v->held = false;
+    v->quiet = quietEffects_ && !v->loop;
+    v->direct = false;
+}
+
+// hotd --export-all (docs/modding.md): each cue that plays a sample, as sounds\cue<N>_<label>.wav (16-bit mono, the sample's
+// own rate): the name a mod uses. `index` rows: cue, file, what it is, seconds; `songs`: the CD tracks found (number, file)
+int Audio::exportSounds(const std::string& folder, std::vector<std::string>& index, std::vector<std::string>& songs)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(fs::path(folder) / "sounds", ec);
+    int written = 0;
+    for (size_t n = 0; n < cues_.size(); ++n) {
+        const Cue& c = cues_[n];
+        const int k = c.value & 0xFFFF;
+        std::vector<uint8_t> d;
+        uint32_t rate = 11025;
+        if (c.type == 1 && k >= 0 && k < int(samples_.size()) && samples_[size_t(k)].source == 1 &&
+            samples_[size_t(k)].offset + samples_[size_t(k)].length <= bank_.size()) {
+            const SampleInfo& s = samples_[size_t(k)];
+            d.assign(bank_.begin() + s.offset, bank_.begin() + s.offset + s.length);
+            rate = s.rate ? s.rate : 11025;
+        } else if (c.type == 4 && k >= 0 && k < int(samples_.size())) {
+            if (const auto* o = loadOneShot(c.name))
+                d = *o, rate = samples_[size_t(k)].rate ? samples_[size_t(k)].rate : 22050;
+        }
+        if (d.empty())
+            continue;
+        std::string label = c.type == 4 ? "O_" + c.name : "sample" + std::to_string(k);
+        for (char& ch : label) if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
+        char name[96];
+        std::snprintf(name, sizeof name, "cue%d_%s.wav", int(n), label.c_str());
+        std::ofstream o(fs::path(folder) / "sounds" / name, std::ios::binary);
+        if (!o)
+            continue;
+        const uint32_t bytes = uint32_t(d.size()) * 2;
+        auto w32 = [&](uint32_t v) { o.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w16 = [&](uint16_t v) { o.write(reinterpret_cast<const char*>(&v), 2); };
+        o.write("RIFF", 4); w32(36 + bytes); o.write("WAVEfmt ", 8); w32(16); w16(1); w16(1); w32(rate); w32(rate * 2); w16(2); w16(16);
+        o.write("data", 4); w32(bytes);
+        for (uint8_t b : d) w16(uint16_t(int16_t((int(b) - 128) * 256)));
+        ++written;
+        char row[256];
+        std::snprintf(row, sizeof row, "%zu\tsounds/%s\t%s\t%.2f", n, name, describe(int(n)).c_str(), double(d.size()) / double(rate));
+        index.push_back(row);
+    }
+    if (!tracksIndexed_)
+        indexTracks();
+    for (const auto& [track, tf] : tracks_)
+        songs.push_back(std::to_string(track) + "\t" + tf.path + "\t" + tf.where);
+    return written;
+}
+
 std::string Audio::extraSource(const std::string& name) const
 {
-    auto it = extras_.find(name + (boardOn_ ? "#arcade" : "#pc"));
+    auto it = extras_.find(name + (sfxOnBoard() ? "#arcade" : "#pc"));
     if (it == extras_.end())
         it = extras_.find(name);
     return it == extras_.end() || it->second.sample < 0 ? std::string() : it->second.file ? "file" : "stand-in";
@@ -1196,19 +1453,60 @@ void Audio::cue(uint32_t arcadeCode)
     // (testing / trailer: HOTD_MUTE_CODE=0xA01472 leaves that one code out, e.g. the attract's white flash)
     static const uint32_t muted = std::getenv("HOTD_MUTE_CODE") ? uint32_t(std::strtoul(std::getenv("HOTD_MUTE_CODE"), nullptr, 0)) : 0u;
     if (muted && arcadeCode == muted) return;
+    // rigchars (game/modchars.h): a rig mod character's own cry (its codes: the mod's files only; none: nothing)
+    if (civ::isCode(arcadeCode)) {   // civvoices (game/civ_voice.h): an On mod's civilian voice
+        if (traceCues)
+            std::printf("[sound %llu] 0x%06X -> a civilian's voice (%s)\n", (unsigned long long)frameNo, arcadeCode,
+                        hotd::modSoundFile(-1, arcadeCode).c_str());
+        playModSound(-1, arcadeCode);
+        return;
+    }
+    if (const int k = cutCryOf(arcadeCode); k >= 0) {
+        if (traceCues)
+            std::printf("[sound %llu] 0x%06X -> the start of 0x%06X (%s)\n", (unsigned long long)frameNo, arcadeCode, kCutCries[k].from,
+                        cutCryRom_[k].empty() ? "PC" : "arcade");
+        playCutCry(k);
+        return;
+    }
+    if (arcadeCode >= 0xA0F000u && arcadeCode < 0xA0F400u) {
+        if (traceCues)
+            std::printf("[sound %llu] 0x%06X -> a mod character's cry (%s)\n", (unsigned long long)frameNo, arcadeCode,
+                        hotd::modSoundFile(-1, arcadeCode).c_str());
+        playModSound(-1, arcadeCode);
+        return;
+    }
+    // worldhits (game/hotd2hits.h): a HOTD2 pack's hit sounds, codes of the pack's own files only
+    if (isHitCue(arcadeCode)) {
+        playModSound(-1, arcadeCode);
+        return;
+    }
     ++codeCount[arcadeCode];
     auto it = cueMap_.find(arcadeCode);
     if (traceCues) {
         std::printf("[sound %llu] 0x%06X -> %s\n", (unsigned long long)frameNo, arcadeCode,
                     it == cueMap_.end() ? "no PC cue" : ("cue " + std::to_string(it->second) + " " + describe(it->second)).c_str());
     }
+    if (arcadeCode == 0xA00301u && (boardOn_ || pickOn_ || modMusicOn_ || lastPcPicked_))
+        fadeMusic();   // (and on to the board, for its own song)
     if (!reloadVoice_ && it != cueMap_.end() && it->second == kReloadCue) {   // spanish: Reload Voice Off (the board's too)
         if (traceCues)
             std::printf("[sound %llu] 0x%06X -> left out (Reload Voice: Off)\n", (unsigned long long)frameNo, arcadeCode);
         return;
     }
+    if (isMusicStart(arcadeCode))   // #120: what the game last asked for (kept while muted: turning the music on restarts it)
+        lastBoardSong_ = arcadeCode;
+    else if (isMusicCode(arcadeCode))
+        lastBoardSong_ = 0;   // a music-off code: nothing should be playing
 #ifdef HOTD_HAVE_ARCADE_SOUND
-    if (boardOn_) {   // the arcade board plays every code itself (0xBExxxx too)
+    if (boardOn_) {   // the arcade board plays every code itself (0xBExxxx too), but what a PC source takes
+        if (!boardOnly_ && pcPart(arcadeCode, it == cueMap_.end() ? -1 : it->second))
+            return;
+        // GitHub #120: no song starts while the music is off / at volume 0 (the board's music has no level of its own)
+        if (musicMuted() && isMusicStart(arcadeCode)) {
+            if (traceCues)
+                std::printf("[sound %llu] 0x%06X -> left out (music off / volume 0)\n", (unsigned long long)frameNo, arcadeCode);
+            return;
+        }
         // spanish: Voice = Spanish: a dubbed line plays the Spanish copy's sample instead of the board's English one
         if (!voiceDir_.empty() && it != cueMap_.end() && isVoiceCue(it->second)) {
             if (traceCues)
@@ -1216,6 +1514,23 @@ void Audio::cue(uint32_t arcadeCode)
                             arcadeCode, it->second);
             pcCue(it->second);
             return;
+        }
+        // modkit (docs/modding.md): a mod's sound or song for this code / its cue plays instead of the board's; a mod's
+        // song ends when the board is sent a music code (another song or music off)
+        if (hotd::modAudioAny() && !pickedSong_ && !bypassMod_) {
+            const int mc = it != cueMap_.end() ? it->second : -1;
+            if (playModSound(mc, arcadeCode))
+                return;
+            if (mc >= 0 && mc < int(cues_.size()) && cues_[size_t(mc)].type == 3 && cues_[size_t(mc)].value != -1 &&
+                !hotd::modMusicFile(cues_[size_t(mc)].value, chapter).empty()) {
+                if (!boardCommand(0xA00002)) board_->command(0xA00002);   // (the board's own song ends)
+                pcCue(mc);
+                return;
+            }
+            if (modMusicOn_ && isMusicCode(arcadeCode)) {
+                stopMusic();
+                modMusicOn_ = false;
+            }
         }
         if (!boardCommand(arcadeCode))   // (audioload: into the ring at its frame, or directly)
             board_->command(arcadeCode);
@@ -1251,6 +1566,182 @@ void Audio::cue(uint32_t arcadeCode)
     pcCue(it->second);
 }
 
+void Audio::boardCue(uint32_t arcadeCode)
+{
+    boardOnly_ = true;
+    cue(arcadeCode);
+    boardOnly_ = false;
+}
+
+void Audio::boardSend(uint32_t arcadeCode)
+{
+#ifdef HOTD_HAVE_ARCADE_SOUND
+    if (boardOn_ && board_ && !boardCommand(arcadeCode))
+        board_->command(arcadeCode);
+#else
+    (void)arcadeCode;
+#endif
+}
+
+bool Audio::pcHasSong(int n)
+{
+    if (cueType(n) != 3 || cueValue(n) < 0)
+        return false;
+    if (!hasMusicTrack(cueValue(n)) && !(hotd::modAudioAny() && !hotd::modMusicFile(cueValue(n), chapter).empty()))
+        return false;
+    return !pickedSong_ || tracks_.count(cueValue(n)) != 0;   // (a pick is the game's own song: no mod's file counts)
+}
+
+bool Audio::boardNeeded()
+{
+    if (!musicPc_ || !sfxPc_ || !sfxPcReady())
+        return true;
+    for (int n = 8; n <= 22; ++n)   // the game's songs: one without a PC file plays from the board
+        if (cueType(n) == 3 && cueValue(n) >= 0 && !hasMusicTrack(cueValue(n)))
+            return true;
+    return false;
+}
+
+// Music Source / Sound Effects Source apart: which side a code is for. A stop goes to both; a song or an effect to its
+// source's side only, so nothing sounds twice; what that side does not have is the board's
+bool Audio::pcPart(uint32_t arcadeCode, int mc)
+{
+    if (!musicPc_ && !sfxPc_)
+        return false;
+    const bool sfx = sfxPc_ && sfxPcReady();
+    if (arcadeCode == 0xBE5000) {   // every sample off (THOTD's cue 7)
+        if (sfx)
+            pcCue(7);
+        return false;
+    }
+    if (cueType(mc) == 5) {   // music off / every sample off
+        if (cueValue(mc) == 1 ? musicPc_ : sfx)
+            pcCue(mc);
+        return false;
+    }
+    if (arcadeCode == 0xA01005 && sfx)
+        pcCue(1);   // THOTD's clear: every sample off first (whichever side has the song)
+    if ((arcadeCode >= 0xA01000u && arcadeCode <= 0xA0100Eu) || cueType(mc) == 3) {   // a song (or the board's stop code)
+        if (musicPc_ && pcHasSong(mc)) {   // (while muted too: loaded, not mixed, as on the PC sound)
+            if (songOnBoard_)
+                boardSend(0xA00002);
+            songOnBoard_ = false;
+            lastBoardSong_ = 0;
+            pcCue(mc);
+            return true;
+        }
+        stopMusic();   // the board's song: a PC track that plays ends
+        lastPcTrack_ = -1;
+        songOnBoard_ = true;
+        return false;
+    }
+    if (sfx && mc >= 0) {
+        pcCue(mc);
+        return true;
+    }
+    return sfx && sfxVolume_ <= 0 && (arcadeCode >> 16) == 0xA0;   // (a code without a PC cue is an effect on the board: silent at Sound Effects 0)
+}
+
+void Audio::gameCue(uint32_t arcadeCode)
+{
+    if (songPick) {
+        const SongTarget t = songPick(arcadeCode, chapter);
+        if ((t.cue || !t.file.empty()) && playPick(t))
+            return;
+    }
+    // the next song or music off ends the player's file (on the arcade board nothing else would)
+    if (pickOn_ && ((arcadeCode >= 0xA01000u && arcadeCode <= 0xA0100Eu) || arcadeCode == 0xA00002u || isMusicCode(arcadeCode))) {
+        stopMusic();
+        pickOn_ = false;
+    }
+    cue(arcadeCode);
+}
+
+bool Audio::playPick(const SongTarget& pick)
+{
+    if (pick.cue) {   // a song of the game: the board's, or the PC's own file
+        const uint32_t code = 0xA01000u + uint32_t(pick.cue - 8);
+        if (!boardOn_ && (cueType(pick.cue) != 3 || cueValue(pick.cue) < 0 || !hasMusicTrack(cueValue(pick.cue)))) {
+            const std::string what = "cue " + std::to_string(pick.cue);
+            if (badSongs_.insert(what).second)
+                note("song pick: " + what + " has no PC file (an arcade song, or no music files): the default plays");
+            return false;
+        }
+        stopMusic();
+        pickOn_ = false;
+        pickedSong_ = true;
+        cue(code);
+        pickedSong_ = false;
+        return true;
+    }
+    if (badSongs_.count(pick.file))
+        return false;
+    stopMusic();
+    openMusic(TrackFile{pick.file, "the player's pick", -1}, true);
+    if (!musicPlaying()) {
+        badSongs_.insert(pick.file);
+        note("song pick: cannot play " + pick.file + " (.mp3, .ogg or 16-bit .wav): the default plays");
+        return false;
+    }
+#ifdef HOTD_HAVE_ARCADE_SOUND
+    if (boardOn_ && board_ && !boardCommand(0xA00002))   // the board's song ends
+        board_->command(0xA00002);
+#endif
+    pickOn_ = true;
+    modMusicOn_ = false;
+    lastBoardSong_ = 0;   // (#120: music back on keeps this file, never starts the replaced song)
+    lastPcTrack_ = -1;
+    if (traceCues)
+        std::printf("[sound %llu] the picked song %s\n", (unsigned long long)frameNo, pick.file.c_str());
+    return true;
+}
+
+// GitHub #120: the music turned off / to 0 % while the arcade board plays a song: it ends (0xA00002 = music off)
+void Audio::musicMuteChanged()
+{
+    const bool muted = musicMuted();
+    if (muted == wasMuted_)
+        return;
+    wasMuted_ = muted;
+    if (!muted) {   // #120 (user 2026-12-17): Music On / volume above 0 again brings back the song that should be playing
+#ifdef HOTD_HAVE_ARCADE_SOUND
+        if (boardOn_ && board_ && lastBoardSong_) {
+            if (traceCues)
+                std::printf("[sound %llu] 0x%06X -> music back on: the song restarts\n", (unsigned long long)frameNo, lastBoardSong_);
+            if (!boardCommand(lastBoardSong_))
+                board_->command(lastBoardSong_);
+            return;
+        }
+#endif
+        if ((!boardOn_ || musicPc_) && lastPcTrack_ >= 0 && lastPcLoop_ && !musicPlaying()) {
+            if (traceCues)
+                std::printf("[sound %llu] PC track %d -> music back on: the track restarts\n", (unsigned long long)frameNo, lastPcTrack_);
+            pickedSong_ = lastPcPicked_;
+            playTrack(lastPcTrack_, true);
+            pickedSong_ = false;
+        }
+        return;
+    }
+#ifdef HOTD_HAVE_ARCADE_SOUND
+    if (muted && boardOn_ && board_) {
+        if (traceCues)
+            std::printf("[sound %llu] 0xA00002 -> music off (music off / volume 0)\n", (unsigned long long)frameNo);
+        if (!boardCommand(0xA00002))
+            board_->command(0xA00002);
+    }
+#endif
+}
+
+// GitHub #120: Music Volume 1-99 % scales the arcade board's song (its voices on the sound program's music tracks, see
+// SoundBoard::setMusicGain) while the effects stay at the Sound Effects level. The default slider (100 % = 0.6) is 1.0.
+void Audio::boardMusicGain()
+{
+#ifdef HOTD_HAVE_ARCADE_SOUND
+    if (board_)
+        board_->setMusicGain(boardVolume_ >= 0 ? 1.0f : std::min(1.0f, musicVolume_ / 0.6f));   // (the Jukebox sets its own level)
+#endif
+}
+
 // the PC's sound_cue (0x412000)
 void Audio::pcCue(int n)
 {
@@ -1258,6 +1749,8 @@ void Audio::pcCue(int n)
         return;
     ++cueCount[n];
     const Cue& c = cues_[size_t(n)];
+    if ((c.type == 1 || c.type == 4) && !bypassMod_ && hotd::modAudioAny() && playModSound(n, 0))   // modkit: a mod's sound for this cue
+        return;
     switch (c.type) {
     case 1:
         if (!play(c.value & 0xFFFF, nullptr, 0))
@@ -1267,8 +1760,14 @@ void Audio::pcCue(int n)
         stopSample(c.value);
         break;
     case 3:
-        if (c.value != -1)
-            playTrack(c.value, n != 11 && n != 13);
+        if (c.value != -1) {
+            lastPcTrack_ = c.value;
+            lastPcLoop_ = n != 11 && n != 13;
+            lastPcPicked_ = pickedSong_;
+            playTrack(c.value, lastPcLoop_);
+        } else {
+            lastPcTrack_ = -1;
+        }
         break;
     case 4:
         if (const auto* data = loadOneShot(c.name)) {
@@ -1280,8 +1779,10 @@ void Audio::pcCue(int n)
         }
         break;
     case 5:
-        if (c.value == 1)
+        if (c.value == 1) {
             stopMusic();
+            lastPcTrack_ = -1;
+        }
         else if (c.value == 2 || c.value == 3 || c.value == 7)
             stopAll();
         break;
@@ -1520,15 +2021,45 @@ void Audio::playTrack(int track, bool loop)
 #ifdef HOTD_HAVE_MUSIC
     if (!tracksIndexed_)
         indexTracks();
+    // modkit: a mod's music\track<NN> is the track (the highest mod that has it); the player's own files otherwise
+    TrackFile modTf;
+    if (hotd::modAudioAny() && !pickedSong_ && !bypassMod_) {
+        const std::string mf = hotd::modMusicFile(track, chapter);
+        if (mf.size() > 6 && mf.compare(mf.size() - 6, 6, ".remap") == 0) {   // "game:<track>": another of the game's own songs plays
+            std::ifstream rf(mf);
+            std::string line;
+            int other = -1;
+            if (std::getline(rf, line) && line.rfind("game:", 0) == 0) other = std::atoi(line.c_str() + 5);
+            if (other > 0) track = other;
+            else { note("mods: " + mf + ": expected one line, game:<track number>"); hotd::modlog::warn("mods: %s: expected one line, game:<track number>\n", mf.c_str()); }
+        } else if (!mf.empty()) {
+            modTf = TrackFile{mf, "a mod", -1};
+        }
+    }
     const auto found = tracks_.find(track);
-    if (found == tracks_.end()) {
+    if (modTf.path.empty() && found == tracks_.end()) {
         note(std::string("music: no file for track ") + std::to_string(track) + " (" + name +
              ".ogg / .mp3 or a name ending in the number; see README)");
         return;
     }
-    const TrackFile& tf = found->second;
-    if (loggedTracks_.insert(track).second)
+    const TrackFile& tf = modTf.path.empty() ? found->second : modTf;
+    modMusicOn_ = !modTf.path.empty();
+    if (modMusicOn_ || loggedTracks_.insert(track).second)
         note("music: track " + std::to_string(track) + " from " + tf.where + ": " + tf.path);
+    openMusic(tf, loop);
+    if (modMusicOn_ && !musicPlaying() && found != tracks_.end()) {   // a damaged mod song: the game's own plays
+        modMusicOn_ = false;
+        openMusic(found->second, loop);
+    }
+#else
+    (void)loop;
+    note(std::string("music: ") + name + " (built without stb_vorbis / dr_mp3: no music)");
+#endif
+}
+
+void Audio::openMusic(const TrackFile& tf, bool loop)
+{
+#ifdef HOTD_HAVE_MUSIC
     auto m = std::make_unique<Music>();
     if (!pcfs::readFile(tf.path, m->data) || m->data.empty()) {
         note("music: cannot read " + tf.path);
@@ -1555,8 +2086,11 @@ void Audio::playTrack(int track, bool loop)
                     m->pcmFrames = have / (2 * size_t(m->channels));
                     m->total = m->pcmFrames;
                     ok = m->pcmFrames > 0;
-                    break;
+                } else if (std::memcmp(d.data() + at, "smpl", 4) == 0 && have >= 36 + 24 && u32(body + 28) > 0) {
+                    m->loopFrom = u32(body + 36 + 8);           // (dwStart, dwEnd: the last frame of the loop)
+                    m->loopEnd = uint64_t(u32(body + 36 + 12)) + 1;
                 }
+                if (at + 8 + len < at) break;
                 at = body + len + (len & 1);
             }
     } else if (!mp3) {
@@ -1580,8 +2114,12 @@ void Audio::playTrack(int track, bool loop)
         }
 #endif
     }
+    if (m->loopEnd > m->pcmFrames || m->loopFrom >= (m->loopEnd ? m->loopEnd : m->pcmFrames))
+        m->loopFrom = m->loopEnd = 0;   // (not a loop of this file: the whole file)
     if (!ok) {
         note("music: cannot open " + tf.path);
+        if (tf.rank < 0)   // a mod's or a scene's own file: mods.log says it
+            hotd::modlog::warn("mods: %s: cannot read the song (a PCM .wav, an .ogg or an .mp3)\n", tf.path.c_str());
         return;
     }
     m->loop = loop;
@@ -1596,11 +2134,31 @@ void Audio::playTrack(int track, bool loop)
 #endif
     std::lock_guard<std::recursive_mutex> g(lock_);
     music_ = std::move(m);
+    musicFade_ = 1;
     musicHeld_ = false;
 #else
-    (void)loop;
-    note(std::string("music: ") + name + " (built without stb_vorbis / dr_mp3: no music)");
+    (void)tf, (void)loop;
 #endif
+}
+
+bool Audio::playMusicFile(const std::string& path, bool loop)
+{
+    {
+        std::lock_guard<std::recursive_mutex> g(lock_);
+        music_.reset();
+    }
+    modMusicOn_ = true;
+    openMusic(TrackFile{path, "a scene", -1}, loop);
+    return musicPlaying();
+}
+
+bool Audio::playSoundFile(const std::string& path, float volume)
+{
+    const ModWav* w = loadModWav(path);
+    if (!w) return false;
+    std::lock_guard<std::recursive_mutex> g(lock_);
+    startModVoice(w, -1, false, volume);
+    return true;
 }
 
 bool Audio::playMusicTrack(int track, bool loop)
@@ -1618,7 +2176,7 @@ bool Audio::hasMusicTrack(int track)
 #ifdef HOTD_HAVE_MUSIC
     if (!tracksIndexed_)
         indexTracks();
-    return tracks_.count(track) != 0;
+    return tracks_.count(track) != 0 || !hotd::modMusicFile(track).empty();
 #else
     (void)track;
     return false;
@@ -1729,6 +2287,15 @@ void Audio::stopMusic()
 {
     std::lock_guard<std::recursive_mutex> g(lock_);
     music_.reset();
+    musicFade_ = 1;
+}
+
+void Audio::fadeMusic()
+{
+    std::lock_guard<std::recursive_mutex> g(lock_);
+    pickOn_ = modMusicOn_ = false;
+    lastPcTrack_ = -1;
+    if (music_ && musicFade_ >= 1) musicFade_ = 0.9999f;
 }
 
 void Audio::mix(float* out, int frames)
@@ -1767,8 +2334,8 @@ void Audio::mix(float* out, int frames)
             if (!v.loop)   // a one-shot's last kFade output frames ramp down to its end
                 env = std::min(env, float((v.length - v.pos) / v.step) * ramp);
             // linear interpolation between 8-bit unsigned samples
-            const float a = (v.data[p] - 128) / 128.0f;
-            const float b = p + 1 < v.length ? (v.data[p + 1] - 128) / 128.0f : a;
+            const float a = v.wide ? v.wide[p] / 32768.0f : (v.data[p] - 128) / 128.0f;   // (modkit: a mod's 16-bit sound)
+            const float b = p + 1 < v.length ? (v.wide ? v.wide[p + 1] / 32768.0f : (v.data[p + 1] - 128) / 128.0f) : a;
             const float t = float(v.pos - p);
             const float s = (a + (b - a) * t) * gain * env;
             out[i * 2] += s;
@@ -1789,9 +2356,10 @@ void Audio::mix(float* out, int frames)
             bool ok = true;
             for (m.frac += step; m.frac >= 1.0 && ok; m.frac -= 1.0)
                 ok = m.next();
-            if (!ok) { music_.reset(); break; }
-            out[i * 2] += m.cur[0] * musicVolume_ * kPcLevel;
-            out[i * 2 + 1] += m.cur[1] * musicVolume_ * kPcLevel;
+            if (musicFade_ < 1 && (musicFade_ -= 1.0f / (kRate * kMusicOut)) <= 0) ok = false;
+            if (!ok) { music_.reset(); musicFade_ = 1; break; }
+            out[i * 2] += m.cur[0] * musicVolume_ * kPcLevel * musicFade_;
+            out[i * 2 + 1] += m.cur[1] * musicVolume_ * kPcLevel * musicFade_;
         }
     }
 #endif
@@ -1816,7 +2384,8 @@ void Audio::mix(float* out, int frames)
             std::lock_guard<std::mutex> bl(boardLock_);
             board_->render(boardBuf_.data(), frames, 1.0f);
         }
-        const float gain = 5.5f * (boardVolume_ >= 0 ? boardVolume_ : sfxVolume_ / 0.8f);
+        // (the PC's effects: the board plays the music alone, at the Music Volume (boardMusicGain) only)
+        const float gain = 5.5f * (boardVolume_ >= 0 ? boardVolume_ : sfxPc_ && sfxPcReady() ? 1.0f : sfxVolume_ / 0.8f);
         float peak = 0;
         for (int i = 0; i < frames * 2; ++i) {
             peak = std::max(peak, std::fabs(boardBuf_[size_t(i)]));
@@ -1844,6 +2413,20 @@ void Audio::mix(float* out, int frames)
 void Audio::pause(bool hold)
 {
     std::lock_guard<std::recursive_mutex> g(lock_);
+    gameHold_ = hold;
+    applyHold();
+}
+
+void Audio::focusHold(bool hold)
+{
+    std::lock_guard<std::recursive_mutex> g(lock_);
+    focusHold_ = hold;
+    applyHold();
+}
+
+void Audio::applyHold()   // (lock_ held)
+{
+    const bool hold = held();
     for (Voice& v : voices_)
         if (v.data)
             v.held = hold;

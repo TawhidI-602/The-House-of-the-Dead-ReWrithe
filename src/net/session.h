@@ -5,6 +5,8 @@
 
 #include "net/crypto.h"
 #include "net/socket.h"
+#include "port/shot_damage.h"
+#include "port/zombie_chars.h"
 
 #include <array>
 #include <chrono>
@@ -45,8 +47,14 @@ namespace hotd::net {
 // bytes after bossMode (arena + 1, seed, cap, cut creatures, the testing waves / flags); an input without its start
 // carries the Survival extras in flags bits 3-7 (bit 3: the trigger held, bits 4-7: the weapon switch); ROSTER's last
 // byte 0x10 + arena: the host's Survival game
-constexpr uint16_t kProtocol = 22;
-constexpr int kPmCharMax = 19;   // the last PC Mode character (port::Game::kPmCharCount - 1: the PC's 1-6, the extras 7-19)
+// 24: the settings' shotDamage (the host's Shot Damage, percent: two bytes after gameSpeed)
+// 25: more playable characters (numbers 40-57, port/zombie_chars.h kMore) go online as themselves: an input's flags are
+// 16 bits (two bytes on the wire; the character in bits 3-8)
+constexpr uint16_t kProtocol = 25;
+constexpr int kPmCharMax = port::zp::kLastChar;   // the last PC Mode character (port::Game::kPmCharCount - 1: the PC's 1-6, the extras 7-19, the playable zombies 20-31: protocol 23)
+// a number an input / CONFIRM / the settings / ROSTER may carry: 0 (the default), the roster's, kMore's (31-39: nobody)
+constexpr bool netChar(int c) { return (c >= 0 && c <= kPmCharMax) || port::zp::isMore(c); }
+constexpr size_t kSeatBytes = 10;          // one seat's input on the wire: flags (2), x, y
 constexpr uint32_t kMaxLog = 8u << 20;   // the input log a joining PC accepts at most (bytes)
 constexpr uint32_t kMaxJoinFrames = 4'000'000;   // a running game joined at most this far in (~19 hours; bounds the replay's memory)
 constexpr size_t kMaxName = 16;          // a player's name (printable ASCII)
@@ -61,21 +69,21 @@ constexpr int kMaxPlayers = 2;   // PCs (the 4-seat game: each PC owns two seats
 struct Input {
     // kChar (protocol 17; 20: bits 3-7, was 4-6) = PC Mode, the seat's character (1-19) with its start; 0 none (an
     // arcade game, Auto)
-    enum : uint8_t { kOnScreen = 1, kTrigger = 2, kStart = 4, kAll = 7, kChar = 0xF8, kCharShift = 3 };
+    enum : uint16_t { kOnScreen = 1, kTrigger = 2, kStart = 4, kAll = 7, kChar = 0x1F8, kCharShift = 3 };
     // protocol 22, Survival Mode: an input WITHOUT kStart carries the Survival extras in bits 3-7 instead of a
     // character: kHeld (the trigger held: the automatic weapons) and the weapon switch (kWeapon: 0 none, 1 previous,
     // 2 next, 3 + id that weapon (0-5), 9 the light gun's auto best weapon, 10 / 11 auto best + previous / next).
     // Only a Survival game sends or reads them (NetGame::applyInputs); every other game's inputs are as before
     enum : uint8_t { kHeld = 0x08, kWeapon = 0xF0, kWeaponShift = 4 };
     enum : int { kWeaponNone = 0, kWeaponPrev = 1, kWeaponNext = 2, kWeaponPick = 3, kWeaponAuto = 9, kWeaponCodes = 12 };
-    // (with a start: characters 20-31 none; without: any Survival extras below kWeaponCodes)
-    static bool flagsOk(uint8_t f)
+    // (with a start: a character netChar knows; without: any Survival extras below kWeaponCodes)
+    static bool flagsOk(uint16_t f)
     {
-        return (f & kStart) ? (f >> kCharShift) <= kPmCharMax : (f >> kWeaponShift) < kWeaponCodes;
+        return (f & kStart) ? netChar(f >> kCharShift) : (f >> kWeaponShift) < kWeaponCodes;
     }
-    uint8_t flags = 0;
+    uint16_t flags = 0;
     float x = 0, y = 0;
-    uint8_t flags2 = 0;
+    uint16_t flags2 = 0;
     float x2 = 0, y2 = 0;
     bool operator==(const Input& o) const
     {
@@ -86,12 +94,16 @@ struct Input {
     Input predicted() const
     {
         Input p = *this;
-        auto keep = [](uint8_t f) { return uint8_t(f & (kOnScreen | ((f & kStart) ? 0 : kHeld))); };
+        auto keep = [](uint16_t f) { return uint16_t(f & (kOnScreen | ((f & kStart) ? 0 : kHeld))); };
         p.flags = keep(flags);
         p.flags2 = keep(flags2);
         return p;
     }
 };
+
+// Settings::sound: the effects' source + 3 x the music's step from it (the effects' is sound % 3)
+inline uint8_t soundByte(int music, int sfx) { return uint8_t(sfx + 3 * ((music - sfx + 3) % 3)); }
+inline int soundByteMusic(uint8_t b) { return (b % 3 + b / 3) % 3; }
 
 // the host's game settings, sent to the client so both simulate the same game (all ranges checked on receipt)
 struct Settings {
@@ -102,7 +114,7 @@ struct Settings {
     uint8_t difficulty = 2;     // 0-4
     uint8_t lives = 0;          // 0-11 (the launcher's lives setting) or a (start, most) pair's code (game/lives.h, #30)
     uint8_t blood = 0;          // 0-5 (the launcher's blood setting)
-    uint8_t sound = 0;          // 0-2 (LaunchConfig::sound)
+    uint8_t sound = 0;          // 0-8: soundByte(LaunchConfig::musicSource, sfxSource); 0-2: both the same
     uint8_t livesKept = 0, cuts = 1, defaultRoute = 0, continueChapters = 0, chapterStart = 1;
     uint8_t delay = 3;          // the input delay in frames, 1-15
     uint16_t hashEvery = 1;     // 1-600
@@ -119,6 +131,7 @@ struct Settings {
     uint8_t autoReload = 0;     // 0 / 1: the host's Auto Reload, for every seat (protocol 11)
     uint8_t gameText = 0;       // 0 English / 1 Japanese: the host's Game Text (protocol 12; its sprite banks differ in the RAM)
     uint8_t boss4p = 50;        // 0-200: the host's 4P Boss Hit Points (percent a player past two; protocol 14)
+    uint16_t shotDamage = 100;  // 25-400: the host's Shot Damage, percent (protocol 24)
     uint8_t enemy4p = 50;       // 0-200: the host's 4P Enemy Toughness (percent a player past two; protocol 14)
     // PC Mode online (protocol 16; docs/pcmode.md "Online"): the host's choice; every seat's character (1-6 of
     // THOTD.EXE's table: the host's own, each joiner's own pick, the defaults Rogan / G / Rogan 2 / G 2 for the rest);
@@ -247,6 +260,17 @@ public:
     using RosterSeat = net::RosterSeat;
     RosterSeat roster[4];
     bool rosterReceived = false;
+    // charmaker (the Character Maker; no protocol change: an older build drops the unknown type): a seat's character
+    // preset, a fixed struct of kCharPresetBytes (game/charmaker.h encode: part ids, sizes, colors, the name; never a
+    // path, model data or ini text), a version byte before it. Received ones wait in charPresets (8 at most: the oldest
+    // dropped) for NetGame, which checks the seat and hands them on; the receiver validates every byte (decode)
+    static constexpr size_t kCharPresetBytes = 45;
+    static constexpr uint8_t kCharPresetVersion = 1;
+    static constexpr size_t kCharPresetPackBytes = 57;   // creator: one of a pack's parts (a message of its own: an older version drops it)
+    static constexpr size_t kCharPresetRigBytes = 6;     // (roster3: a rig mod character: its number and stand-in; game/charmaker.h wireRig)
+    struct CharPreset { uint8_t seat = 0; std::vector<uint8_t> bytes; };
+    std::vector<CharPreset> charPresets;
+    bool sendCharPreset(uint8_t seat, const uint8_t* bytes, size_t n = kCharPresetBytes);
     const std::string& peerName() const { return peerName_; }   // host: the joiner's name (from its CONFIRM)
     const std::string& name() const { return opt_.name; }
     int wrongCodes() const { return hub_ ? hub_->failures_ : failures_; }
@@ -316,9 +340,9 @@ private:
     int pcSeats_ = 1;                    // multi: this PC's (a joiner) / the peer PC's (a host's seat) seats
     int peerWants_ = 1;
     int peerChar_[2] = {};
-    size_t sendStride() const { return multi_ ? (opt_.host ? 36 : size_t(9 * pcSeats_)) : size_t(9 * seats_); }
-    size_t recvStride() const { return multi_ ? (opt_.host ? size_t(9 * pcSeats_) : 36) : size_t(9 * seats_); }
-    size_t maxInputs() const { return sendStride() > 18 ? 24 : sendStride() > 9 ? 40 : 64; }   // inputs per packet (1200 bytes)
+    size_t sendStride() const { return multi_ ? (opt_.host ? 4 * kSeatBytes : kSeatBytes * size_t(pcSeats_)) : kSeatBytes * size_t(seats_); }
+    size_t recvStride() const { return multi_ ? (opt_.host ? kSeatBytes * size_t(pcSeats_) : 4 * kSeatBytes) : kSeatBytes * size_t(seats_); }
+    size_t maxInputs() const { return sendStride() > 2 * kSeatBytes ? 24 : sendStride() > kSeatBytes ? 40 : 64; }   // inputs per packet (1200 bytes)
 
     // handshake
     std::unique_ptr<crypto::Cpace> ecdh_;   // CPace (the host: a fresh one per new HELLO)

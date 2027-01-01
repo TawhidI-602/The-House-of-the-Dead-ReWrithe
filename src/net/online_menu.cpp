@@ -2,6 +2,7 @@
 
 #include "game/bossmode.h"
 #include "game/frontend.h"
+#include "game/zombieplay.h"
 #include "game/survival.h"
 #include "port/game.h"
 #include "util/utf8.h"
@@ -314,6 +315,9 @@ std::unique_ptr<NetGame> OnlineMenu::take(Settings& s)
     s = settings_;
     if (game_ && game_->session().isHost()) {   // PC Mode online: the characters hostStart settled (the joiners' picks)
         const Settings& g = game_->gameSettings();
+        // the seats hostStart settled (user 2026-12-17, #117): the 4P game's players are the seats filled, not the menu's
+        // players setting, or the host starts with other players than its joiners and every PC's start state differs
+        s.players = g.players, s.seats = g.seats, s.pcs = g.pcs;
         s.pcMode = g.pcMode, s.pmContinues = g.pmContinues, s.pmFreePlay = g.pmFreePlay;
         std::copy(g.pmChar, g.pmChar + 4, s.pmChar);
         s.bossMode = g.bossMode;   // (Boss Mode online, protocol 18: the host's boss)
@@ -407,6 +411,9 @@ const char* netInfoName(int v) { return v == 0 ? "Off" : v == 2 ? "Detailed" : "
 // PC Mode's characters (THOTD.EXE's table 0x5CE348, docs/pcmode.md)
 const char* charName(int c)
 {
+    using Gm = port::Game<port::A>;
+    if (Gm::pm_custom(c))   // charmaker: a Character Maker character (its name; "" when the list has no such one)
+        return Gm::pm_custom_name[c - Gm::kPmCustomFirst] ? Gm::pm_custom_name[c - Gm::kPmCustomFirst] : "";
     static const char* const kNames[7] = {"No Player", "Rogan", "G", "Rogan 2", "G 2", "Sophie", "Researcher"};
     if (const auto* x = port::Game<port::A>::pm_extra(c))   // pmextra: the Extra Characters 7-19
         return x->name;
@@ -415,9 +422,24 @@ const char* charName(int c)
 // a "Your Character" row's value: 0 = the seat's default
 std::string pickName(int c, int seatDefault)
 {
-    return c >= 1 && c <= kPmCharMax ? std::string(charName(c)) : seatDefault >= 1 ? std::string("Auto (") + charName(seatDefault) + ")" : std::string("Auto");
+    if (port::Game<port::A>::pm_custom(c) && *charName(c))
+        return charName(c);
+    return c >= 1 && netChar(c) ? std::string(charName(c)) : seatDefault >= 1 ? std::string("Auto (") + charName(seatDefault) + ")" : std::string("Auto");
 }
-int nextPick(int c) { return c >= kPmCharMax ? 0 : c + 1; }   // Auto, Rogan .. Researcher, the extras
+// Auto, Rogan .. Researcher, the extras, then (charmaker) this PC's Character Maker characters (60 + list index; their
+// presets go along when the game starts, main.cpp gameData: the wire carries the base character)
+int nextPick(int c)
+{
+    using Gm = port::Game<port::A>;
+    auto custom = [](int i) { return i < Gm::kPmCustomCount && Gm::pm_custom_name[i] != nullptr; };
+    auto skip = [](int i) { return i < Gm::kPmCustomCount && Gm::pm_custom_locked[i]; };
+    if (c >= 0 && c < std::min(kPmCharMax, game::zp::lastPick())) return c + 1;   // (zombieplay: the playable creatures once unlocked)
+    // then kMore's (their numbers are past a gap), once unlocked
+    if (game::zp::unlocked() && c >= kPmCharMax && c < port::zp::kMoreLast) return std::max(c + 1, port::zp::kMoreFirst);
+    int i = Gm::pm_custom(c) ? c - Gm::kPmCustomFirst + 1 : 0;
+    while (custom(i) && skip(i)) ++i;
+    return custom(i) ? Gm::kPmCustomFirst + i : 0;
+}
 } // namespace
 
 OnlineMenu::Shown OnlineMenu::shown() const
@@ -496,6 +518,13 @@ bool OnlineMenu::preview(game::Frontend& fe, const std::string& scene)
         if (!preview(fe, scene.substr(0, scene.size() - 5))) return false;
         fake_.roster[0].boss = 6;
         base.pcMode = false, base.bossMode = 6;   // (the Host page: its Boss Mode rows)
+        show(fe, page_);
+        return true;
+    }
+    if (scene.size() > 7 && scene.compare(scene.size() - 7, 7, "-custom") == 0) {   // charmaker: Your Character on the first Character Maker character
+        if (!preview(fe, scene.substr(0, scene.size() - 7))) return false;
+        base.pcMode = true;
+        base.pcChar[0] = nextPick(port::zp::kMoreLast);
         show(fe, page_);
         return true;
     }
@@ -1016,6 +1045,11 @@ void OnlineMenu::script(game::Frontend& fe, const std::string& cmd)
         show(fe, Page::Host);
         name.clear();
         startEdit(fe, name, 24);
+    } else if (cmd == "custom-pick") {   // (charmaker: the Host page, PC Mode, Your Character on the first Character Maker character)
+        show(fe, Page::Host);
+        base.pcMode = true;
+        base.pcChar[0] = nextPick(port::zp::kMoreLast);
+        build(fe);
     } else if (cmd == "pc-picks") {   // (launcher.ini netpcmode= / netpcchar=: Game Mode and the characters as clicked, saved)
         show(fe, Page::Host);
         base.pcMode = !base.pcMode;
@@ -1040,6 +1074,12 @@ void OnlineMenu::script(game::Frontend& fe, const std::string& cmd)
             game_->hostStart(settings_);
         }
     } else if (cmd == "host") {
+        show(fe, Page::Host);
+        startHost(fe);
+        scriptHost_ = true;
+    } else if (cmd.rfind("host4:", 0) == 0) {   // (the 4P Online host: Start once N PCs are in; the Host page's 4P Online row)
+        base.pcs = 4;
+        scriptHostPcs_ = std::clamp(std::atoi(cmd.c_str() + 6), 1, 3);
         show(fe, Page::Host);
         startHost(fe);
         scriptHost_ = true;
@@ -1099,7 +1139,16 @@ void OnlineMenu::frame(game::Frontend& fe)
     } else if (!pendingJoin_.empty() && page_ != Page::Join) {
         pendingJoin_.clear();
     }
-    if (scriptHost_ && game_ && game_->peerIn() && game_->session().pingSamples() >= 6 && !game_->session().released() && hostSettings) {
+    if (scriptHost_ && scriptHostPcs_ > 1 && game_ && game_->peerIn() && !game_->session().released() && hostSettings) {
+        Session::RosterSeat r[4];   // (host4:N: every joiner in, then a few frames for the pings)
+        game_->roster(r);
+        int in = 0;
+        for (int s = 1; s < 4; ++s) in += r[s].in ? 1 : 0;
+        if (in >= scriptHostPcs_ && ++scriptHostWait_ >= 30) {
+            settings_ = hostSettings();
+            game_->hostStart(settings_);
+        }
+    } else if (scriptHost_ && scriptHostPcs_ <= 1 && game_ && game_->peerIn() && game_->session().pingSamples() >= 6 && !game_->session().released() && hostSettings) {
         settings_ = hostSettings();   // (testing: the Start button)
         game_->hostStart(settings_);
     }

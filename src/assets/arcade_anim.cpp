@@ -111,6 +111,7 @@ bool CreatureAnimations::load(const std::string& regionsDir, std::string& err)
             for (int i = 0; i < 3; ++i) std::memcpy(&n.offset[i], maincpu_.data() + a + 4 + 4 * i, 4);
             n.flag = rd32(maincpu_, a + 0x10);
             n.joint = int(rd32(maincpu_, a + 0x14));
+            if (unmarkedAnkle(t, n.joint)) n.flag |= 1;
             n.parent = parent;
             n.mirror = (n.flag & 1) != 0;
             // part_init: side flags bit 5 = ((role == 1 ? b : ~b) & 1) for the root's children, inherited below; the

@@ -275,6 +275,18 @@ int main()
         const auto v8 = encodeSettings(s2p);
         check(two && one && !decodeSettings(v7.data(), v7.size(), t5) && !decodeSettings(v8.data(), v8.size(), t5),
               "settings: a joiner's second seat round trip (up to four PCs only, never its first seat again)");
+        // protocol 24: the host's Shot Damage travels; outside 25-400 refused
+        Settings sd = s;
+        sd.shotDamage = 400;
+        Settings td;
+        auto vd = encodeSettings(sd);
+        const bool sent400 = decodeSettings(vd.data(), vd.size(), td) && td.shotDamage == 400 && td.gameSpeed == 1 && td.autoReload == 1;
+        sd.shotDamage = 24;
+        vd = encodeSettings(sd);
+        const bool low = decodeSettings(vd.data(), vd.size(), td);
+        sd.shotDamage = 401;
+        vd = encodeSettings(sd);
+        check(sent400 && !low && !decodeSettings(vd.data(), vd.size(), td), "settings: Shot Damage round trip, out of range refused");
         std::mt19937_64 rng(1);
         int accepted = 0;
         for (int i = 0; i < 1000000; ++i) {
@@ -306,6 +318,27 @@ int main()
         std::string err;
         const bool ok = connectPair(h, c, freePort(), "ABCD-EFGH", "ABCD-EFGX", hs, cs, err);
         check(!ok && err.find("Wrong code") != std::string::npos, ("a wrong code is refused: " + err).c_str());
+    }
+    // creator: a seat's custom character: of HOTD1's bodies (45 bytes, as before) and of a pack's parts (57), whole and in order; any other
+    // length is never sent, another seat number is refused by the receiver
+    {
+        Session h, c;
+        Settings hs, cs;
+        std::string err;
+        const bool ok = connectPair(h, c, freePort(), "CHAR-TEST", "CHAR-TEST", hs, cs, err);
+        std::vector<uint8_t> one(Session::kCharPresetBytes), pack(Session::kCharPresetPackBytes);
+        for (size_t i = 0; i < pack.size(); ++i) pack[i] = uint8_t(200 - i);
+        for (size_t i = 0; i < one.size(); ++i) one[i] = uint8_t(i + 1);
+        bool sent = h.sendCharPreset(0, one.data(), one.size()) && h.sendCharPreset(2, pack.data(), pack.size());
+        for (int i = 0; i < 400 && c.charPresets.size() < 2; ++i) { h.pump(1); c.pump(1); }
+        bool whole = c.charPresets.size() == 2;
+        for (const Session::CharPreset& p : c.charPresets) whole = whole && (p.seat == 0 ? p.bytes == one : p.seat == 2 && p.bytes == pack);
+        check(ok && sent && whole, ("a custom character's bytes arrive whole, HOTD1's and a pack's: " + err).c_str());
+        for (size_t n : {size_t(0), size_t(44), size_t(46), size_t(56), size_t(58), size_t(200)}) sent = sent && !h.sendCharPreset(1, pack.data(), n);
+        c.charPresets.clear();
+        const bool wrong = h.sendCharPreset(9, pack.data(), pack.size());
+        for (int i = 0; i < 100; ++i) { h.pump(1); c.pump(1); }
+        check(sent && wrong && c.charPresets.empty(), "a custom character of another length is not sent, of a seat that is none refused");
     }
     // the names and the roster (protocol 9): the joiner's name in its CONFIRM, every seat's in the host's ROSTER
     {
@@ -378,8 +411,8 @@ int main()
     // protocol 17: an input's start may carry the seat's PC Mode character (20, pmextra: bits 3-7, 1-19; 20-31 refused)
     check(Input::flagsOk(Input::kStart | 6 << Input::kCharShift) && Input::flagsOk(Input::kAll) && Input::flagsOk(0x08) &&
               Input::flagsOk(Input::kStart | 19 << Input::kCharShift) && Input::flagsOk(Input::kAll | 13 << Input::kCharShift) &&
-              !Input::flagsOk(Input::kStart | 20 << Input::kCharShift) && !Input::flagsOk(0xF8) && !Input::flagsOk(0xFF),
-          "PC Mode: an input's character 1-19 accepted (6, 13, 19: the PC's and the extras), 20-31 refused");
+              Input::flagsOk(Input::kStart | kPmCharMax << Input::kCharShift) && !Input::flagsOk(Input::kStart | (kPmCharMax + 1) << Input::kCharShift) && !Input::flagsOk(0xF8) && !Input::flagsOk(0xFF),
+          "PC Mode: an input's character 1..kPmCharMax accepted (6, 13, 19, the last: the PC's, the extras and the playable zombies), past it refused");
     {   // the settings' PC Mode bytes: out of range refused
         Settings s;
         s.pcMode = 1, s.pmContinues = 9;
@@ -395,7 +428,7 @@ int main()
             return !decodeSettings(w.data(), w.size(), t);
         };
         // from the end: 1 Boss Mode, 2 free play, 3 continues, 4-7 the characters (seat 4 .. 1), 8 PC Mode
-        const bool refused = bad(2, 2) && bad(3, 10) && bad(4, 20) && bad(7, 0) && bad(8, 2) && bad(1, 6);
+        const bool refused = bad(2, 2) && bad(3, 10) && bad(4, kPmCharMax + 1) && bad(7, 0) && bad(8, 2) && bad(1, 6);
         Settings a;   // an arcade game with a character: refused
         a.pmChar[1] = 2;
         const auto av = encodeSettings(a);
@@ -408,8 +441,21 @@ int main()
         r[1] = {true, 0, "Curien", -1, 17};   // (pmextra: an Extra Character)
         const auto rv2 = encodeRoster(r);
         const bool rextra = decodeRoster(rv2.data(), rv2.size(), d) && d[0].pcChar == 6 && d[1].pcChar == 17;
-        rv[19] = 20;
-        check(rgood && rextra && !decodeRoster(rv.data(), rv.size(), d), "the roster's character byte: 0-19 / none (17 kept); 20 refused");
+        r[1] = {true, 0, "Magician", -1, kPmCharMax};   // (zombieplay: the playable zombies' ids are roster ids too)
+        const auto rv3 = encodeRoster(r);
+        const bool rzomb = decodeRoster(rv3.data(), rv3.size(), d) && d[1].pcChar == kPmCharMax;
+        {
+            Settings zs;
+            zs.pcMode = 1, zs.pmContinues = 9;
+            const uint8_t zc[4] = {20, kPmCharMax, 1, 2};
+            std::copy(zc, zc + 4, zs.pmChar);
+            Settings zt;
+            const auto zv = encodeSettings(zs);
+            check(decodeSettings(zv.data(), zv.size(), zt) && zt.pmChar[0] == 20 && zt.pmChar[1] == kPmCharMax,
+                  "PC Mode settings: the playable zombies' characters 20 and the last (kPmCharMax) kept");
+        }
+        rv[19] = kPmCharMax + 1;
+        check(rgood && rextra && rzomb && !decodeRoster(rv.data(), rv.size(), d), "the roster's character byte: 0..kPmCharMax / none (17 kept); past it refused");
     }
     // Boss Mode online (protocol 18): the settings' Boss Mode byte (0, 2-6; never with PC Mode), the roster's (the host's
     // Boss Mode for the joiner's waiting room), and over the wire
@@ -947,6 +993,30 @@ int main()
         }
         std::printf("      (mutated logs accepted: %d of 300000)\n", accepted);
         check(sane, "the input log decoder on 300,000 mutated logs: every accepted one in range");
+    }
+    {   // the start on a bad line: a fifth of all packets lost, twelve pairs: both PCs learn that the other's game has begun
+        int slow = 0, failed = 0;
+        for (int pair = 0; pair < 12; ++pair) {
+            Session h, c;
+            Settings hs, cs;
+            hs.delay = 3;
+            std::string err;
+            if (!connectPair(h, c, freePort(), "QWER-TYUP", "QWER-TYUP", hs, cs, err, 20)) { ++failed; continue; }
+            Session* const s[2] = {&h, &c};
+            uint32_t next[2] = {h.delay(), c.delay()};
+            bool on[2] = {};
+            for (Session* p : s) p->setReady(0x1234);
+            for (int ms = 0; ms < 2000 && !(on[0] && on[1]); ++ms)
+                for (int i = 0; i < 2; ++i) {
+                    uint64_t theirs = 0;
+                    s[i]->pump(1);
+                    if (!on[i] && s[i]->peerReady(theirs)) on[i] = true;
+                    if (on[i] && next[i] < 40) s[i]->submit(next[i]++, Input{});   // (it plays: its hands go out)
+                }
+            slow += !(on[0] && on[1]);
+        }
+        check(failed == 0 && slow == 0, ("the start with a fifth of all packets lost: both PCs begin (12 pairs, " + std::to_string(slow) + " waited in vain, " +
+                                         std::to_string(failed) + " did not connect)").c_str());
     }
     // lockstep with loss, and the fuzz
     for (int pass = 0; pass < 2; ++pass) {

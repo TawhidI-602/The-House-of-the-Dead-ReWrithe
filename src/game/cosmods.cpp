@@ -31,19 +31,25 @@ RainbowBloodSettings& rainbowBloodSettings()
     return s;
 }
 
-void rainbowBloodConfigure(bool on, const std::map<std::string, std::string>& values)
+RainbowBloodSettings rainbowBloodOf(bool on, const std::map<std::string, std::string>& values)
 {
     RainbowBloodSettings s;
     s.on = on;
-    s.together = valueOf(values, "colours", "Each Splash") == "Together";
+    const std::string bl = valueOf(values, "colours", "Each Splash");   // (the Blood row; user 2026-12-23: the blood and the menu separate)
+    s.together = bl == "Together" ? 1 : bl == "Off" ? 2 : 0;
     const std::string sp = valueOf(values, "speed", "Normal");
     s.speed = sp == "Still" ? 0.0f : sp == "Slow" ? 0.1f : sp == "Fast" ? 60.0f / 135.0f : 0.2f;
     const std::string cr = valueOf(values, "creature", "Rainbow Cycle");
     s.creature = cr == "Own Colour Each" || cr == "Own Color Each" ? 0 : cr == "Off" ? 2 : 1;   // (v1.3.1: US spelling; the old value kept)
     const std::string hud = valueOf(values, "hud", "Off");
     s.hud = hud == "Crosshair" ? 1 : hud == "HUD" ? 2 : hud == "Both" ? 3 : 0;
-    s.menu = valueOf(values, "menu", "Off") == "Rainbow";   // (v1.3.1: the menu's blood, Off by default)
-    rainbowBloodSettings() = s;
+    s.menu = on && valueOf(values, "menu", "Off") == "Rainbow";   // (v1.3.1: the menu's blood, Off by default)
+    return s;
+}
+
+void rainbowBloodConfigure(bool on, const std::map<std::string, std::string>& values)
+{
+    rainbowBloodSettings() = rainbowBloodOf(on, values);
 }
 
 // rainbow2: the renderer's colour on the CPU (the 2D blood, the HUD, the sights): phase from the game's frame, the
@@ -77,7 +83,7 @@ void rainbowTableCache(const Runtime& rt)
 bool rainbowMenuColour(double seconds, float rgb[3], bool smooth)
 {
     const RainbowBloodSettings& s = rainbowBloodSettings();
-    if (!s.on || !s.menu)
+    if (!s.menu)
         return false;
     // (user 2026-11-07: "extremely laggy": each change draws the whole Remake menu again, its blood art recoloured
     // pixel by pixel; so one change every 3 s, 12 colours a cycle)
@@ -99,12 +105,12 @@ bool rainbowMenuColour(double seconds, float rgb[3], bool smooth)
     return true;
 }
 
-bool rainbowColour(const Runtime& rt, float offset, float rgb[3], bool always)
+bool rainbowColour(const Runtime& rt, float offset, float rgb[3], bool always, bool force)
 {
     const RainbowBloodSettings& s = rainbowBloodSettings();
-    if (!s.on)
+    if (!s.on && !force)
         return false;
-    double h = std::fmod(double(rt.frameCount) * s.speed / 60.0, 1.0) + (s.together && !always ? 0.0 : double(offset));
+    double h = std::fmod(double(rt.frameCount) * s.speed / 60.0, 1.0) + (s.together == 1 && !always ? 0.0 : double(offset));
     h -= std::floor(h);
     bool table = rt.mem.mapped(0xAB120);
     float c[90][3];
@@ -155,8 +161,8 @@ void creatureBloodFrame(Runtime& rt)
 {
     auto& m = creatureHues();
     const RainbowBloodSettings& s = rainbowBloodSettings();
-    const bool custom = !s.on && customWoundBlood() >= 0;   // the custom Blood Color: the enemies' wounds too
-    if (!custom && !s.on) {   // (rainbow2: kept with Creature Blood Off too: the Chariot, creatureBloodKeepsRows)
+    const bool custom = !s.blood() && customWoundBlood() >= 0;   // the custom Blood Color: the enemies' wounds too
+    if (!custom && !s.blood()) {   // (rainbow2: kept with Creature Blood Off too: the Chariot, creatureBloodKeepsRows)
         m.clear();
         return;
     }
@@ -198,8 +204,8 @@ bool creatureBloodKeepsRows(uint32_t body)
 float creatureBloodHue(uint32_t body)
 {
     const RainbowBloodSettings& s = rainbowBloodSettings();
-    const bool custom = !s.on && customWoundBlood() >= 0;
-    if (!s.on && !custom || body == 0)
+    const bool custom = !s.blood() && customWoundBlood() >= 0;
+    if (!s.blood() && !custom || body == 0)
         return -1.0f;
     // smooth (user 2026-11-03, a clip: a corpse flashed another colour for a few frames): a body's parts cycle together
     // with one offset of their own, never by where each part is (a twitch moved the hue)

@@ -17,6 +17,8 @@
 //     (the model's place relative to its part kept). While the arcade no longer draws the body (the corpse's blinking,
 //     or once removed) the last models drawn are drawn again, for Bodies Stay, fading out over its last half second.
 #include "game/ragdoll.h"
+#include "game/bodies_stay.h"
+#include "game/cosmods.h"
 #include "game/runtime.h"
 
 #include <algorithm>
@@ -168,6 +170,12 @@ class Ragdolls {
 public:
     void frame(Runtime& rt);
     void clear() { rags_.clear(); prevAnim_.clear(); flashes_.clear(); recentShots_.clear(); seen_.clear(); }
+    bool has(uint32_t body) const   // rigswap: a ragdoll of this body
+    {
+        for (const Rag& r : rags_)
+            if (r.body == body) return true;
+        return false;
+    }
     // testing (the clip, HOTD_RAGDOLL_AIM): the k-th dead body on the screen, its middle part, in the arcade's aim units
     bool aim(const Runtime& rt, int k, float& ax, float& ay) const
     {
@@ -225,6 +233,7 @@ private:
         int wallHits = 0;           // leftovers: particles kept off a wall (the trace)
         int bodyHits = 0;           // ipolish: frames it was pushed off another body (the trace)
         bool sleeping = false;
+        StayHold hold;              // Bodies Stay (game/bodies_stay.h)
         float floor = 0, radius = 1, size = 17;
         std::vector<Part> parts;
         std::vector<V3> x, xp;
@@ -339,6 +348,11 @@ bool Ragdolls::looseCreature(Runtime& rt, uint32_t task)
 }
 
 bool Ragdolls::dying(Runtime& rt, uint32_t body) const
+{
+    return creatureDying(rt, body);
+}
+
+bool creatureDying(Runtime& rt, uint32_t body)
 {
     using F = A::F;
     using G = A::G;
@@ -501,7 +515,7 @@ void Ragdolls::create(Runtime& rt, uint32_t body, const Pose& pose)
                       (unsigned long long)rt.frameCount);
         rt.log(std::string(buf) + ", " + rt.routineName(rt.mem.u32(body)));
     }
-    if (rags_.size() >= kMaxRagdolls) {   // the oldest one the arcade no longer has makes room (else the oldest)
+    if (rags_.size() >= kMaxRagdolls + (bodiesStayRule(rt) ? size_t(StayRule::kMost) : 0)) {   // the oldest one the arcade no longer has makes room (else the oldest)
         auto old = std::find_if(rags_.begin(), rags_.end(), [](const Rag& q) { return !q.arcade; });
         rags_.erase(old != rags_.end() ? old : rags_.begin());
     }
@@ -1099,9 +1113,21 @@ void Ragdolls::frame(Runtime& rt)
         }
         rebuild(r);
     }
+    // Bodies Stay on: how long is its rule's, not this mod's (the newest first: the oldest are the ones too many)
+    const StayRule* rule = bodiesStayRule(rt);
+    const int stayFrames = rule ? std::max(s.stayFrames, kFadeFrames) : s.stayFrames;
+    int kept = 0;
+    if (rule)
+        for (auto r = rags_.rbegin(); r != rags_.rend(); ++r) {
+            if (r->arcade) continue;
+            const StayRule::Is is = rule->ask(r->hold, bodiesStaySettings().frames, advance);
+            if (is == StayRule::Gone) r->gone = stayFrames;
+            else if (is == StayRule::Fades || ++kept > StayRule::kMost) r->hold.over = true, r->gone = std::max(r->gone, stayFrames - kFadeFrames);
+            else r->gone = 1;
+        }
     // the ones whose time is over
     rags_.erase(std::remove_if(rags_.begin(), rags_.end(),
-                               [&](const Rag& r) { return !r.arcade && r.gone >= s.stayFrames; }),
+                               [&](const Rag& r) { return !r.arcade && r.gone >= stayFrames; }),
                 rags_.end());
     // 5. the draws: the arcade's models of a ragdoll's body posed by the ragdoll (and kept), else the kept ones
     const size_t nDraw = rt.drawList.size(), nSkin = rt.skinDraws.size();
@@ -1119,6 +1145,11 @@ void Ragdolls::frame(Runtime& rt)
                 auto pa = now.find(r.parts[size_t(pi)].addr);
                 if (pa == now.end()) continue;   // (its part not drawn this frame: as the arcade drew it)
                 Cached c{d, pi, mul(inverse(pa->second), w)};
+                if (!r.loose) {   // (for its rig once the game's body is gone: as the HOTD2 Effects mod's corpses)
+                    c.d.keptType = c.d.bloodType = int16_t(r.type);
+                    if (d.part != 0 && rt.mem.mapped(d.part + 0x38)) c.d.keptJoint = int16_t(rt.mem.u32(d.part + 0x38));
+                    if (d.part != 0) c.d.bloodHue = creatureBloodHue(r.body);
+                }
                 toCopro(mul(cam, mul(r.parts[size_t(pi)].frame, c.local)), d.m);
                 r.cache.push_back(c);
             }
@@ -1141,12 +1172,14 @@ void Ragdolls::frame(Runtime& rt)
         // not drawn by the arcade this frame: the kept models (no blinking), fading out at the end
         const bool reused = rt.mem.u32(r.body + 8) != uint32_t(r.serial);   // its task now another object's
         int fade = 255;
-        if (!r.arcade && s.stayFrames > 0)
-            fade = std::clamp((s.stayFrames - r.gone) * 255 / kFadeFrames, 0, 255);
+        if (!r.arcade && stayFrames > 0)
+            fade = std::clamp((stayFrames - r.gone) * 255 / kFadeFrames, 0, 255);
         for (const Cached& c : r.cache) {
             DrawModel d = c.d;
+            d.stays = !r.arcade;
             toCopro(mul(cam, mul(r.parts[size_t(c.part)].frame, c.local)), d.m);
             d.fade = uint8_t(std::min<int>(d.fade, fade));
+            d.ownFade = uint8_t(std::min<int>(d.ownFade, fade));
             if (reused) d.task = 0xF0000000u | uint32_t(r.id), d.body = d.body ? 0xF0000000u | uint32_t(r.id) : 0u;
             if (d.shadow) {   // squashed straight down onto the ragdoll's floor (the view's plain shadow)
                 d.shadowFloor = r.floor;
@@ -1170,6 +1203,11 @@ void Ragdolls::frame(Runtime& rt)
 bool Runtime::ragdoll_aim(int k, float& ax, float& ay) const
 {
     return ragdolls && ragdollSettings().on && ragdolls->aim(*this, k, ax, ay);
+}
+
+bool Runtime::ragdoll_has(uint32_t body) const
+{
+    return ragdolls && ragdollSettings().on && ragdolls->has(body);
 }
 
 void Runtime::ragdoll_frame()

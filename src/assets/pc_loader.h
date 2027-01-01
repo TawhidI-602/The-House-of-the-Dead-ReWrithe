@@ -17,6 +17,10 @@ struct PcConfig {
     // cosmods: with kBloodCustom (white): the tinted blood texels get alpha kRainbowAlpha (render/renderer.h), the
     // Rainbow Blood mod colours them in the renderer
     static constexpr int kBloodRainbow = 0x2000000;
+    // #103 (3): Video > PC Renderer: Direct3D: THOTD.EXE's Direct3D driver with 16-bit textures (its texture format pick
+    // 0x5850B0: 8-bit palettised only with the dialog's depth 8 and a device offering it, 0x585040; else the ARGB1555
+    // pages in their own colours, and its palette load 0x585530 does nothing). The stage's pages then skip STAGEn.PAL
+    bool direct = false;
 };
 
 // display2: the given BIGGER.VMC pages as the PC game draws them with blood colour `blood` (PcConfig::blood): from

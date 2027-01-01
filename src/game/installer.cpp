@@ -224,6 +224,8 @@ std::vector<std::string> programFiles(const fs::path& root)
                             lr.rfind("data/steam/", 0) == 0 || lr == "data/hotd.zip";
         if (player && lower(it->path().extension().string()) != ".txt") continue;   // (the "put ... here" notes come along)
         if (player && it.depth() > 2) continue;
+        // (songpick: the player's own songs are theirs: never copied, listed or removed; the folder's note comes along)
+        if (lr.rfind("custom soundtracks/", 0) == 0 && lr != "custom soundtracks/readme.txt") continue;
         out.push_back(rel);
     }
     std::sort(out.begin(), out.end());

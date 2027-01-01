@@ -84,7 +84,7 @@ bool makeDirs(const std::wstring& dir)
 bool kept(const std::string& rel)
 {
     const std::string r = lower(rel);
-    for (const char* p : {"settings/", "screenshots/", "data/arcade/", "data/pc/", "data/music/", "data/steam/"})
+    for (const char* p : {"settings/", "screenshots/", "data/arcade/", "data/pc/", "data/music/", "data/steam/", "languages/custom/"})   // (languages\custom: the players' own language fixes)
         if (r.rfind(p, 0) == 0) return true;
     return r == "hotd_install.txt" || r == "data/hotd.zip";
 }

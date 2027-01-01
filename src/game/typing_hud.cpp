@@ -36,6 +36,8 @@ GameFont gFont;
 // yellow border, as the PC TotD's one-key prompts
 void borderOf(const Typing::Label& l, uint8_t c[3])
 {
+    if (l.attacking == 2) { c[0] = 225, c[1] = 35, c[2] = 25; return; }   // totd2 (user 2026-12-17): its attack is under way: the border flashes red and its normal colour
+    if (l.attacking == 1) { c[0] = 250, c[1] = 220, c[2] = 40; return; }   // (the other half: the at-you yellow, also over the locked red)
     if (l.locked) { c[0] = 225, c[1] = 35, c[2] = 25; return; }       // being typed: the game's red
     if (l.quick || l.danger) { c[0] = 250, c[1] = 220, c[2] = 40; return; }   // a quick key; at you: yellow
     c[0] = 60, c[1] = 220, c[2] = 70;                                // green
@@ -222,7 +224,7 @@ std::vector<uint8_t> TypingHud::labelImage(const Typing::Label& l, int scale, in
                     col[0] = 230, col[1] = 60, col[2] = 40;             // typed: red (the shots landed)
                 else if (i == l.typed && l.locked)
                     col[0] = 255, col[1] = 230, col[2] = 60;            // the next letter: yellow, underlined
-                put(x, y, s[i] == ' ' && i < l.typed ? '_' : s[i], col);   // (a typed space shows as _)
+                put(x, y, s[i] == ' ' && i < l.typed && !l.skipSpaces ? '_' : s[i], col);   // (a typed space shows as _)
                 if (i == l.typed && l.locked) {
                     SDL_FRect u{x, y + float(ch), float(ch), 1};
                     SDL_RenderFillRect(r, &u);
@@ -368,16 +370,17 @@ void TypingHud::drawDrill(const Typing& t, int ww, int wh)
 {
     shadow = t.config().boxShadow;
     const int scale = wh >= 1800 ? 5 : wh >= 1000 ? 4 : wh >= 600 ? 3 : 2;
+    const int lscale = std::min(scale + std::max(0, t.wordSize), 8);   // #128: Word Size
     const float s = std::min(float(ww) / 496.0f, float(wh) / 384.0f);
     for (size_t k = 0; k < t.labels.size(); ++k) {
         const Typing::Label& l = t.labels[k];
         Slot* sl = slot(k);
         if (!sl) return;
         char key[64];
-        std::snprintf(key, sizeof key, "%zu|%d|%d|%d|%d|", l.typed, int(l.locked), int(l.danger), int(l.hitAge < 5), scale);
+        std::snprintf(key, sizeof key, "%zu|%d|%d|%d|%d|%d|", l.typed, int(l.locked), int(l.danger), int(l.hitAge < 5), lscale, l.attacking);
         const std::string k2 = key + l.text;
         if (sl->key != k2) {
-            const std::vector<uint8_t> img = labelImage(l, scale, sl->w, sl->h);
+            const std::vector<uint8_t> img = labelImage(l, lscale, sl->w, sl->h);
             sl->ov.setImage(img, sl->w, sl->h);
             sl->key = k2;
         }
@@ -415,6 +418,7 @@ void TypingHud::draw(const Runtime& rt, const Typing& t, int ww, int wh,
     // (totd4: one step larger from 1000 lines: TotD's words are about 1/50 of the screen's height)
     // (totd5, the feel report: TotD's boxes are ~14 % of the screen's height: one step larger again)
     const int scale = wh >= 1800 ? 5 : wh >= 1000 ? 4 : wh >= 600 ? 3 : 2;
+    const int lscale = std::min(scale + std::max(0, t.wordSize), 8);   // #128: Word Size: the boxes' letters one / two steps bigger
     // totd5 (the feel report 2026-11-05: "prompt boxes pile on top of each other; TotD stacks neighbours without
     // overlap"): each box's place first (the locked one, then the most dangerous: the labels' order), each later one
     // pushed up or down (the nearer way) off those placed; then drawn the least dangerous first, the locked one on top
@@ -425,12 +429,12 @@ void TypingHud::draw(const Runtime& rt, const Typing& t, int ww, int wh,
         Slot* s = slot(k);
         if (!s) return;
         char key[96];
-        std::snprintf(key, sizeof key, "%zu|%d|%d|%d|%d|%d|%d|%d|%d|", l.typed, int(l.locked), l.kind, l.left, scale,
+        std::snprintf(key, sizeof key, "%zu|%d|%d|%d|%d|%d|%d|%d|%d|%d|", l.typed, int(l.locked), l.kind, l.left, lscale,
                       l.window >= 0 ? int(l.window * 40) : l.attack >= 0 ? 100 + int(l.attack * 40) : -1, int(l.danger),
-                      int(l.hitAge < 5), std::min(l.lockAge, 11));
+                      int(l.hitAge < 5), std::min(l.lockAge, 11), l.attacking);
         const std::string k2 = key + l.text;
         if (s->key != k2) {
-            const std::vector<uint8_t> img = labelImage(l, scale, s->w, s->h);
+            const std::vector<uint8_t> img = labelImage(l, lscale, s->w, s->h);
             s->ov.setImage(img, s->w, s->h);
             s->key = k2;
         }
