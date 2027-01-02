@@ -5,12 +5,13 @@
 **The 1997 arcade game and its 1998 PC version, rewritten in C++ as one modern game.**
 
 [**Download**](https://github.com/TawhidI-602/The-House-of-the-Dead-ReWrithe/releases/latest) ·
+[Trailer](https://youtu.be/Fckfi2QLn88) ·
 [What's new](CHANGELOG.md) ·
 [Install](docs/guide/install.md) ·
 [Make a mod](docs/modding.md) ·
 [Report a bug](https://github.com/TawhidI-602/The-House-of-the-Dead-ReWrithe/issues)
 
-![ReWrithe v1.5.0](docs/images/hero.jpg)
+[![Watch the v1.5.0 trailer](docs/images/hero.jpg)](https://youtu.be/Fckfi2QLn88)
 
 </div>
 
@@ -22,17 +23,18 @@ resolution and frame rate, alone or with friends online, with a mouse, a control
 
 ## New in v1.5.0
 
-| | |
+| ![Four agents from HOTD2 in the Chapter 1 opening](docs/images/hotd2-addon.jpg) | ![Character Creator](docs/images/creator.jpg) |
 |---|---|
-| ![HOTD2 Add-on](docs/images/hotd2-addon.jpg) | **HOTD2 Add-on.** Own The House of the Dead 2? Give the setup your own arcade dump and HOTD2's characters, zombies, bosses, voices, music, HUD and items come to HOTD1. Every part has its own switch. |
-| ![Character Creator](docs/images/creator.jpg) | **Character Creator.** Build a character from the game's bodies, heads and outfits, play as them in the game and its cut-scenes, and share them with a code. *(Experimental)* |
-| ![Playable creatures](docs/images/creatures.jpg) | **Play as the creatures.** Every HOTD1 creature is playable: the zombies, The Magician and even the little ones. |
-| ![Cut creatures](docs/images/cut-creatures.jpg) | **The cut creatures fight at last.** Syndy, Debu, Disiprin, Neozom, Baba, MrG and Lubin, left unused in the arcade's data, now come for you in Survival and Horde. |
-| ![Survival](docs/images/survival.jpg) | **Survival** has a new Chapter 2 arena, Special Rounds, and high scores for each arena. *(Experimental)* |
-| ![Custom Soundtracks](docs/images/soundtracks.jpg) | **Custom Soundtracks.** Pick a song for the menu, each chapter, the bosses and the credits, or drop in your own. |
+| **HOTD2 Add-on.** Own The House of the Dead 2? Give the setup your own arcade dump and HOTD2's characters, zombies, bosses, voices, music, HUD and items come to HOTD1. Every part has its own switch. | **Character Creator.** Build a character from the game's bodies, heads and outfits, play as them in the game and its cut-scenes, and share them with a code. *(Experimental)* |
+| ![Character Select with The Magician](docs/images/creatures.jpg) | ![The seven cut creatures](docs/images/cut-creatures.jpg) |
+| **Play as the creatures.** Every HOTD1 creature is playable: the zombies, The Magician and even the little ones. | **The cut creatures fight at last.** Syndy, Debu, Disiprin, Neozom, Baba, MrG and Lubin, left unused in the arcade's data, now come for you in Survival and Horde. |
+| ![Survival in Chapter 2's dining hall](docs/images/survival.jpg) | ![Horde](docs/images/horde.jpg) |
+| **Survival** has a new arena, Chapter 2's dining hall, plus Special Rounds and high scores for each arena. *(Experimental)* | **Horde.** The whole story with far more zombies, now with faster reloads and a picture of your weapon. *(Experimental)* |
+| ![The Typing of the Dead 0](docs/images/typing.jpg) | ![A typewriter on G's back](docs/images/typewriter.jpg) |
+| **The Typing of the Dead 0.** Type the words to kill them, now with your choice of word size and speed. *(Experimental)* | **Typewriters in its cut-scenes.** Model: ["Low Poly Typewriter"](https://opengameart.org/content/low-poly-typewriter) by **Jerd** (CC0), adapted for ReWrithe. |
 
-Also new: a Prototype Add-on, a new Mods page with drag and drop, word size and speed for The Typing of the Dead 0, RS3 Reaper
-light gun support, arcade music at the real cabinet's speed, faster loading and a smoother menu. The full list is in the
+Also new: Custom Soundtracks (pick a song for the menu, each chapter, the bosses and the credits, or drop in your own), a
+Prototype Add-on, a new Mods page with drag and drop, RS3 Reaper light gun support, arcade music at the real cabinet's speed, faster loading and a smoother menu. The full list is in the
 [changelog](CHANGELOG.md) and the [release notes](docs/release/notes_v1.5.0.md).
 
 ## Get started
@@ -112,7 +114,9 @@ Step by step for every system, and help when something goes wrong: [Install, upd
   by Tenome. Their notes on the HOTD2 file formats showed me where to look and sped up the work on the HOTD2 Add-on a lot.
 - **vdlex0** and **mindcycle11** (RS3 Reaper light gun), **zedhqx4** (Wii Remotes), **PhobosAnomaly666** (French),
   **3lc3z4r** (the Spanish PC version), **RUNESA** (the secret codes).
-- **Xelu** and **[Kenney](https://kenney.nl)** for the button icons, and **Jerd** for the typewriter model (all CC0).
+- **Jerd** for the typewriter in The Typing of the Dead 0: ["Low Poly Typewriter"](https://opengameart.org/content/low-poly-typewriter)
+  on OpenGameArt (CC0).
+- **Xelu** and **[Kenney](https://kenney.nl)** for the button icons (CC0).
 - The **MAME** team and everyone who tested, reported bugs and sent ideas.
 
 Everyone and everything else: [credits](docs/release/CREDITS.txt) and [notices](NOTICE.md).

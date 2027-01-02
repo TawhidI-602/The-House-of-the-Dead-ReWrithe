@@ -70,6 +70,6 @@ Found a bug? Open an [issue](https://github.com/TawhidI-602/The-House-of-the-Dea
 
 ## Thank you
 
-Special thanks to [HOTD2RE](https://github.com/GitFist/hotd2-re) by GitFist and [Typing of the Dead EX](https://github.com/Tenome/Typing-of-the-Dead-EX) by Tenome. Their notes on the HOTD2 file formats showed me where to look and sped up the work on the HOTD2 Add-on a lot. Thanks also to vdlex0, mindcycle11, PhobosAnomaly666, and everyone who reported a bug or sent an idea.
+Special thanks to [HOTD2RE](https://github.com/GitFist/hotd2-re) by GitFist and [Typing of the Dead EX](https://github.com/Tenome/Typing-of-the-Dead-EX) by Tenome. Their notes on the HOTD2 file formats showed me where to look and sped up the work on the HOTD2 Add-on a lot. Thanks also to Jerd for the typewriter model (["Low Poly Typewriter"](https://opengameart.org/content/low-poly-typewriter), CC0), vdlex0, mindcycle11, PhobosAnomaly666, and everyone who reported a bug or sent an idea.
 
 A free fan project, not affiliated with or endorsed by SEGA. **AI disclaimer:** ReWrithe was made with AI assistance: AI tools helped reverse engineer the original game and combine its code to bring the arcade and PC versions together. No generative AI has been or ever will be used to create artistic assets. Everything you see and hear comes from the original games or from human-made work. Any new model, texture or sound effect will always be made by humans.
