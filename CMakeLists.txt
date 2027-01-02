@@ -743,7 +743,7 @@ if(WIN32)
     set(HOTD_ANGLE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/private/downloads/angle" CACHE PATH "ANGLE's DLLs (libEGL.dll, libGLESv2.dll, z.dll)")
     if(EXISTS "${HOTD_ANGLE_DIR}/libGLESv2.dll" AND EXISTS "${HOTD_ANGLE_DIR}/libEGL.dll")
         message(STATUS "ANGLE (DirectX renderer): ${HOTD_ANGLE_DIR}")
-        foreach(f libEGL.dll libGLESv2.dll z.dll)
+        foreach(f libEGL.dll libGLESv2.dll z.dll libz.dll zlib1.dll)   # (zlib's name by its version: 1.3.1 zlib1, 1.3.2 z, 1.4 libz)
             if(EXISTS "${HOTD_ANGLE_DIR}/${f}")
                 add_custom_command(TARGET hotd POST_BUILD
                     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${HOTD_ANGLE_DIR}/${f}" "$<TARGET_FILE_DIR:hotd>"

@@ -1,15 +1,30 @@
 # The House of the Dead: ReWrithe - roadmap
 
-## Public roadmap
+## Where it stands (v1.5.0, January 2027)
 
-- [x] Fullscreen
-- [x] Switch between arcade (1997) and PC (1998) models
-- [x] Chapter 1 demo (plays start to finish; teaser, October 2026)
-- [ ] Halloween release (~2026-10-28): Chapters 1 and 2, Chapter 3 if possible, chapter select in the launcher
-- [ ] Chapter 4 (after Halloween)
-- [ ] Online co-op
-- [ ] 4-player mode (new: the original supports two players)
-- [ ] Windows, Linux, macOS, Android, iOS (and similar)
+Done:
+
+- [x] The whole arcade game: Chapters 1 to 4, every route and ending
+- [x] Arcade (1997) and PC (1998) models, or a mix; PC Mode and Boss Mode
+- [x] Co-op on one PC and online, 2 players and up to 4 *(3 and 4 players: experimental)*
+- [x] Windows, Linux, Steam Deck and macOS
+- [x] Survival, Horde, The Typing of the Dead 0 and the Character Creator *(experimental)*
+- [x] Mods, 33 languages, light guns, controllers, Wii Remotes
+- [x] The HOTD2 Add-on and the Prototype Add-on, built from your own copies
+
+Still rough or open:
+
+- [ ] Android: not tested on a real phone yet
+- [ ] Quest without a PC: runs, but very buggy; VR with a PC: experimental
+- [ ] Translations: most are machine made and need native speakers
+- [ ] iOS: not started
+
+Bugs and wishes are in the [issues](https://github.com/TawhidI-602/The-House-of-the-Dead-ReWrithe/issues); what each version
+brought is in the [changelog](CHANGELOG.md).
+
+---
+
+**Everything below is the old plan from October 2026**, kept for how the project was built. Its dates and open points are out of date.
 
 ### Platforms (decided 2026-10-16)
 

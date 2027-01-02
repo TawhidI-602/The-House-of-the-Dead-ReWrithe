@@ -142,7 +142,11 @@ Copy-One (Join-Path $rel "SDL3.dll") "bin\SDL3.dll"
 # Video > Renderer's DirectX for graphics without OpenGL 3.3. d3dcompiler_47.dll is part of Windows 8.1 / 10 / 11 (not
 # bundled; this ANGLE needs Windows 8 or later anyway). A build without them: OpenGL only, said here
 if (Test-Path -LiteralPath (Join-Path $rel "libGLESv2.dll")) {
-    foreach ($d in "libEGL.dll", "libGLESv2.dll", "z.dll") { Copy-One (Join-Path $rel $d) "bin\$d" }
+    foreach ($d in "libEGL.dll", "libGLESv2.dll") { Copy-One (Join-Path $rel $d) "bin\$d" }
+    # its zlib: the name depends on zlib's version (1.3.1 zlib1.dll, 1.3.2 z.dll, 1.4 libz.dll); libGLESv2.dll asks for the one it was built with
+    $asked = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath (Join-Path $rel "libGLESv2.dll")).Path))
+    $zlib = @("libz.dll", "zlib1.dll", "z.dll") | Where-Object { $asked -match "(?<![\w.-])$([regex]::Escape($_))" } | Select-Object -First 1
+    if ($zlib) { Copy-One (Join-Path $rel $zlib) "bin\$zlib" }
 } else {
     Write-Warning "no ANGLE DLLs in $rel (HOTD_ANGLE_DIR): the package has no DirectX renderer (OpenGL only)"
 }

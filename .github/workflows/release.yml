@@ -72,7 +72,11 @@ jobs:
           set -euo pipefail
           "$VCPKG_INSTALLATION_ROOT/vcpkg.exe" install angle:x64-windows --disable-metrics
           mkdir -p deps/angle
-          for f in libEGL.dll libGLESv2.dll z.dll; do cp "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin/$f" deps/angle/; done
+          bin="$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin"
+          # zlib's file name depends on its version: 1.3.1 zlib1.dll, 1.3.2 z.dll, 1.4 libz.dll
+          for f in z.dll libz.dll zlib1.dll; do if [ -f "$bin/$f" ]; then cp "$bin/$f" deps/angle/; fi; done
+          ls deps/angle/*z*.dll
+          cp "$bin/libEGL.dll" "$bin/libGLESv2.dll" deps/angle/
       - name: Configure
         shell: bash
         run: >
