@@ -21,13 +21,22 @@ To save one: open it, then press the download button at its top right.
 ## Steam: first add the game
 
 In ReWrithe: **Options > System > Add to Steam** (close Steam first). Or in Steam: **Games > Add a Non-Steam Game to My Library >
-Browse**, then pick *The House of the Dead ReWrithe.exe*. The menu names below can differ a little between Steam versions.
+Browse**, then pick *The House of the Dead ReWrithe.exe*. 
+
+Then right-click the game in your library > **Properties > Customization**. Under *Artwork*, press **Change** next to each picture:
+
+| In Steam | Use | Steam's ideal size |
+|---|---|---|
+| **Cover** | [steam-cover-1200x1800](steam-cover-1200x1800) | 600 x 900 (ours is exactly double, so it stays sharp) |
+| **Background** | [steam-background-3840x1240](steam-background-3840x1240), the *steam-default* ones | 3840 x 1240 |
+| **Logo** | [rewrithe-logo-steam-1280.png](logo-transparent/rewrithe-logo-steam-1280.png) | 1280 wide |
+| **Wide Cover** | [steam-wide-cover-1840x860](steam-wide-cover-1840x860) | 920 x 430 (ours is exactly double) |
+
+If Steam still shows the old pictures, exit Steam and start it again.
 
 ## Steam cover (1200 x 1800)
 
-The tall picture in your library.
-
-Library: right-click the game > **Manage > Set custom artwork**.
+The tall picture in your library. In Steam: **Cover**.
 
 <a href="steam-cover-1200x1800/rewrithe-steam-cover-blood-red.jpg"><img src="steam-cover-1200x1800/rewrithe-steam-cover-blood-red.jpg" width="180" alt="rewrithe-steam-cover-blood-red"></a>
 <a href="steam-cover-1200x1800/rewrithe-steam-cover-moonlight.jpg"><img src="steam-cover-1200x1800/rewrithe-steam-cover-moonlight.jpg" width="180" alt="rewrithe-steam-cover-moonlight"></a>
@@ -36,9 +45,7 @@ Library: right-click the game > **Manage > Set custom artwork**.
 
 ## Steam wide cover (1840 x 860)
 
-The wide picture of the game you played last, under *Recent Games*.
-
-Right-click the game there > **Manage > Set custom artwork**.
+The wide picture of the game you played last, under *Recent Games*, and in Big Picture Mode. In Steam: **Wide Cover**.
 
 <a href="steam-wide-cover-1840x860/rewrithe-steam-wide-cover-blood-red.jpg"><img src="steam-wide-cover-1840x860/rewrithe-steam-wide-cover-blood-red.jpg" width="400" alt="rewrithe-steam-wide-cover-blood-red"></a>
 <a href="steam-wide-cover-1840x860/rewrithe-steam-wide-cover-moonlight.jpg"><img src="steam-wide-cover-1840x860/rewrithe-steam-wide-cover-moonlight.jpg" width="400" alt="rewrithe-steam-wide-cover-moonlight"></a>
@@ -47,9 +54,18 @@ Right-click the game there > **Manage > Set custom artwork**.
 
 ## Steam background (3840 x 1240)
 
-The big picture at the top of the game's page. No logo on purpose: Steam puts the logo on top, and you choose where.
+The big picture at the top of the game's page. In Steam: **Background**. No logo on purpose: Steam puts the logo on top.
 
-Right-click the top of the page > **Set Custom Background**.
+- **Steam artwork default** (`steam-default`): use these in Steam. Steam trims the top and bottom on wide windows, so everyone stands in the middle, with free
+  space for the logo on the left.
+- **Full width**: everyone spread over the whole width. Best for other uses, or when you move the logo.
+
+**Steam artwork default**
+
+<a href="steam-background-3840x1240/rewrithe-steam-background-blood-red-steam-default.jpg"><img src="steam-background-3840x1240/rewrithe-steam-background-blood-red-steam-default.jpg" width="400" alt="rewrithe-steam-background-blood-red-steam-default"></a>
+<a href="steam-background-3840x1240/rewrithe-steam-background-moonlight-steam-default.jpg"><img src="steam-background-3840x1240/rewrithe-steam-background-moonlight-steam-default.jpg" width="400" alt="rewrithe-steam-background-moonlight-steam-default"></a>
+
+**Full width**
 
 <a href="steam-background-3840x1240/rewrithe-steam-background-blood-red.jpg"><img src="steam-background-3840x1240/rewrithe-steam-background-blood-red.jpg" width="400" alt="rewrithe-steam-background-blood-red"></a>
 <a href="steam-background-3840x1240/rewrithe-steam-background-moonlight.jpg"><img src="steam-background-3840x1240/rewrithe-steam-background-moonlight.jpg" width="400" alt="rewrithe-steam-background-moonlight"></a>
@@ -58,9 +74,10 @@ Right-click the top of the page > **Set Custom Background**.
 
 Goes on top of the Steam background, or on any picture without a logo.
 
-Steam: right-click the top of the game's page > **Set Custom Logo**, then right-click again > **Adjust Logo Position**.
+In Steam: **Logo**. To move it, open the game's page and right-click the background.
 
-- [rewrithe-logo.png](logo-transparent/rewrithe-logo.png): the ReWrithe logo
+- [rewrithe-logo-steam-1280.png](logo-transparent/rewrithe-logo-steam-1280.png): the ReWrithe logo in Steam's own size
+- [rewrithe-logo.png](logo-transparent/rewrithe-logo.png): the same, full size
 - [rewrithe-logo-shadow.png](logo-transparent/rewrithe-logo-shadow.png): the same with a soft black shade, for bright backgrounds
 - [hotd-logo-1998-pc.png](logo-transparent/hotd-logo-1998-pc.png): the 1998 PC game's logo alone
 
