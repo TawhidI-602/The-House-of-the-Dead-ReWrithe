@@ -9,6 +9,7 @@
 [What's new](CHANGELOG.md) ·
 [Install](docs/guide/install.md) ·
 [Make a mod](docs/modding.md) ·
+[Artwork](artwork/README.md) ·
 [Report a bug](https://github.com/TawhidI-602/The-House-of-the-Dead-ReWrithe/issues)
 
 [![Watch the v1.5.0 trailer](docs/images/hero.jpg)](https://youtu.be/Fckfi2QLn88)
@@ -75,6 +76,7 @@ Step by step for every system, and help when something goes wrong: [Install, upd
 - **Controls**: mouse, keyboard, PlayStation, Xbox and Switch controllers with gyro aiming, light guns (Sinden, Gun4IR,
   AimTrak, RS3 Reaper), Wii Remotes, and VR headsets *(experimental)*.
 - **Languages**: 33. Most are machine translations, so corrections from native speakers are very welcome.
+- **Steam library and desktop**: covers, backgrounds, logos and wallpapers in [artwork](artwork/README.md).
 - **Mods**: textures, models, characters, sounds, music, weapons, HUDs and arenas, with a [guide](docs/modding.md) for each.
 
 ## Guides
